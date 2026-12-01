@@ -4,18 +4,18 @@ import { join } from "node:path";
 import { ControlCommand, withControlledSumatra } from "./control.ts";
 import { EXE, makeTopBottomPdf, runStandalone, tmpPath } from "./util.ts";
 
-function textBox(y: number, left: number, middle: number, right: number): string {
+function textBox(y: number, left: number, middle: number, right: number, tag = 1): string {
   return [
-    `(1,${right}:200,${y}:2000,80,20`,
-    `x1,${left}:250,${y}`,
-    `x1,${middle}:1200,${y}`,
-    `x1,${right}:2200,${y}`,
+    `(${tag},${right}:200,${y}:2000,80,20`,
+    `x${tag},${left}:250,${y}`,
+    `x${tag},${middle}:1200,${y}`,
+    `x${tag},${right}:2200,${y}`,
     ")",
   ].join("\n");
 }
 
-function sheet(page: number, boxes: string[]): string {
-  return [`{${page}`, "[1,1:0,5000:4000,5000,0", ...boxes, "]", `}${page}`].join("\n");
+function sheet(page: number, boxes: string[], shipoutLine = 1): string {
+  return [`{${page}`, `[1,${shipoutLine}:0,5000:4000,5000,0`, ...boxes, "]", `}${page}`].join("\n");
 }
 
 export async function testit(): Promise<void> {
@@ -23,16 +23,24 @@ export async function testit(): Promise<void> {
   try {
     const pdf = join(dir, "doc.pdf");
     const src = join(dir, "doc.tex");
+    const child = join(dir, "child.tex");
+    const body = [...Array<string>(148).fill("%"), "Body text.", "\\end{remark}"];
+    writeFileSync(child, ["\\begin{remark}", ...body].join("\n"));
     writeFileSync(pdf, makeTopBottomPdf(2));
     const sheets = [
-      sheet(1, [
-        textBox(1000, 3, 3, 5),
-        textBox(1500, 8, 8, 8),
-        textBox(2000, 12, 12, 12),
-        textBox(3000, 22, 22, 22),
-        textBox(3800, 30, 30, 30),
-        textBox(4200, 31, 31, 31),
-      ]),
+      sheet(
+        1,
+        [
+          textBox(1000, 3, 3, 5),
+          textBox(1500, 8, 8, 8),
+          textBox(2000, 12, 12, 12),
+          textBox(3000, 22, 22, 22),
+          textBox(3800, 30, 30, 30),
+          textBox(4200, 31, 31, 31),
+          textBox(4800, 60, 60, 60),
+        ],
+        60,
+      ),
       sheet(2, [
         textBox(600, 5, 5, 5),
         textBox(1000, 7, 7, 7),
@@ -46,6 +54,8 @@ export async function testit(): Promise<void> {
         textBox(3800, 30, 30, 30),
         textBox(4200, 31, 31, 31),
         textBox(4500, 32, 32, 32),
+        textBox(4600, 60, 60, 60),
+        textBox(4700, 150, 150, 150, 2),
       ]),
     ];
     writeFileSync(
@@ -53,6 +63,7 @@ export async function testit(): Promise<void> {
       [
         "SyncTeX Version:1",
         `Input:1:${src}`,
+        `Input:2:${child}`,
         "Output:pdf",
         "Magnification:1000",
         "Unit:8192",
@@ -73,6 +84,7 @@ export async function testit(): Promise<void> {
       EXE,
       async (client) => {
         for (const [line, expected] of [
+          [60, 2], // Page 1 was shipped out while TeX was reading line 60.
           [5, 2],
           [8, 2],
           [12, 1],
@@ -85,6 +97,12 @@ export async function testit(): Promise<void> {
           if (!new RegExp(`ret=0 page=${expected} nrects=[1-9]`).test(String(result))) {
             throw new Error(`line ${line}: expected page ${expected}, got ${result}`);
           }
+        }
+
+        // The opening line is outside the parser's nearby-line search range.
+        for (const line of [1, 150, 151]) {
+          const [, raw] = await client.request(ControlCommand.TestSynctex, [pdf, child, line]);
+          if (!String(raw).includes("ret=0 page=2")) throw new Error(`unmapped boundary at ${line}: ${raw}`);
         }
 
         const lines = Array<string>(32).fill("");

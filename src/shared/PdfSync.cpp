@@ -5,6 +5,7 @@
 #include <errno.h>
 #if !OS_WASM
 #include <synctex_parser.h>
+#include <synctex_parser_advanced.h>
 #endif
 #include "base/Win.h"
 #include "base/File.h"
@@ -104,6 +105,10 @@ struct TexSyncLine {
     bool inlineText = false;
 };
 
+static bool IsTexLetter(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
 static TexSyncLine ParseTexSyncLine(Str text) {
     for (int i = 0; i < len(text); i++) {
         if (text.s[i] == '\\') {
@@ -120,8 +125,7 @@ static TexSyncLine ParseTexSyncLine(Str text) {
         return line;
     }
     int end = 1;
-    while (end < len(rest) &&
-           ((rest.s[end] >= 'a' && rest.s[end] <= 'z') || (rest.s[end] >= 'A' && rest.s[end] <= 'Z'))) {
+    while (end < len(rest) && IsTexLetter(rest.s[end])) {
         end++;
     }
     line.command = Str(rest.s + 1, end - 1);
@@ -915,33 +919,24 @@ int SyncTex::DocToSource(int pageNo, Point pt, Str& filename, int* line, int* co
     return PDFSYNCERR_SUCCESS;
 }
 
-static int SynctexDisplayQueryWithVariants(synctex_scanner_p scanner, Str srcPath, int line, int col) {
-    int ret = synctex_display_query(scanner, CStrTemp(srcPath), line, col, 0);
-    if (ret > 0) {
-        return ret;
-    }
-
-    TempStr variants[] = {
-        path::WslUncToUnixTemp(srcPath),
-        path::WindowsToWslMountTemp(srcPath),
-    };
-    for (TempStr variant : variants) {
-        if (len(variant) == 0) {
-            continue;
-        }
-        logf("SynctexDisplayQueryWithVariants: '%s' failed, retrying with '%s'\n", srcPath, variant);
-        int ret2 = synctex_display_query(scanner, CStrTemp(variant), line, col, 0);
-        if (ret2 > 0) {
-            return ret2;
+static const char* FindSyncTexInput(synctex_scanner_p scanner, Str pathName) {
+    int tag = synctex_scanner_get_tag(scanner, CStrTemp(pathName));
+    if (!tag) {
+        TempStr variants[] = {path::WslUncToUnixTemp(pathName), path::WindowsToWslMountTemp(pathName)};
+        for (TempStr variant : variants) {
+            if (variant && (tag = synctex_scanner_get_tag(scanner, CStrTemp(variant)))) {
+                break;
+            }
         }
     }
-    return ret;
+    return tag ? synctex_scanner_get_name(scanner, tag) : nullptr;
 }
 
 struct SyncTexHit {
     int page;
     RectF box;
     float baseline;
+    bool trailingSpace;
 };
 
 // Blank lines and comments may have no SyncTeX record. Keep the search local
@@ -980,6 +975,21 @@ static int NearbySyncTexPage(synctex_scanner_p scanner, int tag, int line, int s
 }
 
 static int SelectSyncTexPage(synctex_scanner_p scanner, const Vec<SyncTexHit>& hits, int tag, int line) {
+    Vec<int> bodyPages;
+    for (const SyncTexHit& hit : hits) {
+        if (hit.trailingSpace || hit.box.IsEmpty() || VecContains(bodyPages, hit.page)) {
+            continue;
+        }
+        auto sheet = synctex_sheet_content(scanner, hit.page);
+        if (sheet && (synctex_node_tag(sheet) != tag || synctex_node_line(sheet) != line)) {
+            VecAppend(bodyPages, hit.page);
+        }
+    }
+    // The output routine labels headers and footers with the line active at
+    // shipout. Their inverse mapping can agree even when the text is on the next page.
+    if (len(bodyPages) == 1) {
+        return bodyPages[0];
+    }
     Vec<int> matches;
     for (const SyncTexHit& hit : hits) {
         if (hit.box.IsEmpty() || VecContains(matches, hit.page)) {
@@ -1129,8 +1139,8 @@ static void IncludeProofEnd(EngineBase* engine, int page, Vec<Rect>& rects) {
 
 // Generated lists may tag their running header and footer with the source
 // line that prints the list. Start at the first box after the preceding text.
-static void FindListStart(synctex_scanner_p scanner, Str path, int prior, int page, Vec<Rect>& rects) {
-    if (SynctexDisplayQueryWithVariants(scanner, path, prior, 0) <= 0) {
+static void FindListStart(synctex_scanner_p scanner, const char* input, int prior, int page, Vec<Rect>& rects) {
+    if (synctex_display_query(scanner, input, prior, 0, 0) <= 0) {
         return;
     }
     float bottom = 0;
@@ -1173,9 +1183,9 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
     }
 
     // Resolve the editor's path through SyncTeX before reading it as TeX.
-    int ret = SynctexDisplayQueryWithVariants(scanner, srcfilepath, line, col);
-    if (ret <= 0) {
-        return ret < 0 ? PDFSYNCERR_UNKNOWN_SOURCEFILE : PDFSYNCERR_NOSYNCPOINT_FOR_LINERECORD;
+    const char* input = FindSyncTexInput(scanner, srcfilepath);
+    if (!input) {
+        return PDFSYNCERR_UNKNOWN_SOURCEFILE;
     }
     source.Load(srcfilepath);
     int originalLine = line;
@@ -1193,13 +1203,35 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
             }
         }
     }
-    if (line != originalLine) {
-        ret = SynctexDisplayQueryWithVariants(scanner, srcfilepath, line, 0);
-        if (ret <= 0) {
-            line = originalLine;
-            edge = 0;
-            ret = SynctexDisplayQueryWithVariants(scanner, srcfilepath, line, col);
+    int ret = synctex_display_query(scanner, input, line, edge ? 0 : col, 0);
+    bool indexTarget = false;
+    if (ret <= 0 && line >= 1 && line <= len(source.lines) &&
+        str::Eq(source.lines[line - 1].text, StrL("\\printindex"))) {
+        // makeindex writes the displayed material to <jobname>.ind.
+        TempStr indexPath = str::JoinTemp(path::GetPathNoExtTemp(pdfPath), StrL(".ind"));
+        if (const char* index = FindSyncTexInput(scanner, indexPath)) {
+            int indexLine = 1;
+            if (edge < 0) {
+                TexSyncSource generated;
+                generated.Load(indexPath);
+                int end = len(generated.lines);
+                while (end && generated.lines[end - 1].skip) {
+                    end--;
+                }
+                if (end) {
+                    indexLine = generated.BodyLine(end, -1);
+                } else {
+                    indexLine = INT_MAX;
+                }
+            }
+            ret = synctex_display_query(scanner, index, indexLine, 0, 0);
+            indexTarget = ret > 0;
         }
+    }
+    if (ret <= 0 && line != originalLine) {
+        line = originalLine;
+        edge = 0;
+        ret = synctex_display_query(scanner, input, line, col, 0);
     }
     if (ret <= 0) {
         return PDFSYNCERR_NOSYNCPOINT_FOR_LINERECORD;
@@ -1212,7 +1244,31 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
     int tag = 0;
     int mappedLine = 0;
     VecReset(rects);
-    while (auto node = synctex_scanner_next_result(scanner)) {
+    auto firstNode = synctex_scanner_next_result(scanner);
+    if (!indexTarget && firstNode && line >= 2 && line <= len(source.lines) &&
+        synctex_node_line(firstNode) < line - 1) {
+        const auto& open = source.lines[line - 2];
+        if (open.boundary == 1 && (str::Eq(open.arg, StrL("split")) || str::Eq(open.arg, StrL("aligned")))) {
+            // amsmath records aligned rows together at the end of the environment.
+            // When the first row resolves outside it, ask for that group explicitly.
+            for (int i = line; i < len(source.lines); i++) {
+                const auto& next = source.lines[i];
+                if (!next.boundary) {
+                    continue;
+                }
+                if (next.boundary == -1 && str::Eq(open.arg, next.arg)) {
+                    if (synctex_display_query(scanner, input, i + 1, 0, 0) > 0) {
+                        edge = 1;
+                    } else {
+                        synctex_display_query(scanner, input, line, col, 0);
+                    }
+                    firstNode = synctex_scanner_next_result(scanner);
+                }
+                break;
+            }
+        }
+    }
+    for (auto node = firstNode; node; node = synctex_scanner_next_result(scanner)) {
         int pageNo = synctex_node_page(node);
         if (pageNo < 1 || pageNo > engine->PageCount()) {
             continue;
@@ -1229,7 +1285,10 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
         rc.y = (float)((double)synctex_node_box_visible_v(node) - (double)synctex_node_box_visible_height(node));
         rc.dx = synctex_node_box_visible_width(node);
         rc.dy = (float)((double)synctex_node_box_visible_height(node) + (double)synctex_node_box_visible_depth(node));
-        VecAppend(hits, {pageNo, rc, synctex_node_visible_v(node)});
+        auto type = synctex_node_target_type(node);
+        bool spacing = type == synctex_node_type_kern || type == synctex_node_type_glue;
+        bool trailing = spacing && synctex_node_visible_h(node) >= rc.x + rc.dx - 0.5f;
+        VecAppend(hits, {pageNo, rc, synctex_node_visible_v(node), trailing});
     }
     if (len(hits) == 0) {
         return PDFSYNCERR_NOSYNCPOINT_FOR_LINERECORD;
@@ -1257,6 +1316,10 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
     }
     if (len(caption)) {
         rects = caption;
+    }
+    if (indexTarget) {
+        KeepTexBodyEdge(rects, edge < 0 ? -1 : 1);
+        return PDFSYNCERR_SUCCESS;
     }
     if (line >= 1 && line <= len(source.lines)) {
         const auto* target = &source.lines[line - 1];
@@ -1288,12 +1351,30 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
         }
         if (edge) {
             KeepTexBodyEdge(rects, edge);
+            // A kern at the right edge of the preceding paragraph can be
+            // attributed to the first item. Use the parser's highest-ranked
+            // non-spacing hit if spacing is the only evidence for this row.
+            Rect first;
+            bool supported = false;
+            for (const SyncTexHit& hit : hits) {
+                if (hit.page != *page || hit.trailingSpace || hit.box.IsEmpty()) {
+                    continue;
+                }
+                Rect box = hit.box.Round();
+                if (first.IsEmpty()) {
+                    first = box;
+                }
+                supported |= len(rects) && !rects[0].Intersect(box).IsEmpty();
+            }
+            if (!supported && !first.IsEmpty() && len(rects)) {
+                rects[0] = first;
+            }
             const auto& origin = source.lines[originalLine - 1];
             if (origin.boundary == -1 && str::Eq(origin.arg, StrL("proof"))) {
                 IncludeProofEnd(engine, *page, rects);
             }
         } else if (str::Eq(target->command, StrL("printbibliography"))) {
-            FindListStart(scanner, srcfilepath, source.BodyLine(line, -1), *page, rects);
+            FindListStart(scanner, input, source.BodyLine(line, -1), *page, rects);
         }
     }
     return PDFSYNCERR_SUCCESS;
