@@ -886,6 +886,7 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
     Vec<SyncTexHit> hits;
     bool multiplePages = false;
     int tag = 0;
+    int mappedLine = 0;
     VecReset(rects);
     while (auto node = synctex_scanner_next_result(scanner)) {
         int pageNo = synctex_node_page(node);
@@ -894,6 +895,8 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
         }
         if (len(hits) == 0) {
             tag = synctex_node_tag(node);
+            // A display query can substitute a nearby recorded line for the requested one.
+            mappedLine = synctex_node_line(node);
         } else if (pageNo != hits[0].page) {
             multiplePages = true;
         }
@@ -907,7 +910,7 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
     if (len(hits) == 0) {
         return PDFSYNCERR_NOSYNCPOINT_FOR_LINERECORD;
     }
-    *page = multiplePages ? SelectSyncTexPage(scanner, hits, tag, line) : hits[0].page;
+    *page = multiplePages ? SelectSyncTexPage(scanner, hits, tag, mappedLine) : hits[0].page;
     for (const SyncTexHit& hit : hits) {
         if (hit.page == *page) {
             VecAppend(rects, hit.box.Round());

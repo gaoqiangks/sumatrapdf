@@ -78,6 +78,7 @@ export async function testit(): Promise<void> {
           [12, 1],
           [3, 1],
           [22, 2], // Unmapped lines 21 and 23 separate the two page-2 neighbours.
+          [21, 2], // The parser substitutes line 22, which also appears on page 1.
           [30, 1], // Line 31 is ambiguous: do not look past it to line 32.
         ]) {
           const [, result] = await client.request(ControlCommand.TestSynctex, [pdf, src, line]);
