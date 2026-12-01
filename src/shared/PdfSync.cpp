@@ -15,6 +15,9 @@
 #include "DocController.h"
 #include "EngineBase.h"
 #include "PdfSync.h"
+#include "ProgressUpdateUI.h"
+#include "TextSelection.h"
+#include "TextSearch.h"
 
 // size of the mark highlighting the location calculated by forward-search
 constexpr int kMarkSize = 10;
@@ -63,6 +66,159 @@ struct Pdfsync : Synchronizer {
 };
 
 #if !OS_WASM
+static Str TrimTex(Str s) {
+    str::TrimAny(s, " \t");
+    while (len(s) && str::IsWs(s.s[len(s) - 1])) {
+        s.len--;
+    }
+    return s;
+}
+
+// Consume a balanced argument. A missing closing delimiter leaves the input untouched.
+static Str TakeTexGroup(Str& rest, char open, char close) {
+    if (len(rest) == 0 || rest.s[0] != open) {
+        return {};
+    }
+    int depth = 1;
+    for (int i = 1; i < len(rest); i++) {
+        char c = rest.s[i];
+        if (c == '\\') {
+            i++;
+        } else if (c == open) {
+            depth++;
+        } else if (c == close && --depth == 0) {
+            Str arg(rest.s + 1, i - 1);
+            rest = TrimTex(Str(rest.s + i + 1, len(rest) - i - 1));
+            return arg;
+        }
+    }
+    return {};
+}
+
+struct TexSyncLine {
+    Str text;
+    Str command;
+    Str arg;
+    int boundary = 0; // +1 opens an environment, -1 closes it
+    bool skip = false;
+    bool inlineText = false;
+};
+
+static TexSyncLine ParseTexSyncLine(Str text) {
+    for (int i = 0; i < len(text); i++) {
+        if (text.s[i] == '\\') {
+            i++;
+        } else if (text.s[i] == '%') {
+            text.len = i;
+            break;
+        }
+    }
+    TexSyncLine line{TrimTex(text)};
+    Str rest = line.text;
+    if (len(rest) == 0 || rest.s[0] != '\\') {
+        line.skip = len(rest) == 0;
+        return line;
+    }
+    int end = 1;
+    while (end < len(rest) &&
+           ((rest.s[end] >= 'a' && rest.s[end] <= 'z') || (rest.s[end] >= 'A' && rest.s[end] <= 'Z'))) {
+        end++;
+    }
+    line.command = Str(rest.s + 1, end - 1);
+    rest = TrimTex(Str(rest.s + end, len(rest) - end));
+    str::TrimPrefix(rest, StrL("*"));
+    TakeTexGroup(rest, '[', ']');
+    line.arg = TakeTexGroup(rest, '{', '}');
+    if (line.arg && (str::Eq(line.command, StrL("begin")) || str::Eq(line.command, StrL("end")))) {
+        TakeTexGroup(rest, '[', ']');
+        while (str::TrimPrefix(rest, StrL("\\label"))) {
+            if (!TakeTexGroup(rest, '{', '}').s) {
+                break;
+            }
+        }
+        line.boundary = str::Eq(line.command, StrL("begin")) ? 1 : -1;
+        line.inlineText = len(rest) > 0;
+    }
+    line.skip = len(rest) == 0 && (str::Eq(line.command, StrL("label")) || str::Eq(line.command, StrL("centering")) ||
+                                   str::Eq(line.text, StrL("\\par")));
+    return line;
+}
+
+struct TexSyncSource {
+    Str path;
+    Str data;
+    i64 stamp = 0;
+    Vec<TexSyncLine> lines;
+
+    ~TexSyncSource() {
+        str::Free(path);
+        str::Free(data);
+    }
+
+    void Load(Str src) {
+        FILETIME modified{};
+        i64 size = file::GetSize(src, &modified);
+        i64 time = (i64)FileTimeToU64(modified);
+        if (str::Eq(path, src) && stamp == time && len(data) == size) {
+            return;
+        }
+        VecReset(lines);
+        str::Free(data);
+        data = {};
+        str::ReplaceWithCopy(&path, src);
+        stamp = time;
+        if (size <= 0 || size >= INT_MAX) {
+            return;
+        }
+        data = file::ReadFile(src);
+        Str rest = data;
+        str::TrimPrefix(rest, StrL("\xef\xbb\xbf"));
+        Str raw, literal;
+        while (str::NextLine(rest, raw, rest)) {
+            TexSyncLine line = ParseTexSyncLine(raw);
+            if (literal) {
+                if (line.boundary == -1 && str::Eq(line.arg, literal)) {
+                    literal = {};
+                } else {
+                    line = {raw};
+                    line.skip = str::Eq(literal, StrL("comment")) || len(TrimTex(raw)) == 0;
+                }
+            } else if (line.boundary == 1 &&
+                       (str::Eq(line.arg, StrL("verbatim")) || str::Eq(line.arg, StrL("verbatim*")) ||
+                        str::Eq(line.arg, StrL("lstlisting")) || str::Eq(line.arg, StrL("comment")))) {
+                literal = line.arg;
+            }
+            VecAppend(lines, line);
+        }
+    }
+
+    int BodyLine(int line, int step) const {
+        Vec<Str> nested;
+        for (int i = line - 1 + step; i >= 0 && i < len(lines); i += step) {
+            const TexSyncLine& item = lines[i];
+            if (item.boundary == step) {
+                if (item.inlineText) {
+                    return i + 1;
+                }
+                VecAppend(nested, item.arg);
+            } else if (item.boundary == -step) {
+                if (step < 0 && item.inlineText) {
+                    return i + 1;
+                }
+                if (len(nested) == 0 || !str::Eq(VecPop(nested), item.arg)) {
+                    break;
+                }
+                if (item.inlineText) {
+                    return i + 1;
+                }
+            } else if (!item.skip) {
+                return i + 1;
+            }
+        }
+        return line;
+    }
+};
+
 // Synchronizer based on .synctex file generated with SyncTex
 struct SyncTex : Synchronizer {
     SyncTex(Str syncfilename, Str pdffilename, EngineBase* engineIn) : Synchronizer(syncfilename, pdffilename) {
@@ -80,6 +236,7 @@ struct SyncTex : Synchronizer {
 
     EngineBase* engine; // needed for converting between coordinate systems
     synctex_scanner_p scanner;
+    TexSyncSource source;
 };
 #endif
 
@@ -852,6 +1009,149 @@ static int SelectSyncTexPage(synctex_scanner_p scanner, const Vec<SyncTexHit>& h
     return hits[0].page;
 }
 
+// Front matter can be typeset on a different page from the line that declared it.
+// Use literal words up to the first TeX expression, with a shorter phrase for
+// addresses or footnotes broken across printed lines.
+static bool FindTexDeclaration(EngineBase* engine, const TexSyncLine& src, int* page, Vec<Rect>& rects) {
+    bool address = str::Eq(src.command, StrL("address")) || str::Eq(src.command, StrL("email"));
+    bool section = str::Eq(src.command, StrL("section")) || str::Eq(src.command, StrL("subsection"));
+    if (!address && !section && !str::Eq(src.command, StrL("thanks")) && !str::Eq(src.command, StrL("author")) &&
+        !str::Eq(src.command, StrL("title"))) {
+        return false;
+    }
+    Str phrase = src.arg;
+    int prefix = 0, words = 0;
+    for (int i = 0; i < len(phrase); i++) {
+        char c = phrase.s[i];
+        if (strchr("$\\{}~^_#&", c)) {
+            phrase.len = i;
+            break;
+        }
+        if (str::IsWs(c) && i && !str::IsWs(phrase.s[i - 1]) && ++words == 5) {
+            prefix = i;
+        }
+    }
+    if (section && len(phrase) != len(src.arg)) {
+        return false;
+    }
+    phrase = TrimTex(phrase);
+    if (len(phrase) < 4) {
+        return false;
+    }
+    TextSearch search(engine);
+    // Prefer the SyncTeX page. Addresses are often printed at the end; titles
+    // and author names are also repeated in running headers after the title page.
+    int candidates[] = {*page, address ? engine->PageCount() : 1, address ? 1 : engine->PageCount()};
+    for (int i = 0; i < dimofi(candidates); i++) {
+        int candidate = candidates[i];
+        if (i > 0 && (section || candidate == *page)) {
+            continue;
+        }
+        Vec<TextSel>* match = search.FindFirstOnPage(candidate, phrase);
+        if (!match && prefix) {
+            match = search.FindFirstOnPage(candidate, Str(phrase.s, prefix));
+        }
+        if (match && len(*match) && (*match)[0].pageNo == candidate) {
+            if (section) {
+                bool overlaps = false;
+                for (Rect box : rects) {
+                    overlaps |= !box.Intersect((*match)[0].rect).IsEmpty();
+                }
+                if (!overlaps) {
+                    continue;
+                }
+            }
+            *page = candidate;
+            VecReset(rects);
+            for (const TextSel& sel : *match) {
+                if (sel.pageNo == candidate) {
+                    VecAppend(rects, sel.rect);
+                }
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void KeepTexBodyEdge(Vec<Rect>& rects, int step) {
+    Rect edge;
+    for (Rect r : rects) {
+        if (r.IsEmpty()) {
+            continue;
+        }
+        if (edge.IsEmpty() || ((r.y - edge.y) + (r.dy - edge.dy) * 0.5f) * step < 0) {
+            edge = r;
+        }
+    }
+    if (edge.IsEmpty()) {
+        return;
+    }
+    // A formula may have separate boxes for its number, subscripts and full
+    // row. Prefer the widest box centred on the same row as the extreme hit.
+    Rect row = edge;
+    for (Rect r : rects) {
+        float delta = std::abs((r.y - edge.y) + (r.dy - edge.dy) * 0.5f);
+        if (r.dx > row.dx && delta < std::min(edge.dy, r.dy) * 0.5f) {
+            row = r;
+        }
+    }
+    VecReset(rects);
+    VecAppend(rects, row);
+}
+
+// A proof-ending symbol can be placed on the next visual line after its text.
+static void IncludeProofEnd(EngineBase* engine, int page, Vec<Rect>& rects) {
+    if (len(rects) != 1) {
+        return;
+    }
+    Rect last = rects[0];
+    int n = 0;
+    Rect* coords = nullptr;
+    Str text = engine->GetTextForPage(page, &n, &coords);
+    Rect nearest;
+    for (int i = 0, byte = 0; coords && i < n && byte < len(text); i++) {
+        int c = Utf8CodepointNext(text, byte);
+        if (c != 0x25a1 && c != 0x220e) {
+            continue;
+        }
+        Rect glyph = coords[i];
+        int mid = glyph.y + glyph.dy / 2;
+        if (!glyph.IsEmpty() && mid >= last.y && mid <= last.y + 3 * last.dy &&
+            (nearest.IsEmpty() || glyph.y < nearest.y)) {
+            nearest = glyph;
+        }
+    }
+    if (!nearest.IsEmpty()) {
+        rects[0] = nearest;
+    }
+}
+
+// Generated lists may tag their running header and footer with the source
+// line that prints the list. Start at the first box after the preceding text.
+static void FindListStart(synctex_scanner_p scanner, Str path, int prior, int page, Vec<Rect>& rects) {
+    if (SynctexDisplayQueryWithVariants(scanner, path, prior, 0) <= 0) {
+        return;
+    }
+    float bottom = 0;
+    while (auto node = synctex_scanner_next_result(scanner)) {
+        if (synctex_node_page(node) != page) {
+            return;
+        }
+        bottom = std::max(bottom, synctex_node_box_visible_v(node));
+    }
+    Rect first;
+    for (Rect r : rects) {
+        if (!r.IsEmpty() && r.y >= bottom && (first.IsEmpty() || r.y < first.y)) {
+            first = r;
+        }
+    }
+    if (!first.IsEmpty()) {
+        VecReset(rects);
+        VecAppend(rects, first);
+    }
+}
+
 int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect>& rects) {
     logf("SyncTex::SourceToDoc: '%s', line: %d, col: %d\n", srcfilename, line, col);
     int res = RebuildIndexIfNeeded();
@@ -866,18 +1166,42 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
     TempStr srcfilepath = srcfilename;
     // convert the source file to an absolute path
     if (!path::IsAbsolute(srcfilename)) {
-        srcfilepath = PrependDir(srcfilename);
+        srcfilepath = PrependDirTemp(srcfilename);
     }
     if (len(srcfilepath) == 0) {
         return PDFSYNCERR_OUTOFMEMORY;
     }
 
-    int ret = SynctexDisplayQueryWithVariants(this->scanner, srcfilepath, line, col);
-
-    if (-1 == ret) {
-        return PDFSYNCERR_UNKNOWN_SOURCEFILE;
+    // Resolve the editor's path through SyncTeX before reading it as TeX.
+    int ret = SynctexDisplayQueryWithVariants(scanner, srcfilepath, line, col);
+    if (ret <= 0) {
+        return ret < 0 ? PDFSYNCERR_UNKNOWN_SOURCEFILE : PDFSYNCERR_NOSYNCPOINT_FOR_LINERECORD;
     }
-    if (0 == ret) {
+    source.Load(srcfilepath);
+    int originalLine = line;
+    int edge = 0;
+    if (line >= 1 && line <= len(source.lines)) {
+        const auto& current = source.lines[line - 1];
+        edge = current.skip && str::Eq(current.text, StrL("\\par")) ? -1 : current.boundary;
+        if (current.inlineText) {
+            edge = 0;
+        }
+        if (edge) {
+            line = source.BodyLine(line, edge);
+            if (line == originalLine) {
+                edge = 0;
+            }
+        }
+    }
+    if (line != originalLine) {
+        ret = SynctexDisplayQueryWithVariants(scanner, srcfilepath, line, 0);
+        if (ret <= 0) {
+            line = originalLine;
+            edge = 0;
+            ret = SynctexDisplayQueryWithVariants(scanner, srcfilepath, line, col);
+        }
+    }
+    if (ret <= 0) {
         return PDFSYNCERR_NOSYNCPOINT_FOR_LINERECORD;
     }
 
@@ -911,9 +1235,65 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
         return PDFSYNCERR_NOSYNCPOINT_FOR_LINERECORD;
     }
     *page = multiplePages ? SelectSyncTexPage(scanner, hits, tag, mappedLine) : hits[0].page;
+    const TexSyncLine targetLine = line >= 1 && line <= len(source.lines) ? source.lines[line - 1] : TexSyncLine{};
+    Vec<Rect> caption;
+    bool hasInk = false;
+    for (const auto& hit : hits) {
+        hasInk |= hit.page == *page && !hit.box.IsEmpty();
+    }
     for (const SyncTexHit& hit : hits) {
-        if (hit.page == *page) {
-            VecAppend(rects, hit.box.Round());
+        if (hit.page != *page || (hasInk && hit.box.IsEmpty())) {
+            continue;
+        }
+        Rect box = hit.box.Round();
+        VecAppend(rects, box);
+        if (str::Eq(targetLine.command, StrL("caption")) &&
+            synctex_edit_query(scanner, *page, hit.box.x + hit.box.dx / 2, hit.box.y + hit.box.dy / 2) > 0) {
+            auto node = synctex_scanner_next_result(scanner);
+            if (node && synctex_node_tag(node) == tag && synctex_node_line(node) == line) {
+                VecAppend(caption, box);
+            }
+        }
+    }
+    if (len(caption)) {
+        rects = caption;
+    }
+    if (line >= 1 && line <= len(source.lines)) {
+        const auto* target = &source.lines[line - 1];
+        if (str::Eq(target->text, StrL("\\maketitle"))) {
+            for (int i = line - 2; i >= 0; i--) {
+                if (str::Eq(source.lines[i].command, StrL("title"))) {
+                    target = &source.lines[i];
+                    break;
+                }
+            }
+        }
+        FindTexDeclaration(engine, *target, page, rects);
+        if (!edge && str::ContainsChar(target->text, '&')) {
+            // The split/aligned environment may attach every visual row to its
+            // closing line. The two boundary rows still have a known order.
+            for (int step : {1, -1}) {
+                int neighbor = line - 1 - step;
+                if (neighbor >= 0 && neighbor < len(source.lines)) {
+                    const auto& bound = source.lines[neighbor];
+                    int other = line - 1 + step;
+                    if (bound.boundary == step && other >= 0 && other < len(source.lines) &&
+                        source.lines[other].boundary != -step &&
+                        (str::Eq(bound.arg, StrL("split")) || str::Eq(bound.arg, StrL("aligned")))) {
+                        edge = step;
+                        break;
+                    }
+                }
+            }
+        }
+        if (edge) {
+            KeepTexBodyEdge(rects, edge);
+            const auto& origin = source.lines[originalLine - 1];
+            if (origin.boundary == -1 && str::Eq(origin.arg, StrL("proof"))) {
+                IncludeProofEnd(engine, *page, rects);
+            }
+        } else if (str::Eq(target->command, StrL("printbibliography"))) {
+            FindListStart(scanner, srcfilepath, source.BodyLine(line, -1), *page, rects);
         }
     }
     return PDFSYNCERR_SUCCESS;

@@ -86,6 +86,51 @@ export async function testit(): Promise<void> {
             throw new Error(`line ${line}: expected page ${expected}, got ${result}`);
           }
         }
+
+        const lines = Array<string>(32).fill("");
+        lines[2] = "\\begin{remark}[Note] % paragraph break";
+        lines[3] = "  \\label{note}";
+        lines[4] = "\\par";
+        lines[5] = "% a comment";
+        lines[6] = "First paragraph.";
+        lines[7] = "Last paragraph.";
+        lines[8] = "\\par % end the paragraph";
+        lines[9] = "\\end{remark}";
+        lines[10] = "\\title{page 2 bottom}";
+        lines[11] = "\\begin{empty}";
+        lines[12] = "\\end{empty}";
+        lines[13] = "\\begin{outer}";
+        lines[14] = "\\begin{empty}";
+        lines[15] = "\\end{empty}";
+        lines[16] = "\\begin{inner}";
+        lines[19] = "Nested body.";
+        lines[20] = "\\end{inner}";
+        lines[21] = "\\end{outer}";
+        lines[24] = "\\begin{remark} Inline content.";
+        lines[25] = "\\end{remark}";
+        lines[26] = "\\begin{verbatim}";
+        lines[27] = "\\par";
+        lines[28] = "\\end{verbatim}";
+        writeFileSync(src, lines.join("\r\n"));
+        const target = async (line: number) => {
+          const [, result] = await client.request(ControlCommand.TestSynctex, [pdf, src, line, 1]);
+          return String(result).replace(/ src=.*? line=\d+/, "");
+        };
+        for (const [from, to] of [
+          [3, 7],
+          [9, 8],
+          [10, 8],
+          [14, 20],
+          [22, 20],
+          [26, 25],
+          [27, 28],
+          [29, 28],
+        ]) {
+          if ((await target(from)) !== (await target(to))) throw new Error(`line ${from} should use body line ${to}`);
+        }
+        if (!(await target(11)).includes("page=2")) throw new Error("title should match printed text");
+        if (!(await target(12)).includes("page=1"))
+          throw new Error("empty environment should keep its original target");
       },
       ["-lang", "en", "-appdata", dir, pdf],
     );
