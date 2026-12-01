@@ -290,6 +290,7 @@ LoadArgs::~LoadArgs() {
     delete fileArgs;
     str::Free(fileName);
     str::Free(displayName);
+    str::Free(requestPassword);
 }
 
 Str LoadArgs::FilePath() const {
@@ -325,6 +326,7 @@ LoadArgs* LoadArgs::Clone() {
     res->engine = this->engine;
     res->initialDisplayMode = this->initialDisplayMode;
     res->initialZoom = this->initialZoom;
+    res->requestPassword = str::Dup(requestPassword);
     res->ebookLayoutAspect = this->ebookLayoutAspect;
     res->skipHistory = this->skipHistory;
     res->deferTabUpdate = this->deferTabUpdate;
@@ -535,13 +537,52 @@ void EndDocumentLoad(Str file) {
 
 static bool gShowPassword = false;
 
+// Background loads also consult the command-line password.
+static Mutex gCliPasswordLock;
+static str::Builder gReusePassword;
+
+// Options and file opens arrive separately. The UI thread pairs them before
+// handing the load to a worker, which may start after another invocation.
+static StrVec gPendingPwdPaths;
+static StrVec gPendingPasswords;
+
+static void QueueFilePassword(Str path, Str password) {
+    int idx = gPendingPwdPaths.FindI(path);
+    if (idx < 0) {
+        gPendingPwdPaths.Append(path);
+        gPendingPasswords.Append(password);
+    } else {
+        gPendingPasswords.SetAt(idx, password);
+    }
+}
+
+static void BindFilePassword(LoadArgs* args) {
+    int idx = gPendingPwdPaths.FindI(args->FilePath());
+    if (idx < 0) {
+        return;
+    }
+    str::ReplaceWithCopy(&args->requestPassword, gPendingPasswords[idx]);
+    gPendingPasswords.RemoveAt(idx);
+    gPendingPwdPaths.RemoveAt(idx);
+    if (gPendingPwdPaths.IsEmpty()) {
+        gPendingPasswords.Reset();
+        gPendingPwdPaths.Reset();
+    }
+}
+
+TempStr CliPasswordTemp() {
+    ScopedMutex lock(&gCliPasswordLock);
+    return gCli ? str::DupTemp(gCli->password) : Str{};
+}
+
 class HwndPasswordUI : public PasswordUI {
     HWND hwnd;
+    Str requestPassword;
     int pwdIdx;
     bool triedCliPwd = false;
 
   public:
-    explicit HwndPasswordUI(HWND hwnd) : hwnd(hwnd), pwdIdx(0) {}
+    explicit HwndPasswordUI(HWND hwnd, Str password = {}) : hwnd(hwnd), requestPassword(password), pwdIdx(0) {}
 
     Str GetPassword(Str path, u8* fileDigest, u8 decryptionKeyOut[32], bool* saveKey) override;
     bool ConfirmCaj2pdfDownload() override;
@@ -606,9 +647,11 @@ Str HwndPasswordUI::GetPassword(Str path, u8* fileDigest, u8 decryptionKeyOut[32
 
     *saveKey = false;
 
-    if (!triedCliPwd && gCli && gCli->password) {
+    if (!triedCliPwd) {
         triedCliPwd = true;
-        return str::Dup(gCli->password);
+        if (Str password = requestPassword ? requestPassword : CliPasswordTemp()) {
+            return str::Dup(password);
+        }
     }
 
     // try the list of default passwords before asking the user
@@ -3904,7 +3947,7 @@ static void LoadDocumentAsync(LoadDocumentAsyncData* d) {
         file::gFileCopyProgressCb = MkFunc1<CopyProgressState, file::CopyProgress*>(OnFileCopyProgress, &copyState);
     }
 
-    HwndPasswordUI pwdUI(args->hwndPwdParent);
+    HwndPasswordUI pwdUI(args->hwndPwdParent, args->requestPassword);
     bool chmInFixedUI = gSettings->chmUI.useFixedPageUI;
     if (!engine) {
         engine = CreateEngineFromFile(path, &pwdUI, chmInFixedUI);
@@ -4013,6 +4056,7 @@ static float EbookLayoutAspectForLoad(LoadArgs* args, MainWindow* win) {
 static void MaybeDetachEphemeralHostFile(LoadArgs* args);
 
 void StartLoadDocument(LoadArgs* argsIn) {
+    BindFilePassword(argsIn);
     if (gCrashOnOpen) {
         log(StrL("LoadDocumentAsync: about to call CrashMe()\n"));
         CrashMe();
@@ -4133,7 +4177,7 @@ void StartLoadDocument(LoadArgs* argsIn) {
         bool isMd = ShouldUseBrowserView(kind);
         if (isChm || isMd) {
             // TODO: repeating the code below
-            HwndPasswordUI pwdUI(win->hwndFrame ? win->hwndFrame : nullptr);
+            HwndPasswordUI pwdUI(win->hwndFrame ? win->hwndFrame : nullptr, args->requestPassword);
             EngineBase* engine = args->engine;
             StartLoadingMessageTimer(args->targetTab);
             args->ctrl = CreateControllerForEngineOrFile(engine, path, &pwdUI, win);
@@ -4274,6 +4318,7 @@ static void MaybeDetachEphemeralHostFile(LoadArgs* args) {
 
 // reads page count and creates a child element for each page
 MainWindow* LoadDocument(LoadArgs* args) {
+    BindFilePassword(args);
     if (gCrashOnOpen) {
         log(StrL("LoadDocument: about to call CrashMe()\n"));
         CrashMe();
@@ -4321,7 +4366,7 @@ MainWindow* LoadDocument(LoadArgs* args) {
 
     BeginDocumentLoad(path);
     auto timeStart = TimeGet();
-    HwndPasswordUI pwdUI(win->hwndFrame);
+    HwndPasswordUI pwdUI(win->hwndFrame, args->requestPassword);
     DocController* ctrl = nullptr;
     if (!args->lazyLoad) {
         ctrl = CreateControllerForEngineOrFile(args->engine, path, &pwdUI, win);
@@ -14086,6 +14131,142 @@ static int MouseSideButtonCmd(LPARAM lp) {
     return AcceleratorCmd(vk, ctrl, shift, alt);
 }
 
+// A DDE client may open files, but only a real launch of this executable may
+// replace the editor command. Confirm the exact request with its live sender.
+constexpr ULONG_PTR kCopyDataReuseOptions = 0x52657573; // 'Reus'
+constexpr const WCHAR* kReuseSenderClass = L"SumatraPDF-ReuseOptionsSender";
+
+static bool SameTokenSid(HANDLE first, HANDLE second, TOKEN_INFORMATION_CLASS info) {
+    struct TokenSid {
+        SID_AND_ATTRIBUTES value;
+        BYTE storage[SECURITY_MAX_SID_SIZE];
+    } a{}, b{};
+    DWORD size = 0;
+    return GetTokenInformation(first, info, &a, sizeof(a), &size) &&
+           GetTokenInformation(second, info, &b, sizeof(b), &size) && EqualSid(a.value.Sid, b.value.Sid);
+}
+
+static bool IsReusePeer(HWND hwnd, const WCHAR* expectedClass) {
+    DWORD pid = 0;
+    WCHAR cls[80]{};
+    if (!GetClassNameW(hwnd, cls, dimof(cls)) || !wstr::Eq(cls, expectedClass) ||
+        !GetWindowThreadProcessId(hwnd, &pid) || pid == GetCurrentProcessId()) {
+        return false;
+    }
+    AutoCloseHandle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    WCHAR* path = AllocArray<WCHAR>(GetTempArena(), 32768);
+    DWORD length = 32768;
+    if (!process.IsValid() || !QueryFullProcessImageNameW(process, 0, path, &length) ||
+        !str::EqI(ToUtf8Temp(WStr(path, (int)length)), GetSelfExePathTemp())) {
+        return false;
+    }
+    HANDLE peerToken = nullptr, selfToken = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &peerToken)) {
+        return false;
+    }
+    AutoCloseHandle peer(peerToken);
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &selfToken)) {
+        return false;
+    }
+    AutoCloseHandle self(selfToken);
+    return SameTokenSid(peer, self, TokenUser) && SameTokenSid(peer, self, TokenIntegrityLevel);
+}
+
+struct ReuseRequest {
+    HWND target;
+    COPYDATASTRUCT data;
+};
+
+static LRESULT CALLBACK ReuseSenderProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg != WM_COPYDATA) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    auto* request = (ReuseRequest*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    auto* copy = (const COPYDATASTRUCT*)lp;
+    return request && request->target == (HWND)wp && copy && copy->dwData == kCopyDataReuseOptions &&
+           copy->cbData == request->data.cbData && copy->lpData &&
+           memcmp(copy->lpData, request->data.lpData, copy->cbData) == 0;
+}
+
+static bool SendReuseOptions(HWND target, const Flags& flags) {
+    if (!IsReusePeer(target, kFrameClassName)) {
+        return false;
+    }
+    WNDCLASSW cls{};
+    cls.hInstance = GetModuleHandleW(nullptr);
+    cls.lpfnWndProc = ReuseSenderProc;
+    cls.lpszClassName = kReuseSenderClass;
+    if (!RegisterClassW(&cls)) {
+        return false;
+    }
+    defer {
+        UnregisterClassW(kReuseSenderClass, cls.hInstance);
+    };
+    HWND sender =
+        CreateWindowExW(0, kReuseSenderClass, nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, cls.hInstance, nullptr);
+    if (!sender) {
+        return false;
+    }
+    defer {
+        DestroyWindow(sender);
+    };
+
+    // NUL-terminated UTF-8 fields: command line, SyncTeX origin, then the
+    // documents resolved in the launcher's working directory (including .lnk).
+    str::Builder payload;
+    payload.Append(ToUtf8Temp(WStr(GetCommandLineW())));
+    payload.AppendChar(0);
+    if (flags.forwardSearchOrigin) {
+        payload.Append(path::NormalizeTemp(flags.forwardSearchOrigin));
+    }
+    payload.AppendChar(0);
+    for (Str path : flags.fileNames) {
+        payload.Append(path::NormalizeTemp(path));
+        payload.AppendChar(0);
+    }
+    Str bytes = ToStr(payload);
+    ReuseRequest request{target, {kCopyDataReuseOptions, (DWORD)len(bytes), bytes.s}};
+    SetWindowLongPtrW(sender, GWLP_USERDATA, (LONG_PTR)&request);
+    return SendMessageW(target, WM_COPYDATA, (WPARAM)sender, (LPARAM)&request.data) != 0;
+}
+
+static bool ReceiveReuseOptions(MainWindow* win, HWND sender, COPYDATASTRUCT* data) {
+    if (!win || gPluginMode || gForTesting || gCli->restrictedUse || !data || !data->lpData ||
+        data->dwData != kCopyDataReuseOptions || data->cbData < 3 || data->cbData > INT_MAX ||
+        !IsReusePeer(sender, kReuseSenderClass)) {
+        return false;
+    }
+    DWORD_PTR verified = 0;
+    if (!SendMessageTimeoutW(sender, WM_COPYDATA, (WPARAM)win->hwndFrame, (LPARAM)data, SMTO_BLOCK | SMTO_ABORTIFHUNG,
+                             2000, &verified) ||
+        !verified) {
+        return false;
+    }
+
+    const char* cmd = (const char*)data->lpData;
+    const char* end = cmd + data->cbData;
+    if (end[-1] != 0) {
+        return false;
+    }
+    const char* origin = cmd + strlen(cmd) + 1;
+    if (origin >= end) {
+        return false;
+    }
+    Arena* arena = ArenaNew();
+    defer {
+        ArenaDelete(arena);
+    };
+    Flags options;
+    ParseFlags(arena, ToWStrTemp(Str(cmd)), options);
+    options.forwardSearchOrigin = Str(origin);
+    options.fileNames.Reset();
+    for (const char* path = origin + strlen(origin) + 1; path < end; path += strlen(path) + 1) {
+        options.fileNames.Append(Str(path));
+    }
+    ApplyReuseOptions(win, options);
+    return true;
+}
+
 static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     DpiScope dpiScope(hwnd);
     MainWindow* win = FindMainWindowByHwnd(hwnd);
@@ -14492,6 +14673,9 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             return OnDDETerminate(hwnd, wp, lp);
 
         case WM_COPYDATA:
+            if (wp) {
+                return ReceiveReuseOptions(win, (HWND)wp, (COPYDATASTRUCT*)lp);
+            }
             return OnCopyData(hwnd, wp, lp);
 
         case WM_TIMER:
@@ -14807,6 +14991,31 @@ static void MaybeStartSearch(MainWindow* win, Str searchTerm) {
     StartSearchFromCommandLine(win, searchTerm);
 }
 
+static void ApplyDocumentFlags(MainWindow* win, const Flags& flags) {
+    FlagsEnterFullscreen(flags, win);
+    if (flags.hasStartView) {
+        SwitchToDisplayMode(win, flags.startView);
+    }
+    if (flags.startZoom != kInvalidZoom) {
+        SmartZoom(win, flags.startZoom, nullptr, false);
+    }
+    DisplayModel* dm = win->AsFixed();
+    if (dm && (flags.startScroll.x != -1 || flags.startScroll.y != -1)) {
+        ScrollState ss = dm->GetScrollState();
+        ss.x = flags.startScroll.x;
+        ss.y = flags.startScroll.y;
+        dm->SetScrollState(ss);
+    }
+    if (flags.forwardSearchOrigin && flags.forwardSearchLine && dm && dm->pdfSync) {
+        int page;
+        Vec<Rect> rects;
+        TempStr srcPath = path::NormalizeTemp(flags.forwardSearchOrigin);
+        int ret = dm->pdfSync->SourceToDoc(srcPath, flags.forwardSearchLine, 0, &page, rects);
+        ShowForwardSearchResult(win, srcPath, flags.forwardSearchLine, 0, ret, page, rects);
+    }
+    MaybeStartSearch(win, flags.search);
+}
+
 static MainWindow* LoadOnStartup(Str filePath, const Flags& flags, bool isFirstWin) {
     LoadArgs args(filePath, nullptr);
     args.showWin = !(flags.printDialog && flags.exitWhenDone) && !gPluginMode;
@@ -14839,28 +15048,7 @@ static MainWindow* LoadOnStartup(Str filePath, const Flags& flags, bool isFirstW
     if (!win->IsDocLoaded() || !isFirstWin) {
         return win;
     }
-    FlagsEnterFullscreen(flags, win);
-    if (flags.startView != DisplayMode::Automatic) {
-        SwitchToDisplayMode(win, flags.startView);
-    }
-    if (flags.startZoom != kInvalidZoom) {
-        SmartZoom(win, flags.startZoom, nullptr, false);
-    }
-    if ((flags.startScroll.x != -1 || flags.startScroll.y != -1) && win->AsFixed()) {
-        DisplayModel* dm = win->AsFixed();
-        ScrollState ss = dm->GetScrollState();
-        ss.x = flags.startScroll.x;
-        ss.y = flags.startScroll.y;
-        dm->SetScrollState(ss);
-    }
-    if (flags.forwardSearchOrigin && flags.forwardSearchLine && win->AsFixed() && win->AsFixed()->pdfSync) {
-        int page;
-        Vec<Rect> rects;
-        TempStr srcPath = path::NormalizeTemp(flags.forwardSearchOrigin);
-        int ret = win->AsFixed()->pdfSync->SourceToDoc(srcPath, flags.forwardSearchLine, 0, &page, rects);
-        ShowForwardSearchResult(win, srcPath, flags.forwardSearchLine, 0, ret, page, rects);
-    }
-    MaybeStartSearch(win, flags.search);
+    ApplyDocumentFlags(win, flags);
     return win;
 }
 
@@ -16595,8 +16783,82 @@ static void ApplyHtmlBackendFlag(Str name) {
     }
 }
 
+bool HasReuseOptions(const Flags& flags) {
+    return flags.inverseSearchCmdLine || flags.invertColors || len(flags.globalPrefArgs) ||
+           !flags.windowPos.IsEmpty() || flags.lang || flags.password || flags.htmlBackend ||
+           (!len(flags.fileNames) && !IsSimpleOpenCase(flags, true));
+}
+
+void ApplyReuseOptions(MainWindow* win, const Flags& flags) {
+    bool inverseChanged =
+        flags.inverseSearchCmdLine &&
+        (!gSettings->enableTeXEnhancements || !str::Eq(gSettings->inverseSearchCmdLine, flags.inverseSearchCmdLine));
+    UpdateSettings(flags);
+    SetCurrentLanguageAndRefreshUI(flags.lang);
+    ApplyHtmlBackendFlag(flags.htmlBackend);
+    if (flags.password && len(flags.fileNames) == 0) {
+        ScopedMutex lock(&gCliPasswordLock);
+        gReusePassword.Reset(flags.password);
+        gCli->password = ToStr(gReusePassword);
+    } else if (flags.password) {
+        for (Str path : flags.fileNames) {
+            FileArgs* args = ParseFileArgs(path);
+            AutoDelete deleteArgs(args);
+            Str file = args ? args->cleanPath : path;
+            WindowTab* tab = FindTabByFilePath(file);
+            if (flags.inNewWindow || flags.inNewWindowTabs || !tab || !tab->IsDocLoaded()) {
+                QueueFilePassword(file, flags.password);
+            }
+        }
+    }
+
+    if (!flags.windowPos.IsEmpty()) {
+        gCli->windowPos = flags.windowPos;
+        if (!flags.inNewWindow && !flags.inNewWindowTabs) {
+            MainWindow* target = win;
+            if (len(flags.fileNames) > 0) {
+                if (auto* other = FindMainWindowByFile(flags.fileNames[0], false)) {
+                    target = other;
+                }
+            }
+            if (target->IsFullScreenOrPresentation()) {
+                ExitFullScreen(target);
+            }
+            if (IsZoomed(target->hwndFrame) || IsIconic(target->hwndFrame)) {
+                ShowWindow(target->hwndFrame, SW_RESTORE);
+            }
+            Rect rect = flags.windowPos;
+            EnsureAreaVisibility(rect);
+            HwndMoveWindow(target->hwndFrame, &rect);
+        }
+    }
+
+    if (flags.globalPrefArgs.FindI(StrL("-bg-color")) >= 0 || flags.globalPrefArgs.FindI(StrL("-bgcolor")) >= 0) {
+        SetCurrentThemeFromSettings();
+        UpdateAfterThemeChange();
+    } else if (flags.invertColors || flags.globalPrefArgs.FindI(StrL("-set-color-range")) >= 0) {
+        UpdateDocumentColors();
+    }
+    if (inverseChanged || flags.invertColors || len(flags.globalPrefArgs) || !flags.windowPos.IsEmpty()) {
+        ScheduleSaveSettings();
+    }
+    if (len(flags.fileNames) == 0 && win->IsDocLoaded()) {
+        MaybeGoTo(win, flags.namedDest, flags.pageNumber);
+        ApplyDocumentFlags(win, flags);
+    }
+}
+
 static void LogCommandLine() {
-    TempStr s = ToUtf8Temp(GetCommandLineW());
+    WStr cmd(GetCommandLineW());
+    AutoFreeStrNode args(ParseCmdLine(cmd));
+    for (StrNode* arg = args.head; arg; arg = arg->next) {
+        if (str::EqI(arg->s, StrL("-pwd")) || str::EqI(arg->s, StrL("/pwd"))) {
+            // A launcher can also have the password in its own command line.
+            logf("Command line contains a password; ver %s\n", StrL(UPDATE_CHECK_VERA));
+            return;
+        }
+    }
+    TempStr s = ToUtf8Temp(cmd);
     logf("'%s'\n  ver %s\n", Str(s), StrL(UPDATE_CHECK_VERA));
     LogParentProcessChain();
 }
@@ -17243,7 +17505,7 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     {
         // search only applies if there's 1 file
         auto nFiles = len(flags.fileNames);
-        if (nFiles != 1) {
+        if (nFiles > 1) {
             flags.search = {};
         }
     }
@@ -17289,11 +17551,12 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
         }
     }
 
-    if (flags.printDialog || flags.stressTestPath || flags.configureRestrictedUse || gPluginMode || gForTesting) {
+    if (flags.printDialog || flags.stressTestPath || flags.configureRestrictedUse || flags.restrictedUse ||
+        gPluginMode || gForTesting) {
         // TODO: pass print request through to previous instance?
-    } else if (flags.reuseDdeInstance || flags.dde) {
+    } else if (flags.dde) {
         existingHwnd = FindWindowW(kFrameClassName, nullptr);
-    } else if (gSettings->reuseInstance) {
+    } else if (flags.reuseDdeInstance || gSettings->reuseInstance) {
         existingHwnd = existingInstanceHwnd;
     }
 
@@ -17305,6 +17568,15 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
 
     if (existingHwnd) {
         int nFiles = len(flags.fileNames);
+        bool hasOptions = HasReuseOptions(flags);
+        bool applied = hasOptions && SendReuseOptions(existingHwnd, flags);
+        if (hasOptions && !applied) {
+            logf("Existing instance did not accept command-line options\n");
+        }
+        if (!nFiles && hasOptions && !flags.inNewWindow && !flags.inNewWindowTabs) {
+            exitCode = applied ? 0 : 1;
+            goto Exit;
+        }
         // reusing an instance whose windows are all on other virtual desktops:
         // open the first file in a new window so it lands on the current desktop
         // (#5630). Subsequent files then open into that (now current) window.
@@ -17322,6 +17594,7 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
             }
             u32 newWindow = (reuseInNewWindow || userNewWindowTabs) ? 2 : 0;
             if (SendOpenFilesToExistingInstance(existingHwnd, paths, newWindow)) {
+                exitCode = !hasOptions || applied ? 0 : 1;
                 goto Exit;
             }
         }
@@ -17337,6 +17610,7 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
             OpenUsingDDE(existingHwnd, path, flags, isFirstWindow);
             flags.inNewWindow = savedInNewWindow;
         }
+        exitCode = !hasOptions || applied ? 0 : 1;
         if (0 == nFiles) {
             // https://github.com/sumatrapdfreader/sumatrapdf/issues/2306
             // if -new-window cmd-line flag given, create a new window

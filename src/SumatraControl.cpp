@@ -903,8 +903,8 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 AppendError(req, StrL("TestSearch expects string pdf, string needle, optional string password"));
                 break;
             }
-            if (len(password) == 0 && gCli) {
-                password = gCli->password;
+            if (len(password) == 0) {
+                password = CliPasswordTemp();
             }
             AppendTestResult(req, 0, SearchResultTemp(pdf, needle, password));
             break;

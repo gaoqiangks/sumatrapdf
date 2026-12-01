@@ -1509,6 +1509,19 @@ static void CopyDocumentLayoutToPageInfo(const DisplayModel* dm, const DocumentL
     }
 }
 
+static DisplayMode ResolveDisplayMode(DisplayMode mode, PageLayout layout) {
+    if (mode != DisplayMode::Automatic) {
+        return mode;
+    }
+    if (layout.type == PageLayout::Type::Facing) {
+        return layout.nonContinuous ? DisplayMode::Facing : DisplayMode::ContinuousFacing;
+    }
+    if (layout.type == PageLayout::Type::Book) {
+        return layout.nonContinuous ? DisplayMode::BookView : DisplayMode::ContinuousBookView;
+    }
+    return layout.nonContinuous ? DisplayMode::SinglePage : DisplayMode::Continuous;
+}
+
 // Call this before the first Relayout
 void DisplayModel::SetInitialViewSettings(DisplayMode newDisplayMode, int newStartPage, Size viewPort, int screenDPI) {
     totalViewPortSize = viewPort;
@@ -1524,28 +1537,9 @@ void DisplayModel::SetInitialViewSettings(DisplayMode newDisplayMode, int newSta
         startPage = newStartPage;
     }
 
-    displayMode = newDisplayMode;
+    displayMode = ResolveDisplayMode(newDisplayMode, engine->preferredLayout);
     presDisplayMode = newDisplayMode;
-    PageLayout layout = engine->preferredLayout;
-    if (DisplayMode::Automatic == displayMode) {
-        if (layout.type == PageLayout::Type::Single) {
-            displayMode = DisplayMode::Continuous;
-            if (layout.nonContinuous) {
-                displayMode = DisplayMode::SinglePage;
-            }
-        } else if (layout.type == PageLayout::Type::Facing) {
-            displayMode = DisplayMode::ContinuousFacing;
-            if (layout.nonContinuous) {
-                displayMode = DisplayMode::Facing;
-            }
-        } else if (layout.type == PageLayout::Type::Book) {
-            displayMode = DisplayMode::ContinuousBookView;
-            if (layout.nonContinuous) {
-                displayMode = DisplayMode::BookView;
-            }
-        }
-    }
-    displayR2L = layout.r2l;
+    displayR2L = engine->preferredLayout.r2l;
     BuildPagesInfo();
 }
 
@@ -3026,6 +3020,7 @@ void DisplayModel::GoToPage(int pageNo, int scrollY, bool addNavPt, int scrollX)
 }
 
 void DisplayModel::SetDisplayMode(DisplayMode newDisplayMode, bool keepContinuous) {
+    newDisplayMode = ResolveDisplayMode(newDisplayMode, engine->preferredLayout);
     if (keepContinuous && IsContinuous(displayMode)) {
         if (newDisplayMode == DisplayMode::SinglePage) {
             newDisplayMode = DisplayMode::Continuous;

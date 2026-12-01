@@ -79,6 +79,9 @@ struct Flags;
 
 // all defined in SumatraPDF.cpp
 extern Flags* gCli;
+TempStr CliPasswordTemp();
+bool HasReuseOptions(const Flags&);
+void ApplyReuseOptions(MainWindow*, const Flags&);
 
 extern Str gPluginURL;
 extern bool gMyWindowWasEmbedded;
@@ -266,6 +269,7 @@ struct LoadArgs {
     DisplayMode initialDisplayMode = DisplayMode::Automatic;
     float initialZoom = kInvalidZoom;
     float ebookLayoutAspect = 0;
+    Str requestPassword; // owned by this load, including off-thread engine creation
 
     DocController* ctrl = nullptr;
 

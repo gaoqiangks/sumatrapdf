@@ -164,11 +164,6 @@ bool IsBenchPagesInfo(Str s) {
     return str::EqI(s, StrL("loadonly")) || IsValidPageRange(s);
 }
 
-// -view [continuous][singlepage|facing|bookview]
-static void ParseViewMode(DisplayMode* mode, Str s) {
-    *mode = DisplayModeFromString(s, DisplayMode::Automatic);
-}
-
 static SeqStrings zoomValues =
     "fit page\0fitpage\0fit-page\0"
     "fit width\0fitwidth\0fit-width\0"
@@ -623,8 +618,7 @@ static void ParseFlagNodes(Arena* a, StrNode* firstArg, Flags& i, Str toolNames)
             continue;
         }
         if (arg == Arg::ReuseInstance) {
-            // for backwards compatibility, -reuse-instance reuses whatever
-            // instance has registered as DDE server
+            // Request reuse even when the profile's ReuseInstance setting is off.
             i.reuseDdeInstance = true;
             continue;
         }
@@ -701,7 +695,9 @@ static void ParseFlagNodes(Arena* a, StrNode* firstArg, Flags& i, Str toolNames)
             continue;
         }
         if (arg == Arg::View) {
-            ParseViewMode(&i.startView, param);
+            if (TryParseDisplayMode(param, &i.startView)) {
+                i.hasStartView = true;
+            }
             continue;
         }
         if (arg == Arg::Zoom) {

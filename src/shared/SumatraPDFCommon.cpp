@@ -3018,10 +3018,10 @@ bool IsSimpleOpenCase(const Flags& i, bool isFirstWin) {
     if (i.namedDest || i.pageNumber > 0) {
         return false;
     }
-    if (i.startView != DisplayMode::Automatic || i.startZoom != kInvalidZoom) {
+    if (i.hasStartView || i.startZoom != kInvalidZoom) {
         return false;
     }
-    if (i.startScroll.x != -1 && i.startScroll.y != -1) {
+    if (i.startScroll.x != -1 || i.startScroll.y != -1) {
         return false;
     }
     if (i.forwardSearchOrigin && i.forwardSearchLine) {
@@ -3064,10 +3064,12 @@ void OpenUsingDDE(HWND targetHwnd, Str path, Flags& i, bool isFirstWin) {
     } else if (i.pageNumber > 0 && isFirstWin) {
         cmd.Append(fmt("[GotoPage(\"%s\", %d)]", fullPath, i.pageNumber));
     }
-    if ((i.startView != DisplayMode::Automatic || i.startZoom != kInvalidZoom ||
-         i.startScroll.x != -1 && i.startScroll.y != -1) &&
-        isFirstWin) {
+    if (isFirstWin &&
+        (i.hasStartView || i.startZoom != kInvalidZoom || i.startScroll.x != -1 || i.startScroll.y != -1)) {
         Str viewModeStr = DisplayModeToString(i.startView);
+        if (i.hasStartView && i.startView == DisplayMode::Automatic) {
+            viewModeStr = kDdeDocumentLayout;
+        }
         cmd.Append(fmt("[SetView(\"%s\", \"%s\", %.2f, %d, %d)]", fullPath, viewModeStr, i.startZoom, i.startScroll.x,
                        i.startScroll.y));
     }
@@ -3085,9 +3087,6 @@ void OpenUsingDDE(HWND targetHwnd, Str path, Flags& i, bool isFirstWin) {
         cmd.Append(fmt("[%s(\"%s\")]", name, fullPath));
     }
 
-    if (i.reuseDdeInstance) {
-        targetHwnd = nullptr; // force DDEExecute
-    }
     SendMyselfDDE(ToStr(cmd), targetHwnd);
 }
 

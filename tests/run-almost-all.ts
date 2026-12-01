@@ -566,6 +566,7 @@ import { testit as insertImageReload } from "./insert-image-reload.ts";
 import { testit as appdataInvalidDir } from "./appdata-invalid-dir.ts";
 import { testit as mergeStructParents } from "./merge-struct-parents.ts";
 import { testit as reuseInstanceFullscreen } from "./reuse-instance-fullscreen.ts";
+import { testit as reuseInstanceInverseSearch } from "./reuse-instance-inverse-search.ts";
 import { testit as attachmentOpenExternal } from "./attachment-open-external.ts";
 import { testit as cbrNetworkUnrar } from "./cbr-network-unrar.ts";
 import { testit as fileLinkNoDest } from "./file-link-no-dest.ts";
@@ -1077,6 +1078,7 @@ export const tests: NamedTest[] = [
   ["appdata-invalid-dir", appdataInvalidDir],
   ["merge-struct-parents", mergeStructParents],
   ["reuse-instance-fullscreen", reuseInstanceFullscreen],
+  ["reuse-instance-inverse-search", reuseInstanceInverseSearch],
   ["attachment-open-external", attachmentOpenExternal],
   ["cbr-network-unrar", cbrNetworkUnrar],
   ["file-link-no-dest", fileLinkNoDest],

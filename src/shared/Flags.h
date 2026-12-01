@@ -63,6 +63,7 @@ struct Flags {
     int forwardSearchLine = 0;
     int pageNumber = -1;
     DisplayMode startView = DisplayMode::Automatic;
+    bool hasStartView = false;
     float startZoom = kInvalidZoom;
     int stressTestCycles = 1;
     int stressParallelCount = 1;

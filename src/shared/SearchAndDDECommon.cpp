@@ -811,7 +811,7 @@ Str HandleSetViewCmd(HWND hwnd, Str cmd, bool* ack) {
     }
 
     DisplayMode mode = DisplayModeFromString(viewMode, DisplayMode::Automatic);
-    if (mode != DisplayMode::Automatic) {
+    if (mode != DisplayMode::Automatic || str::EqI(viewMode, kDdeDocumentLayout)) {
         SwitchToDisplayMode(win, mode);
     }
 

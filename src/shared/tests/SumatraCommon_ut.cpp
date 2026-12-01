@@ -508,6 +508,13 @@ void ParseCommandLineTest() {
         ParseFlags(GetPermArena(), L"SumatraPDF.exe -zoom 35%", i);
         utassert(0 == len(i.fileNames));
         utassert(i.startZoom == 35.f);
+        utassert(!i.hasStartView);
+    }
+
+    {
+        Flags i;
+        ParseFlags(GetPermArena(), L"SumatraPDF.exe -view facing -view automatic", i);
+        utassert(i.hasStartView && i.startView == DisplayMode::Automatic);
     }
 
     {

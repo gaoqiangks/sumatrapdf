@@ -10,6 +10,8 @@ bool IsValidZoom(float zoomLevel);
 Str DisplayModeToString(DisplayMode mode);
 DisplayMode DisplayModeFromString(Str s, DisplayMode defVal);
 bool TryParseDisplayMode(Str s, DisplayMode* modeOut);
+// Legacy DDE SetView uses "automatic" to leave the current mode alone.
+constexpr Str kDdeDocumentLayout = StrL("document layout");
 bool IsPageAspectDisplayMode(Str s);
 bool GetPageAspectView(RectF page, DisplayMode* modeOut, float* zoomOut);
 float ZoomFromString(Str s, float defVal);
