@@ -72,7 +72,7 @@ void EnsureTestSettings() {
 // Headless synctex forward-search test for issue #5633. Loads the pdf, builds
 // the synctex index (decompressing .synctex/.synctex.gz as needed) and runs a
 // SourceToDoc query, returning a machine-readable result line.
-TempStr SynctexResultTemp(Str pdfPath, Str srcPath, int line) {
+TempStr SynctexResultTemp(Str pdfPath, Str srcPath, int line, bool includeRects) {
     str::Builder out;
     EngineBase* engine = CreateEngineFromFile(pdfPath, nullptr, false);
     if (!engine) {
@@ -90,6 +90,11 @@ TempStr SynctexResultTemp(Str pdfPath, Str srcPath, int line) {
             if (len(rects) > 0) {
                 Rect r = rects[0];
                 out.Append(fmt(" rect_x=%d rect_y=%d rect_dx=%d rect_dy=%d", r.x, r.y, r.dx, r.dy));
+                if (includeRects) {
+                    for (const Rect& box : rects) {
+                        out.Append(fmt(" box=%d,%d,%d,%d", box.x, box.y, box.dx, box.dy));
+                    }
+                }
             }
             out.Append(StrL("\n"));
             delete sync;

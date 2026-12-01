@@ -2,7 +2,7 @@
    License: GPLv3 */
 
 void EnsureTestSettings();
-TempStr SynctexResultTemp(Str pdfPath, Str srcPath, int line);
+TempStr SynctexResultTemp(Str pdfPath, Str srcPath, int line, bool includeRects);
 TempStr InverseSearchResultTemp(Str pdfPath, int pageNo, int x, int y);
 TempStr SearchResultTemp(Str pdfPath, Str needle, Str password = Str());
 enum class FindDirection {

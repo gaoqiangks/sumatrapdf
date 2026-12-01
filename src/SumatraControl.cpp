@@ -880,7 +880,9 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 AppendError(req, StrL("TestSynctex expects string pdf, string source, int line"));
                 break;
             }
-            AppendTestResult(req, 0, SynctexResultTemp(pdf, src, line));
+            i32 includeRects = 0;
+            IntArg(req, 3, includeRects);
+            AppendTestResult(req, 0, SynctexResultTemp(pdf, src, line, includeRects != 0));
             break;
         }
 
