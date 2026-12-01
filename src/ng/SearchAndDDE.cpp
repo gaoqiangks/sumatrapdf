@@ -49,7 +49,9 @@
 #include "Favorites.h"
 #include "Translations.h"
 #include "gui/AppShell.h"
+#include "VirtualDesktop.h"
 #include "SearchAndDDE.h"
+#include "gui/DocCanvas.h"
 #include "SearchAndDDECommon.h"
 #include "Toolbar.h"
 
@@ -141,7 +143,6 @@ void OnFindBarTextChanged(MainWindow* win) {
     int delay = FindDebounceDelayMs(nChars);
     // re-arming replaces the previous countdown, so each keystroke restarts it
     win->findDebounce.Arm(delay);
-    win->findDebouncePending = true;
 }
 
 // the shell's tick: runs the deferred search once the countdown expires
@@ -149,7 +150,6 @@ void FindDebounceTick(MainWindow* win, int elapsedMs) {
     if (!win->findDebounce.Tick(elapsedMs)) {
         return;
     }
-    win->findDebouncePending = false;
     if (!win->IsDocLoaded() || !NeedsFindUI(win)) {
         return;
     }
@@ -158,10 +158,8 @@ void FindDebounceTick(MainWindow* win, int elapsedMs) {
     }
 }
 
-// if a debounced search is pending, cancel the timer and start it now (so Enter
-// forces the search to start immediately). Returns true if one was pending.
-void FindDebounceStop(MainWindow* win) {
-    win->findDebounce.Cancel();
+bool FindDebouncePending(MainWindow* win) {
+    return win->findDebounce.IsArmed();
 }
 
 // ng's find buttons read the find state on every frame
@@ -212,7 +210,6 @@ void UpdateFindStatus(UpdateFindStatusData* d) {
 
 // cancel a pending debounced find-as-you-type search
 void CancelPendingFind(MainWindow* win) {
-    win->findDebouncePending = false;
     win->findDebounce.Cancel();
 }
 
@@ -242,6 +239,21 @@ void ForwardSearchMarkTick(MainWindow* win, int elapsedMs) {
         win->fwdSearchMark.hide.Arm(kHideFwdSearchMarkDecayIntervalInMs);
     }
     AppShellInvalidate(win);
+}
+
+// ng: orig's kFindFlashTimerID handler in Canvas.cpp
+void FindFlashTick(MainWindow* win, int elapsedMs) {
+    if (!win || !win->findFlash.next.Tick(elapsedMs)) {
+        return;
+    }
+    if (FindFlashStep(win)) {
+        win->findFlash.next.Arm(kFindFlashIntervalMs);
+    }
+    AppShellInvalidate(win);
+}
+
+void ArmFindFlashTimer(MainWindow* win, int delayMs) {
+    win->findFlash.next.Arm(delayMs);
 }
 
 // starts fading the forward search mark after delayMs
@@ -316,7 +328,7 @@ TempStr FindStateResultTemp(MainWindow* win) {
     // page of the active hit (0: none), whether a search is still running
     // and the page in view (orig's TestFindUiState fields)
     int hitPage = (ts && len(ts->result) > 0) ? ts->result[0].pageNo : 0;
-    bool busy = win->findThread || win->findCountThread || win->findDebouncePending;
+    bool busy = win->findThread || win->findCountThread || FindDebouncePending(win);
     int page = win->ctrl ? win->ctrl->CurrentPageNo() : 0;
     out.Append(fmt("hitPage=%d busy=%d page=%d\n", hitPage, busy ? 1 : 0, page));
     return ToStrTemp(out);
@@ -348,12 +360,41 @@ MainWindow* LastActiveWindow() {
 }
 
 // the window an Open with newWindow set should land in: an existing empty one,
-// or a brand new one
+// or a brand new one. An empty window must be on the current virtual desktop: a
+// new-window request exists to avoid a desktop switch (#5630), in every
+// OpenOnOtherDesktop mode. Under move, an empty window elsewhere is pulled here.
 static MainWindow* WindowForNewWindowOpen() {
+    MainWindow* elsewhere = nullptr;
     for (MainWindow* w : gWindows) {
-        if (!HasOpenedDocuments(w)) {
+        if (HasOpenedDocuments(w)) {
+            continue;
+        }
+        if (IsWinOnCurrentDesktop(w)) {
             return w;
         }
+        elsewhere = w;
+    }
+    if (elsewhere && BringWinHere(elsewhere)) {
+        return elsewhere;
+    }
+    return CreateAndShowMainWindow(nullptr);
+}
+
+// Window to load a new document into: the last active one, unless focusing it
+// would switch desktops; then another window here, the last active one pulled
+// here (move), or a new window (copy).
+static MainWindow* FindWinToLoadInto() {
+    MainWindow* last = LastActiveWindow();
+    if (!last || CanFocusWinHere(last)) {
+        return last;
+    }
+    for (MainWindow* w : gWindows) {
+        if (CanFocusWinHere(w)) {
+            return w;
+        }
+    }
+    if (BringWinHere(last)) {
+        return last;
     }
     return CreateAndShowMainWindow(nullptr);
 }
@@ -439,7 +480,7 @@ Str HandleOpenCmd(Str cmd, bool* ack) {
     }
     bool doLoad = true;
     if (!win) {
-        win = FindMainWindowByFile(filePath, focusTab);
+        win = focusTab ? FindMainWindowToActivate(filePath) : FindMainWindowByFile(filePath, false);
         if (win) {
             doLoad = false;
             if (!win->IsDocLoaded()) {
@@ -449,7 +490,7 @@ Str HandleOpenCmd(Str cmd, bool* ack) {
         }
     }
     if (!win) {
-        win = (nWindows == 1) ? gWindows[0] : LastActiveWindow();
+        win = (nWindows == 1 && CanFocusWinHere(gWindows[0])) ? gWindows[0] : FindWinToLoadInto();
     }
 
     if (doLoad) {
@@ -527,9 +568,6 @@ Handle all commands as defined in Commands.h
 eg: [CmdClose] or [CmdCreateAnnotHighlight #00ff00 openEdit]
 */
 
-// returns true if did handle a message
-// ng: orig also has [ForwardSearch(...)], which needs the forward-search mark
-// this port doesn't draw yet
 void DdeExecuteBegin() {}
 
 // [Open] / [GotoPageWord] / the rest of the DDE execute grammar.
@@ -546,9 +584,15 @@ bool ExecuteDdeCmds(Str cmd) {
 
 #if OS_WIN
 
-// ng answers no requests of its own
-Str HandleAppRequestCmd(Str, bool*, str::Builder&) {
-    return {};
+// the window the user last worked in and the mouse cursor in its canvas, for
+// the shared [GetMousePos] request
+DisplayModel* DdeMousePosModel(Point* posOut) {
+    MainWindow* win = LastActiveWindow();
+    DisplayModel* dm = win ? win->AsFixed() : nullptr;
+    if (dm) {
+        *posOut = DocCanvasCursorPos(win);
+    }
+    return dm;
 }
 
 static void OpenManyCopyDataAsyncRun(OpenManyCopyDataAsync* d) {
@@ -559,7 +603,7 @@ static void OpenManyCopyDataAsyncRun(OpenManyCopyDataAsync* d) {
     if (win) {
         win->Focus();
         for (Str path : d->paths) {
-            LoadDocument(win, path);
+            StartLoadDocument(win, path);
         }
     }
     delete d;
@@ -569,10 +613,12 @@ static void OpenCopyDataAsyncRun(OpenCopyDataAsync* d) {
     // Pick a target window the same way HandleOpenCmd would, then load. We are
     // off the sender's clock: it already returned from SendMessageW.
     MainWindow* win = nullptr;
-    if (d->newWindow) {
-        win = WindowForNewWindowOpen();
-    } else {
-        win = FindMainWindowByFile(d->path, true);
+    // Under OpenOnOtherDesktop = move, pull the window already showing the
+    // document here instead of opening it twice (#5630 forces newWindow when
+    // every window is on another desktop).
+    bool activate = !d->newWindow || GetOtherDesktopOpen() == OtherDesktopOpen::Move;
+    if (activate) {
+        win = FindMainWindowToActivate(d->path);
         if (win) {
             // Already open: just focus (matches activateExisting).
             win->Focus();
@@ -580,14 +626,14 @@ static void OpenCopyDataAsyncRun(OpenCopyDataAsync* d) {
             delete d;
             return;
         }
-        win = LastActiveWindow();
     }
+    win = d->newWindow ? WindowForNewWindowOpen() : FindWinToLoadInto();
     // Match the legacy DDE Open(..., setFocus=1) behavior used by
     // shell/reuseInstance launches: opening into an existing instance should
     // bring that window to the foreground.
     if (win) {
         win->Focus();
-        LoadDocument(win, d->path);
+        StartLoadDocument(win, d->path);
     }
 
     str::Free(d->path);

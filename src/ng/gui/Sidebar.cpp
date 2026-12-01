@@ -10,7 +10,6 @@
 
 #include "gui/GpuiBridge.h"
 #include "VirtKeys.h"
-#include "base/BitManip.h"
 #include "base/Pixmap.h"
 #include "base/UITask.h"
 
@@ -41,6 +40,9 @@
 #include "FilterHighlightDraw.h"
 #include "gui/DialogWidgets.h"
 #include "gui/Sidebar.h"
+#include "SvgIcons.h"
+#include "SignatureUICommon.h"
+#include "SignatureUI.h"
 
 #include "SumatraLog.h"
 
@@ -86,6 +88,15 @@ struct TocRow {
     float dy = kRowDy;
 };
 
+// what the ToC rows' heights depend on, besides the rows themselves
+struct TocLayoutKey {
+    int itemsFreedGen = -1;
+    DocController* ctrl = nullptr;
+    float viewDx = -1;
+    bool wrap = false;
+    bool pageNumbers = false;
+};
+
 struct FavRow {
     FavTreeItem* item;
     int depth;
@@ -115,8 +126,8 @@ struct SidebarUI {
     int thumbRevealPage = 0;
     int thumbSelectedPage = 0;
     bool thumbSelectionPinned = false;
-    // view icons, Bookmarks / Thumbnails / Favorites / Layers, for each panel
-    gpui::Bounds viewIconBounds[3][4]{};
+    // view icons, Bookmarks / Thumbnails / Favorites / Signatures / Layers, for each panel
+    gpui::Bounds viewIconBounds[3][5]{};
     // pixel sizes at the current frame DPI (96 DPI keeps the constants above)
     int viewIconPx = kSidebarIconPx;
     int filterFontPx = kSidebarFilterFontPx;
@@ -127,6 +138,10 @@ struct SidebarUI {
     TocItem* tocReveal = nullptr;
     bool tocRtl = false;
     Vec<TocRow> tocRows;
+    // this frame's flattened rows, laid out only when they or the key changed
+    Vec<TocRow> tocRowsNext;
+    TocLayoutKey tocLayoutKey;
+    float tocListDy = 0;
     MenuModel* tocMenu = nullptr;
     TocItem* tocMenuFor = nullptr;
     bool tocMenuValid = false;
@@ -157,6 +172,13 @@ struct SidebarUI {
     bool layersStale = true;
     int layerSel = -1;
     float layersScrollY = 0;
+
+    // the Signatures pane: the selected row of the current tab's signatures
+    WindowTab* sigFor = nullptr;
+    int sigSel = -1;
+    float sigScrollY = 0;
+    // the pane isn't in the tree until the next frame: focus it then
+    bool sigWantFocus = false;
 };
 
 struct SidebarView {
@@ -190,6 +212,9 @@ struct SidebarView {
     static void OnLayerClick(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t row);
     static void OnLayersScroll(SidebarView* self, gp::Ctx* cx, const gp::ScrollEvent* ev);
     static void OnLayersClose(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*);
+    static void OnSigRowClick(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent* ev, int64_t row);
+    static void OnSigScroll(SidebarView* self, gp::Ctx* cx, const gp::ScrollEvent* ev);
+    static void OnSigClose(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*);
 };
 
 // one action per pane, carrying the context-menu command id
@@ -308,6 +333,7 @@ void SidebarDelete(MainWindow* win) {
     DeleteMenuModel(ui->favMenu);
     DetachThumbCache(ui);
     VecReset(ui->tocRows);
+    VecReset(ui->tocRowsNext);
     VecReset(ui->favRows);
     DeleteVecMembers(ui->layerRows);
     VecReset(ui->layerRows);
@@ -499,6 +525,9 @@ SidebarContent SidebarContentFromStr(Str s, SidebarContent fallback) {
     if (str::EqI(s, StrL("favorites"))) {
         return SidebarContent::Favorites;
     }
+    if (str::EqI(s, StrL("signatures"))) {
+        return SidebarContent::Signatures;
+    }
     if (str::EqI(s, StrL("layers"))) {
         return SidebarContent::Layers;
     }
@@ -511,6 +540,9 @@ Str SidebarContentToStr(SidebarContent content) {
     }
     if (content == SidebarContent::Favorites) {
         return StrL("favorites");
+    }
+    if (content == SidebarContent::Signatures) {
+        return StrL("signatures");
     }
     if (content == SidebarContent::Layers) {
         return StrL("layers");
@@ -530,6 +562,9 @@ bool SidebarHasLayers(MainWindow* win) {
 static bool ContentAvailable(MainWindow* win, SidebarContent content) {
     if (content == SidebarContent::Layers) {
         return SidebarHasLayers(win);
+    }
+    if (content == SidebarContent::Signatures) {
+        return win && TabHasSignatures(win->CurrentTab());
     }
     if (content == SidebarContent::Thumbnails) {
         return win && win->AsFixed();
@@ -709,9 +744,22 @@ void SidebarToggleLayers(MainWindow* win) {
     ScheduleSaveSettings();
 }
 
+// orig's ShowSidebarView for a document-only view: the top panel, which
+// belongs to the document, shows the signatures and gets the keyboard
+void SidebarShowSignatures(MainWindow* win) {
+    if (!win || !win->CurrentTab() || !TabHasSignatures(win->CurrentTab())) {
+        return;
+    }
+    SetPanelContent(win, SidebarSlot::Top, SidebarContent::Signatures);
+    SetSidebarVisibility(win, true, win->uiState.favVisible, SidebarResizeFrame::Adjust);
+    SidebarFocusPanel(win, SidebarSlot::Top);
+    Ui(win)->sigWantFocus = true;
+    ScheduleSaveSettings();
+}
+
 static float ScrollToRow(float scrollY, float viewH, int idx, int nRows);
 static bool LayersOnKeyDown(MainWindow* win, SidebarUI* ui, int vkey);
-static TempStr LayersTestTemp(MainWindow* win, Str op, int arg);
+static bool SigOnKeyDown(MainWindow* win, SidebarUI* ui, int vkey);
 static int TopPaneDy(MainWindow* win);
 
 // orig's TocTreeKeyDown / FavTreeKeyDown: Esc clears the search and focuses
@@ -721,7 +769,14 @@ static bool TreeKeyToFilter(MainWindow* win, gp::InputState* filter, int vkey, b
         return false;
     }
     if (vkey == VK_ESCAPE) {
+        bool hadText = gp::InputValue(filter).len > 0;
         gp::InputSetValue(filter, GStrL(""));
+        // setting the value sends no change event: restore the full tree
+        if (hadText && filter == Ui(win)->tocFilter) {
+            TocFilterChanged(win);
+        } else if (hadText) {
+            FavFilterChanged(win);
+        }
     } else if (vkey != VK_UP || !onFirstRow) {
         return false;
     }
@@ -865,6 +920,9 @@ bool SidebarOnKeyDown(MainWindow* win, int vkey, bool ctrl, bool shift, bool alt
     SidebarContent content = SlotContent(win, focused);
     if (content == SidebarContent::Layers) {
         return LayersOnKeyDown(win, ui, vkey);
+    }
+    if (content == SidebarContent::Signatures) {
+        return SigOnKeyDown(win, ui, vkey);
     }
     if (content == SidebarContent::Bookmarks) {
         int n = len(ui->tocRows);
@@ -1203,11 +1261,6 @@ TempStr SidebarTestToc(MainWindow* win, Str op, int arg) {
         SidebarFocusPanel(win, SidebarSlot::Top);
         return SidebarPanelHasFocus(win, SidebarSlot::Top) ? StrL("ok") : StrL("ERR no-focus");
     }
-    // the Layers pane: "layers-show" toggles it, "layer-toggle" <row> clicks a
-    // row; each answers with the pane's visibility, the saved state and the rows
-    if (win && str::StartsWith(op, StrL("layer"))) {
-        return LayersTestTemp(win, op, arg);
-    }
     TocTree* tree = win ? CurrentTocTree(win) : nullptr;
     TocItem* root = tree && tree->root ? tree->root->child : nullptr;
     if (!root) {
@@ -1369,7 +1422,7 @@ constexpr float kTocPagePadDx = 8;
 static int TocRowLines(MainWindow* win, TocItem* item, int depth, float viewDx) {
     float pageDx = 0;
     if (gSettings->showTocPageNumbers && win->ctrl && item->pageNo > 0) {
-        TempStr label = win->ctrl->GetPageLabeTemp(item->pageNo);
+        TempStr label = win->ctrl->GetPageLabelTemp(item->pageNo);
         pageDx = kTocPagePadDx + (float)Utf8CodepointCount(label) * kCharDxEstimate;
     }
     float avail = viewDx - (kRowPadL + (float)depth * kIndentDx + kChevronDx) - kTocRowPadsDx - pageDx;
@@ -1414,19 +1467,49 @@ static float LayoutTocRows(MainWindow* win, Vec<TocRow>& rows, float viewDx) {
     return y;
 }
 
-// the row at list position y (the last one below the end)
-static int TocRowAtY(const Vec<TocRow>& rows, float y) {
-    int lo = 0;
-    int hi = len(rows) - 1;
-    while (lo < hi) {
-        int mid = (lo + hi + 1) / 2;
-        if (rows[mid].top <= y) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
+static bool TocRowsSame(const Vec<TocRow>& a, const Vec<TocRow>& b) {
+    if (len(a) != len(b)) {
+        return false;
+    }
+    for (int i = 0; i < len(a); i++) {
+        if (a[i].item != b[i].item || a[i].depth != b[i].depth) {
+            return false;
         }
     }
-    return std::max(lo, 0);
+    return true;
+}
+
+static bool TocLayoutKeySame(const TocLayoutKey& a, const TocLayoutKey& b) {
+    return a.itemsFreedGen == b.itemsFreedGen && a.ctrl == b.ctrl && a.viewDx == b.viewDx && a.wrap == b.wrap &&
+           a.pageNumbers == b.pageNumbers;
+}
+
+int gTocLayoutCount = 0;
+
+// flattens the expanded ToC every frame (cheap) but lays the rows out only
+// when they or what their heights depend on changed: a big ToC is slow to lay out
+static float UpdateTocRows(MainWindow* win, SidebarUI* ui) {
+    VecReset(ui->tocRowsNext);
+    TocTree* tree = CurrentTocTree(win);
+    if (tree && tree->root) {
+        FlattenToc(tree->root->child, 0, ui->tocRowsNext);
+    }
+    TocLayoutKey key;
+    key.itemsFreedGen = TocItemsFreedGeneration();
+    key.ctrl = win->ctrl;
+    key.viewDx = ui->tocView.w;
+    key.wrap = gSettings->tocWrapText;
+    key.pageNumbers = gSettings->showTocPageNumbers;
+    if (TocRowsSame(ui->tocRows, ui->tocRowsNext) && TocLayoutKeySame(key, ui->tocLayoutKey)) {
+        return ui->tocListDy;
+    }
+    std::swap(ui->tocRows.len, ui->tocRowsNext.len);
+    std::swap(ui->tocRows.cap, ui->tocRowsNext.cap);
+    std::swap(ui->tocRows.els, ui->tocRowsNext.els);
+    ui->tocListDy = LayoutTocRows(win, ui->tocRows, ui->tocView.w);
+    ui->tocLayoutKey = key;
+    gTocLayoutCount++;
+    return ui->tocListDy;
 }
 
 static void FlattenFav(FavTreeItem* item, int depth, Vec<FavRow>& out) {
@@ -1589,7 +1672,7 @@ bool SidebarContextMenuFromKey(MainWindow* win, gp::Ctx* cx) {
 // is estimated from its length (13 px UI font, about 6.5 px a character)
 static bool RowLabelTruncated(Str text, int depth, float viewDx, float extraDx) {
     float avail = viewDx - (kRowPadL + (float)depth * kIndentDx + kChevronDx) - 6 - extraDx;
-    return (float)len(text) * 6.5f > avail;
+    return (float)Utf8CodepointCount(text) * 6.5f > avail;
 }
 
 static gp::Bounds RowBounds(const gp::Bounds& view, float scrollY, int idx) {
@@ -1805,8 +1888,8 @@ void SidebarView::OnThumbClose(SidebarView* self, gp::Ctx* cx, const gp::ClickEv
 }
 
 void SidebarView::OnPanelView(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t arg) {
-    SidebarSlot slot = (SidebarSlot)(arg >> 2);
-    SidebarContent content = (SidebarContent)(arg & 3);
+    SidebarSlot slot = (SidebarSlot)(arg >> 3);
+    SidebarContent content = (SidebarContent)(arg & 7);
     if (!ContentAvailable(self->win, content)) {
         return;
     }
@@ -1853,19 +1936,28 @@ static gp::El* PaneHeader(MainWindow* win, gp::Ctx* cx, bool selectors, SidebarS
         SidebarContent selected = SlotContent(win, slot);
         int slotIdx = (int)slot;
         SidebarContent contents[] = {SidebarContent::Bookmarks, SidebarContent::Thumbnails, SidebarContent::Favorites,
-                                     SidebarContent::Layers};
+                                     SidebarContent::Signatures, SidebarContent::Layers};
         gp::IconName icons[] = {gp::IconName::BookOpen, gp::IconName::GalleryVerticalEnd, gp::IconName::Star,
-                                gp::IconName::Eye};
-        Str tips[] = {Tr("Bookmarks"), Tr("Thumbnails"), Tr("Favorites"), Tr("Layers")};
+                                gp::IconName::None, gp::IconName::Eye};
+        Str tips[] = {Tr("Bookmarks"), Tr("Thumbnails"), Tr("Favorites"), Tr("Signatures"), Tr("Layers")};
         for (int i = 0; i < dimofi(contents); i++) {
-            // Layers is about the document: only in its panel, only when it has them
-            bool docOnly = contents[i] == SidebarContent::Layers;
+            // Signatures and Layers are about the document: only in its panel,
+            // only when it has them
+            bool docOnly = contents[i] == SidebarContent::Signatures || contents[i] == SidebarContent::Layers;
             if (docOnly && (slot != SidebarSlot::Top || !ContentAvailable(win, contents[i]))) {
                 continue;
             }
-            int64_t arg = (slotIdx << 2) | (int)contents[i];
+            int64_t arg = (slotIdx << 3) | (int)contents[i];
+            // gpui has no signature icon: orig's
+            gpc::ButtonIcon* icon = nullptr;
+            if (contents[i] == SidebarContent::Signatures) {
+                icon = gpc::ButtonIcon::New(
+                    cx, gpc::Icon::New(cx, gp::IconName::None)->Data(ToGpui(Str(gIconSidebarSignatures))));
+            } else {
+                icon = gpc::ButtonIcon::New(cx, icons[i]);
+            }
             auto* button = gpc::Button::New(cx, GpuiDup(cx->a, fmt("sidebar-view-%d-%d", slotIdx, i)))
-                               ->Icon(icons[i])
+                               ->Icon(icon)
                                ->Ghost()
                                ->Compact()
                                ->WithSize(gp::UiSize::XSmall)
@@ -1897,14 +1989,7 @@ static float ScrollToRow(float scrollY, float viewH, int idx, int nRows) {
     if (idx < 0 || viewH <= 0) {
         return scrollY;
     }
-    float top = (float)idx * kRowDy;
-    float maxScroll = std::max(0.f, (float)nRows * kRowDy - viewH);
-    if (top < scrollY) {
-        scrollY = top;
-    } else if (top + kRowDy > scrollY + viewH) {
-        scrollY = top + kRowDy - viewH;
-    }
-    return std::max(0.f, std::min(scrollY, maxScroll));
+    return gp::VirtualListScrollToRow(nRows, kRowDy, idx, scrollY, viewH, gp::ScrollStrategy::Top);
 }
 
 // a row's expand / collapse marker; the row's own click handler decides whether
@@ -2341,17 +2426,107 @@ TempStr TocRowsResultTemp(int* exitCodeOut) {
     return ToStrTemp(out);
 }
 
+struct TocRowsUser {
+    MainWindow* win = nullptr;
+    SidebarUI* ui = nullptr;
+    gp::Listener click = {};
+    gp::Listener down = {};
+    gp::Listener hover = {};
+    bool hasFocus = false;
+};
+
+static gp::El* TocListRow(void* user, gp::Ctx* cx, int i) {
+    auto* u = (TocRowsUser*)user;
+    SidebarUI* ui = u->ui;
+    if (!ui || i < 0 || i >= len(ui->tocRows)) {
+        return nullptr;
+    }
+    MainWindow* win = u->win;
+    TocItem* item = ui->tocRows[i].item;
+    int depth = ui->tocRows[i].depth;
+    float rowDy = ui->tocRows[i].dy;
+    bool isWrapped = rowDy > kRowDy;
+    bool isSel = item == ui->tocSel;
+    bool isMatch = TocItemIsMultiHighlight(win, item);
+    gp::El* row = gp::Div(cx->a)
+                      ->FlexRow()
+                      ->W(gp::kFill)
+                      ->H(rowDy)
+                      ->ItemsCenter()
+                      ->PadR(6)
+                      ->PadL(kRowPadL + (float)depth * kIndentDx)
+                      ->PathClick(GpuiDup(cx->a, fmt("toc-row-%d", i)))
+                      ->Cursor(gp::CursorKind::Pointer)
+                      ->OnClick(gp::ListenerArg(u->click, i))
+                      ->OnMouseDown(gp::ListenerArg(u->down, i))
+                      ->OnHover(gp::ListenerArg(u->hover, i));
+    Color bgCol, txtCol;
+    TreeRowColors(isSel || isMatch, isSel && u->hasFocus, &bgCol, &txtCol);
+    if (!(isSel && u->hasFocus) && item->color != kColorUnset) {
+        txtCol = item->color;
+    }
+    row->Child(RowChevron(cx, item->child != nullptr, item->IsExpanded(), txtCol));
+    gp::El* labelBox = TreeRowLabelBox(cx, row, bgCol);
+    gp::Rgba fg = ToGpui(txtCol);
+    gp::El* label;
+    StrVec filterWords;
+    SplitFilterToWords(SidebarTocFilterTextTemp(win), filterWords);
+    if (isWrapped) {
+        row->ItemsStart();
+        labelBox->ItemsStart()->PadT(2);
+        label = gp::TextEl(cx->a, GpuiDup(cx->a, item->title))
+                    ->Font(kTreeFontSize)
+                    ->Fg(fg)
+                    ->Flex1()
+                    ->MinW(0)
+                    ->Wrap()
+                    ->LineHeight(kWrapLineHeight)
+                    ->ClipY();
+        if (bit::IsSet(item->fontFlags, kFontBitBold)) {
+            label->Bold();
+        }
+        if (bit::IsSet(item->fontFlags, kFontBitItalic)) {
+            label->Italic();
+        }
+    } else if (len(filterWords) > 0) {
+        label = FilterHighlightText(cx, item->title, filterWords, fg, 13)->Flex1()->MinW(0)->ClipX();
+    } else {
+        label =
+            gp::TextEl(cx->a, GpuiDup(cx->a, item->title))->Font(kTreeFontSize)->Fg(fg)->Flex1()->MinW(0)->Truncate();
+        if (bit::IsSet(item->fontFlags, kFontBitBold)) {
+            label->Bold();
+        }
+        if (bit::IsSet(item->fontFlags, kFontBitItalic)) {
+            label->Italic();
+        }
+    }
+    labelBox->Child(label);
+    if (gSettings->showTocPageNumbers && win->ctrl && item->pageNo > 0) {
+        TempStr pageLabel = win->ctrl->GetPageLabelTemp(item->pageNo);
+        if (len(pageLabel) > 0) {
+            Color pageCol = txtCol;
+            if (!(isSel && u->hasFocus)) {
+                Color bg = bgCol != kColorUnset ? bgCol : ThemeControlBackgroundColor();
+                pageCol = MkRgb((GetRed(txtCol) * 2 + GetRed(bg)) / 3, (GetGreen(txtCol) * 2 + GetGreen(bg)) / 3,
+                                (GetBlue(txtCol) * 2 + GetBlue(bg)) / 3);
+            }
+            labelBox->Child(gp::TextEl(cx->a, GpuiDup(cx->a, pageLabel))
+                                ->Font(kTreeFontSize)
+                                ->Fg(ToGpui(pageCol))
+                                ->PadL(8)
+                                ->Shrink0());
+        }
+    }
+    row->Child(labelBox);
+    return row;
+}
+
 static gp::El* BuildTocPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot) {
     SidebarUI* ui = Ui(win);
     const gp::Theme& th = gp::ThemeNow(cx->app);
 
-    VecReset(ui->tocRows);
-    TocTree* tree = CurrentTocTree(win);
-    if (tree && tree->root) {
-        FlattenToc(tree->root->child, 0, ui->tocRows);
-    }
-    int nRows = ui->tocRows.len;
-    float listDy = LayoutTocRows(win, ui->tocRows, ui->tocView.w);
+    UpdateTocRows(win, ui);
+    int nRows = len(ui->tocRows);
 
     if (ui->tocReveal) {
         int idx = -1;
@@ -2361,16 +2536,13 @@ static gp::El* BuildTocPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot) {
                 break;
             }
         }
-        // ScrollToRow with the rows' own heights
         if (idx >= 0 && ui->tocView.h > 0) {
-            const TocRow& r = ui->tocRows[idx];
-            float y = ui->tocScrollY;
-            if (r.top < y) {
-                y = r.top;
-            } else if (r.top + r.dy > y + ui->tocView.h) {
-                y = r.top + r.dy - ui->tocView.h;
+            float* sizes = (float*)cx->a->Alloc(nRows * (int)sizeof(float));
+            for (int i = 0; i < nRows; i++) {
+                sizes[i] = ui->tocRows[i].dy;
             }
-            ui->tocScrollY = std::max(0.f, std::min(y, std::max(0.f, listDy - ui->tocView.h)));
+            ui->tocScrollY =
+                gp::VirtualListScrollToItem(sizes, nRows, idx, ui->tocScrollY, ui->tocView.h, gp::ScrollStrategy::Top);
         }
         // the pane has no height before its first layout: reveal on a later frame
         if (ui->tocView.h > 0) {
@@ -2388,135 +2560,36 @@ static gp::El* BuildTocPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot) {
     filter->onChange = gp::ListenTo(Ui(win)->view, &SidebarView::OnTocFilter);
     pane->CaptureKeyDown(gp::ListenTo(Ui(win)->view, &SidebarView::OnFilterKey));
     pane->Child(gp::Div(cx->a)->W(gp::kFill)->Shrink0()->PadX(6)->PadB(4)->Child(
-        gpc::Input::New(cx, GStrL("toc-filter"), filter)
-            ->WithSize(gp::UiSize::Small)
-            ->W(gp::kFill)
-            ->IntoEl()
+        EditStyle(cx,
+                  gpc::Input::New(cx, GStrL("toc-filter"), filter)->WithSize(gp::UiSize::Small)->W(gp::kFill)->IntoEl(),
+                  filter, EditLook::Frame)
             ->Font((float)ui->filterFontPx)));
 
-    // the rows that fit the pane, plus spacers for the ones above and below
-    float viewH = ui->tocView.h > 0 ? ui->tocView.h : 400;
-    int first = nRows > 0 ? std::max(0, TocRowAtY(ui->tocRows, ui->tocScrollY) - 2) : 0;
-    int end = nRows > 0 ? std::min(nRows, TocRowAtY(ui->tocRows, ui->tocScrollY + viewH) + 3) : 0;
-    gp::El* list = gp::Div(cx->a)->FlexCol()->W(gp::kFill);
-    if (first > 0) {
-        list->Child(gp::Div(cx->a)->W(gp::kFill)->H(ui->tocRows[first].top));
+    float* sizes = nRows > 0 ? (float*)cx->a->Alloc(nRows * (int)sizeof(float)) : nullptr;
+    for (int i = 0; i < nRows; i++) {
+        sizes[i] = ui->tocRows[i].dy;
     }
-    gp::Listener click = gp::ListenTo(Ui(win)->view, &SidebarView::OnTocRowClick, 0);
-    gp::Listener down = gp::ListenTo(Ui(win)->view, &SidebarView::OnTocRowDown, 0);
-    gp::Listener hover = gp::ListenTo(Ui(win)->view, &SidebarView::OnTocRowHover, 0);
-    StrVec filterWords;
-    SplitFilterToWords(SidebarTocFilterTextTemp(win), filterWords);
     gp::FocusHandle treeFocus = SlotFocus(ui, slot);
-    bool hasFocus = treeFocus.IsValid() && gp::FocusHandleIsFocused(cx->win, treeFocus);
-    for (int i = first; i < end; i++) {
-        TocItem* item = ui->tocRows[i].item;
-        int depth = ui->tocRows[i].depth;
-        float rowDy = ui->tocRows[i].dy;
-        bool isWrapped = rowDy > kRowDy;
-        bool isSel = item == ui->tocSel;
-        bool isMatch = TocItemIsMultiHighlight(win, item);
-        gp::El* row = gp::Div(cx->a)
-                          ->FlexRow()
-                          ->W(gp::kFill)
-                          ->H(rowDy)
-                          ->ItemsCenter()
-                          ->PadR(6)
-                          ->PadL(kRowPadL + (float)depth * kIndentDx)
-                          ->PathClick(GpuiDup(cx->a, fmt("toc-row-%d", i)))
-                          // orig's TVS_TRACKSELECT: a hand over the rows
-                          ->Cursor(gp::CursorKind::Pointer)
-                          ->OnClick(gp::ListenerArg(click, i))
-                          ->OnMouseDown(gp::ListenerArg(down, i))
-                          ->OnHover(gp::ListenerArg(hover, i));
-        // orig's OnTocCustomDraw / DrawTocItemPostPaint
-        Color bgCol, txtCol;
-        TreeRowColors(isSel || isMatch, isSel && hasFocus, &bgCol, &txtCol);
-        if (!(isSel && hasFocus) && item->color != kColorUnset) {
-            txtCol = item->color;
-        }
-        row->Child(RowChevron(cx, item->child != nullptr, item->IsExpanded(), txtCol));
-        gp::El* labelBox = TreeRowLabelBox(cx, row, bgCol);
-        gp::Rgba fg = ToGpui(txtCol);
-        gp::El* label;
-        if (isWrapped) {
-            // the chevron, the first line and the page number share the top row
-            row->ItemsStart();
-            labelBox->ItemsStart()->PadT(2);
-            label = gp::TextEl(cx->a, GpuiDup(cx->a, item->title))
-                        ->Font(kTreeFontSize)
-                        ->Fg(fg)
-                        ->Flex1()
-                        ->MinW(0)
-                        ->Wrap()
-                        ->LineHeight(kWrapLineHeight)
-                        ->ClipY();
-            if (bit::IsSet(item->fontFlags, kFontBitBold)) {
-                label->Bold();
-            }
-            if (bit::IsSet(item->fontFlags, kFontBitItalic)) {
-                label->Italic();
-            }
-        } else if (len(filterWords) > 0) {
-            // orig's DrawTreeItemFilterHighlight: the matched letters get an
-            // underlay while the bookmark filter is on
-            label = FilterHighlightText(cx, item->title, filterWords, fg, 13)->Flex1()->MinW(0)->ClipX();
-        } else {
-            label = gp::TextEl(cx->a, GpuiDup(cx->a, item->title))
-                        ->Font(kTreeFontSize)
-                        ->Fg(fg)
-                        ->Flex1()
-                        ->MinW(0)
-                        ->Truncate();
-            if (bit::IsSet(item->fontFlags, kFontBitBold)) {
-                label->Bold();
-            }
-            if (bit::IsSet(item->fontFlags, kFontBitItalic)) {
-                label->Italic();
-            }
-        }
-        labelBox->Child(label);
-        if (gSettings->showTocPageNumbers && win->ctrl && item->pageNo > 0) {
-            TempStr pageLabel = win->ctrl->GetPageLabeTemp(item->pageNo);
-            if (len(pageLabel) > 0) {
-                // Slightly muted vs title when not selected (keeps numbers secondary).
-                Color pageCol = txtCol;
-                if (!(isSel && hasFocus)) {
-                    Color bg = bgCol != kColorUnset ? bgCol : ThemeControlBackgroundColor();
-                    pageCol = MkRgb((GetRed(txtCol) * 2 + GetRed(bg)) / 3, (GetGreen(txtCol) * 2 + GetGreen(bg)) / 3,
-                                    (GetBlue(txtCol) * 2 + GetBlue(bg)) / 3);
-                }
-                labelBox->Child(gp::TextEl(cx->a, GpuiDup(cx->a, pageLabel))
-                                    ->Font(kTreeFontSize)
-                                    ->Fg(ToGpui(pageCol))
-                                    ->PadL(8)
-                                    ->Shrink0());
-            }
-        }
-        row->Child(labelBox);
-        list->Child(row);
-    }
-    if (end < nRows) {
-        list->Child(gp::Div(cx->a)->W(gp::kFill)->H(listDy - ui->tocRows[end].top));
-    }
-
-    gp::El* scroll = gp::Div(cx->a)
-                         ->Id(GStrL("toc-tree"))
-                         ->TrackFocus(SlotFocus(ui, slot))
+    auto* rows = gp::ArenaNew<TocRowsUser>(cx->a);
+    rows->win = win;
+    rows->ui = ui;
+    rows->click = gp::ListenTo(Ui(win)->view, &SidebarView::OnTocRowClick, 0);
+    rows->down = gp::ListenTo(Ui(win)->view, &SidebarView::OnTocRowDown, 0);
+    rows->hover = gp::ListenTo(Ui(win)->view, &SidebarView::OnTocRowHover, 0);
+    rows->hasFocus = treeFocus.IsValid() && gp::FocusHandleIsFocused(cx->win, treeFocus);
+    float rowH = nRows > 0 ? ui->tocRows[0].dy : kRowDy;
+    gp::El* scroll = VirtualRows(cx, GStrL("toc-tree"), nRows, rowH, 0, ui->tocScrollY, TocListRow, rows, sizes)
+                         ->TrackFocus(treeFocus)
                          ->FocusOnPress()
                          ->TabStop(false)
                          ->FocusRing()
-                         ->FlexCol()
                          ->Flex1()
                          ->W(gp::kFill)
                          ->MinH(0)
-                         ->ScrollY(ui->tocScrollY)
-                         ->ScrollFromPath()
                          ->OnScroll(gp::ListenTo(Ui(win)->view, &SidebarView::OnTocScroll))
                          ->BoundsOut(&ui->tocView)
                          ->OnMouseDown(gp::ListenTo(Ui(win)->view, &SidebarView::OnTreeDown, 1))
-                         ->OnMouseUp(gp::ListenTo(Ui(win)->view, &SidebarView::OnTreeUp, 1))
-                         ->Child(list);
+                         ->OnMouseUp(gp::ListenTo(Ui(win)->view, &SidebarView::OnTreeUp, 1));
 
     if (!ui->tocMenuValid || ui->tocMenuFor != ui->tocRightClick) {
         DeleteMenuModel(ui->tocMenu);
@@ -2556,24 +2629,32 @@ static gp::El* BuildFavPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot, bool
     gp::InputState* filter = EnsureInput(win, &ui->favFilter, Tr("Search Favorites"));
     filter->onChange = gp::ListenTo(Ui(win)->view, &SidebarView::OnFavFilter);
     pane->CaptureKeyDown(gp::ListenTo(Ui(win)->view, &SidebarView::OnFilterKey));
-    pane->Child(gp::Div(cx->a)->W(gp::kFill)->Shrink0()->PadX(6)->PadB(4)->Child(
-        gpc::Input::New(cx, GStrL("fav-filter"), filter)->WithSize(gp::UiSize::Small)->W(gp::kFill)->IntoEl()));
+    pane->Child(gp::Div(cx->a)->W(gp::kFill)->Shrink0()->PadX(6)->PadB(4)->Child(EditStyle(
+        cx, gpc::Input::New(cx, GStrL("fav-filter"), filter)->WithSize(gp::UiSize::Small)->W(gp::kFill)->IntoEl(),
+        filter, EditLook::Frame)));
 
-    float viewH = ui->favView.h > 0 ? ui->favView.h : 200;
-    int first = std::max(0, (int)(ui->favScrollY / kRowDy) - 2);
-    int end = std::min(nRows, (int)((ui->favScrollY + viewH) / kRowDy) + 3);
-    gp::El* list = gp::Div(cx->a)->FlexCol()->W(gp::kFill);
-    if (first > 0) {
-        list->Child(gp::Div(cx->a)->W(gp::kFill)->H((float)first * kRowDy));
-    }
-    gp::Listener click = gp::ListenTo(Ui(win)->view, &SidebarView::OnFavRowClick, 0);
-    gp::Listener down = gp::ListenTo(Ui(win)->view, &SidebarView::OnFavRowDown, 0);
-    gp::Listener hover = gp::ListenTo(Ui(win)->view, &SidebarView::OnFavRowHover, 0);
-    StrVec filterWords;
-    SplitFilterToWords(SidebarFavFilterTextTemp(win), filterWords);
+    struct FavRowsUser {
+        MainWindow* win = nullptr;
+        SidebarUI* ui = nullptr;
+        gp::Listener click = {};
+        gp::Listener down = {};
+        gp::Listener hover = {};
+        bool hasFocus = false;
+    };
     gp::FocusHandle treeFocus = SlotFocus(ui, slot);
-    bool hasFocus = treeFocus.IsValid() && gp::FocusHandleIsFocused(cx->win, treeFocus);
-    for (int i = first; i < end; i++) {
+    auto* rows = gp::ArenaNew<FavRowsUser>(cx->a);
+    rows->win = win;
+    rows->ui = ui;
+    rows->click = gp::ListenTo(Ui(win)->view, &SidebarView::OnFavRowClick, 0);
+    rows->down = gp::ListenTo(Ui(win)->view, &SidebarView::OnFavRowDown, 0);
+    rows->hover = gp::ListenTo(Ui(win)->view, &SidebarView::OnFavRowHover, 0);
+    rows->hasFocus = treeFocus.IsValid() && gp::FocusHandleIsFocused(cx->win, treeFocus);
+    auto rowFn = [](void* user, gp::Ctx* cx, int i) -> gp::El* {
+        auto* u = (FavRowsUser*)user;
+        SidebarUI* ui = u->ui;
+        if (!ui || i < 0 || i >= len(ui->favRows)) {
+            return nullptr;
+        }
         FavTreeItem* item = ui->favRows[i].item;
         int depth = ui->favRows[i].depth;
         bool isSel = item == ui->favSel;
@@ -2586,21 +2667,20 @@ static gp::El* BuildFavPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot, bool
                           ->PadL(kRowPadL + (float)depth * kIndentDx)
                           ->PathClick(GpuiDup(cx->a, fmt("fav-row-%d", i)))
                           ->Cursor(gp::CursorKind::Pointer)
-                          ->OnClick(gp::ListenerArg(click, i))
-                          ->OnMouseDown(gp::ListenerArg(down, i))
-                          ->OnHover(gp::ListenerArg(hover, i));
-        // orig's DrawFavItemText
+                          ->OnClick(gp::ListenerArg(u->click, i))
+                          ->OnMouseDown(gp::ListenerArg(u->down, i))
+                          ->OnHover(gp::ListenerArg(u->hover, i));
         Color bgCol, txtCol;
-        TreeRowColors(isSel, hasFocus, &bgCol, &txtCol);
+        TreeRowColors(isSel, u->hasFocus, &bgCol, &txtCol);
         gp::Rgba fg = ToGpui(txtCol);
         bool hasChildren = len(item->children) > 0;
         row->Child(RowChevron(cx, hasChildren, item->isExpanded, txtCol));
         gp::El* labelBox = TreeRowLabelBox(cx, row, bgCol);
-        // orig bolds the file-name span of a row that leads with one and
-        // underlays the filter's matched letters (DrawTreeItemFilterHighlight)
         Str text = item->text;
         int nameLen = item->fileNameLen;
         bool hasName = item->fileNameOffset == 0 && nameLen > 0 && nameLen < len(text);
+        StrVec filterWords;
+        SplitFilterToWords(SidebarFavFilterTextTemp(u->win), filterWords);
         if (len(filterWords) > 0) {
             int boldLen = hasName ? nameLen : 0;
             labelBox->Child(FilterHighlightText(cx, text, filterWords, fg, 13, 0, boldLen)->Flex1()->MinW(0)->ClipX());
@@ -2615,29 +2695,20 @@ static gp::El* BuildFavPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot, bool
                 gp::TextEl(cx->a, GpuiDup(cx->a, text))->Font(kTreeFontSize)->Fg(fg)->Flex1()->MinW(0)->Truncate());
         }
         row->Child(labelBox);
-        list->Child(row);
-    }
-    if (end < nRows) {
-        list->Child(gp::Div(cx->a)->W(gp::kFill)->H((float)(nRows - end) * kRowDy));
-    }
-
-    gp::El* scroll = gp::Div(cx->a)
-                         ->Id(GStrL("fav-tree"))
-                         ->TrackFocus(SlotFocus(ui, slot))
+        return row;
+    };
+    gp::El* scroll = VirtualRows(cx, GStrL("fav-tree"), nRows, kRowDy, 0, ui->favScrollY, rowFn, rows)
+                         ->TrackFocus(treeFocus)
                          ->FocusOnPress()
                          ->TabStop(false)
                          ->FocusRing()
-                         ->FlexCol()
                          ->Flex1()
                          ->W(gp::kFill)
                          ->MinH(0)
-                         ->ScrollY(ui->favScrollY)
-                         ->ScrollFromPath()
                          ->OnScroll(gp::ListenTo(Ui(win)->view, &SidebarView::OnFavScroll))
                          ->BoundsOut(&ui->favView)
                          ->OnMouseDown(gp::ListenTo(Ui(win)->view, &SidebarView::OnTreeDown, 0))
-                         ->OnMouseUp(gp::ListenTo(Ui(win)->view, &SidebarView::OnTreeUp, 0))
-                         ->Child(list);
+                         ->OnMouseUp(gp::ListenTo(Ui(win)->view, &SidebarView::OnTreeUp, 0));
 
     if (!ui->favMenuValid || ui->favMenuFor != ui->favRightClick) {
         DeleteMenuModel(ui->favMenu);
@@ -2717,13 +2788,23 @@ static gp::El* BuildLayersPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot) {
                            gp::ListenTo(ui->view, &SidebarView::OnLayersClose)));
 
     gp::FocusHandle focus = SlotFocus(ui, slot);
-    bool hasFocus = focus.IsValid() && gp::FocusHandleIsFocused(cx->win, focus);
-    gp::Listener click = gp::ListenTo(ui->view, &SidebarView::OnLayerClick, 0);
-    gp::El* list = gp::Div(cx->a)->FlexCol()->W(gp::kFill)->PadY(2);
-    for (int i = 0; i < len(ui->layerRows); i++) {
-        const PdfLayerRow* layer = ui->layerRows[i];
+    struct LayerRowsUser {
+        SidebarUI* ui = nullptr;
+        gp::Listener click = {};
+        bool hasFocus = false;
+    };
+    auto* rows = gp::ArenaNew<LayerRowsUser>(cx->a);
+    rows->ui = ui;
+    rows->click = gp::ListenTo(ui->view, &SidebarView::OnLayerClick, 0);
+    rows->hasFocus = focus.IsValid() && gp::FocusHandleIsFocused(cx->win, focus);
+    auto rowFn = [](void* user, gp::Ctx* cx, int i) -> gp::El* {
+        auto* u = (LayerRowsUser*)user;
+        if (!u->ui || i < 0 || i >= len(u->ui->layerRows)) {
+            return nullptr;
+        }
+        const PdfLayerRow* layer = u->ui->layerRows[i];
         Color bgCol, txtCol;
-        TreeRowColors(i == ui->layerSel, hasFocus, &bgCol, &txtCol);
+        TreeRowColors(i == u->ui->layerSel, u->hasFocus, &bgCol, &txtCol);
         gp::El* row = gp::Div(cx->a)
                           ->FlexRow()
                           ->W(gp::kFill)
@@ -2748,7 +2829,7 @@ static gp::El* BuildLayersPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot) {
                            ->Disabled(layer->locked)
                            ->WithSize(gp::UiSize::Small)
                            ->TabStop(false)
-                           ->OnClick(gp::ListenerArg(click, i))
+                           ->OnClick(gp::ListenerArg(u->click, i))
                            ->IntoEl());
         } else {
             row->Child(gpc::Checkbox::New(cx, GpuiDup(cx->a, id))
@@ -2757,42 +2838,76 @@ static gp::El* BuildLayersPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot) {
                            ->Disabled(layer->locked)
                            ->WithSize(gp::UiSize::Small)
                            ->TabStop(false)
-                           ->OnClick(gp::ListenerArg(click, i))
+                           ->OnClick(gp::ListenerArg(u->click, i))
                            ->IntoEl());
         }
-        list->Child(row);
-    }
-    gp::El* scroll = gp::Div(cx->a)
-                         ->Id(GStrL("layers-list"))
-                         ->TrackFocus(focus)
-                         ->FocusOnPress()
-                         ->TabStop(false)
-                         ->FocusRing()
-                         ->FlexCol()
-                         ->Flex1()
-                         ->W(gp::kFill)
-                         ->MinH(0)
-                         ->ScrollY(ui->layersScrollY)
-                         ->ScrollFromPath()
-                         ->OnScroll(gp::ListenTo(ui->view, &SidebarView::OnLayersScroll))
-                         ->Child(list);
-    pane->Child(scroll);
+        return row;
+    };
+    gp::El* scroll =
+        VirtualRows(cx, GStrL("layers-list"), len(ui->layerRows), kRowDy + 4, 0, ui->layersScrollY, rowFn, rows)
+            ->TrackFocus(focus)
+            ->FocusOnPress()
+            ->TabStop(false)
+            ->FocusRing()
+            ->Flex1()
+            ->W(gp::kFill)
+            ->MinH(0)
+            ->OnScroll(gp::ListenTo(ui->view, &SidebarView::OnLayersScroll));
+    pane->Child(gp::Div(cx->a)->FlexCol()->Flex1()->W(gp::kFill)->MinH(0)->PadY(2)->Child(scroll));
     return pane;
 }
 
-static TempStr LayersTestTemp(MainWindow* win, Str op, int arg) {
+// for tests: how many red and blue pixels page 1 has, rendered at 100% the way
+// the window renders it (the cached display list)
+static TempStr PageRedBlueTemp(EngineBase* engine) {
+    if (!engine) {
+        return {};
+    }
+    RenderPageArgs args(1, 1.f, 0, nullptr, RenderTarget::View);
+    // takes bmp
+    Pixmap* rgb = PixmapToBgra(engine->RenderPage(args));
+    int red = 0;
+    int blue = 0;
+    for (int y = 0; rgb && rgb->data && y < rgb->height; y++) {
+        const u8* row = rgb->data + ((size_t)y * (size_t)rgb->stride);
+        for (int x = 0; x < rgb->width; x++) {
+            const u8* px = row + ((size_t)x * 4);
+            int b = px[0];
+            int g = px[1];
+            int r = px[2];
+            red += (r > 180 && g < 80 && b < 80) ? 1 : 0;
+            blue += (b > 180 && r < 80 && g < 80) ? 1 : 0;
+        }
+    }
+    FreePixmap(rgb);
+    return fmt("red=%d blue=%d\n", red, blue);
+}
+
+// -dbg-control's TestLayers, as orig's LayersStateTemp: "toggle <row>", "show"
+// or "colors", then one "<depth> <kind> <on> <text>" line per row, kind being
+// label, checkbox or radio
+TempStr SidebarTestLayers(MainWindow* win, Str action) {
     SidebarUI* ui = Ui(win);
-    if (str::Eq(op, StrL("layers-show"))) {
+    if (str::StartsWith(action, StrL("toggle "))) {
+        ToggleLayer(win, ParseInt(Str(action.s + 7, len(action) - 7)));
+    } else if (str::Eq(action, StrL("show")) && !SidebarContentVisible(win, SidebarContent::Layers)) {
         SidebarToggleLayers(win);
-    } else if (str::Eq(op, StrL("layer-toggle"))) {
-        ToggleLayer(win, arg);
     }
     ReloadLayerRows(win, ui);
     str::Builder out;
+    if (str::Eq(action, StrL("colors"))) {
+        out.Append(PageRedBlueTemp(LayersEngine(win)));
+    }
     out.Append(fmt("panel=%d\n", SidebarContentVisible(win, SidebarContent::Layers) ? 1 : 0));
     out.Append(fmt("states=%s\n", EngineMupdfChangedLayerStatesTemp(LayersEngine(win))));
     for (PdfLayerRow* row : ui->layerRows) {
-        out.Append(fmt("%d %d %d %s\n", row->depth, (int)row->kind, row->on ? 1 : 0, row->text));
+        Str kind = StrL("checkbox");
+        if (row->kind == PdfLayerKind::Label) {
+            kind = StrL("label");
+        } else if (row->kind == PdfLayerKind::Radio) {
+            kind = StrL("radio");
+        }
+        out.Append(fmt("%d %s %d %s\n", row->depth, kind, row->on ? 1 : 0, row->text));
     }
     return ToStrTemp(out);
 }
@@ -2811,6 +2926,161 @@ static bool LayersOnKeyDown(MainWindow* win, SidebarUI* ui, int vkey) {
         int sel = ui->layerSel + (vkey == VK_DOWN ? 1 : -1);
         ui->layerSel = limitValue(sel, 0, n - 1);
         AppShellInvalidate(win);
+        return true;
+    }
+    return false;
+}
+
+// --- signatures -------------------------------------------------------------
+
+// the rows follow the current tab: another tab's selection doesn't carry over
+static PdfSigResult* SigRows(MainWindow* win, SidebarUI* ui) {
+    WindowTab* tab = win->CurrentTab();
+    if (ui->sigFor != tab) {
+        ui->sigFor = tab;
+        ui->sigSel = -1;
+        ui->sigScrollY = 0;
+    }
+    return TabSignatures(tab);
+}
+
+// orig's SignaturesCtrl::OnSelected: a row goes to its signature's page
+void SidebarSelectSignature(MainWindow* win, int row) {
+    SidebarUI* ui = Ui(win);
+    PdfSigResult* res = SigRows(win, ui);
+    if (!res || row < 0 || row >= len(res->entries)) {
+        return;
+    }
+    ui->sigSel = row;
+    GoToSignature(win, res->entries[row]);
+    AppShellInvalidate(win);
+}
+
+bool SidebarSignaturesFocused(MainWindow* win) {
+    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    if (!tab || tab->sidebarContent != SidebarContent::Signatures) {
+        return false;
+    }
+    return SidebarPanelHasFocus(win, SidebarSlot::Top);
+}
+
+// a double click opens the signature's dialog, as orig's onDoubleClick
+void SidebarView::OnSigRowClick(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent* ev, int64_t row) {
+    SidebarSelectSignature(self->win, (int)row);
+    if (ev->clickCount >= 2) {
+        ShowSignatureDialog(self->win, (int)row);
+    }
+    gp::Notify(cx);
+}
+
+void SidebarView::OnSigScroll(SidebarView* self, gp::Ctx* cx, const gp::ScrollEvent* ev) {
+    Ui(self->win)->sigScrollY = ev->offsetY;
+    gp::Notify(cx);
+}
+
+void SidebarView::OnSigClose(SidebarView* self, gp::Ctx* cx, const gp::ClickEvent*) {
+    HidePanel(self->win, SidebarSlot::Top);
+    ScheduleSaveSettings();
+    gp::Notify(cx);
+}
+
+//  [icon] signer             orig's SignaturesCtrl::DrawRow: the verdict's icon,
+//         status             the signer over the status in a dimmer color
+static gp::El* BuildSignaturesPane(MainWindow* win, gp::Ctx* cx, SidebarSlot slot) {
+    SidebarUI* ui = Ui(win);
+    const gp::Theme& th = gp::ThemeNow(cx->app);
+    PdfSigResult* res = SigRows(win, ui);
+
+    gp::El* pane = gp::Div(cx->a)->FlexCol()->SizeFull()->Bg(th.tokens.sidebar);
+    pane->Child(PaneHeader(win, cx, true, slot, Tr("Signatures"), StrL("signatures-close"),
+                           gp::ListenTo(ui->view, &SidebarView::OnSigClose)));
+
+    gp::FocusHandle focus = SlotFocus(ui, slot);
+    if (ui->sigWantFocus && focus.IsValid()) {
+        ui->sigWantFocus = false;
+        gp::FocusHandleFocus(cx->win, focus);
+    }
+    struct SigRowsUser {
+        SidebarUI* ui = nullptr;
+        PdfSigResult* res = nullptr;
+        bool hasFocus = false;
+    };
+    auto* rows = gp::ArenaNew<SigRowsUser>(cx->a);
+    rows->ui = ui;
+    rows->res = res;
+    rows->hasFocus = focus.IsValid() && gp::FocusHandleIsFocused(cx->win, focus);
+    int n = res ? len(res->entries) : 0;
+    auto rowFn = [](void* user, gp::Ctx* cx, int i) -> gp::El* {
+        auto* u = (SigRowsUser*)user;
+        if (!u->res || i < 0 || i >= len(u->res->entries)) {
+            return nullptr;
+        }
+        const PdfSigEntry* e = u->res->entries[i];
+        Color bgCol, txtCol;
+        TreeRowColors(i == u->ui->sigSel, u->hasFocus, &bgCol, &txtCol);
+        gp::El* row = gp::Div(cx->a)
+                          ->PathClick(GpuiDup(cx->a, fmt("signature-%d", i)))
+                          ->FlexRow()
+                          ->W(gp::kFill)
+                          ->H((float)kSigRowDy)
+                          ->Shrink0()
+                          ->ItemsCenter()
+                          ->PadX((float)kSigRowPadDx)
+                          ->Gap((float)kSigRowPadDx)
+                          ->OnClick(gp::ListenTo(u->ui->view, &SidebarView::OnSigRowClick, (int64_t)i));
+        if (bgCol != kColorUnset) {
+            row->Bg(ToGpui(bgCol));
+        } else {
+            row->HoverBg(ToGpui(TreeRowHotColor()));
+        }
+        row->Child(gpc::Icon::New(cx, gp::IconName::None)
+                       ->Data(ToGpui(Str(SigVerdictIcon(e->verdict))))
+                       ->Size((float)kSigRowIconDx)
+                       ->Color(ToGpui(SigVerdictColor(e->verdict)))
+                       ->IntoEl());
+        Str signer = len(e->signer) > 0 ? e->signer : Tr("Unknown signer");
+        gp::El* text = gp::Div(cx->a)->FlexCol()->Flex1()->MinW(0)->Gap(2);
+        text->Child(gp::TextEl(cx->a, GpuiDup(cx->a, signer))
+                        ->Font(kTreeFontSize)
+                        ->Fg(ToGpui(txtCol))
+                        ->W(gp::kFill)
+                        ->Truncate());
+        text->Child(gp::TextEl(cx->a, GpuiDup(cx->a, e->status))
+                        ->Font(kTreeFontSize)
+                        ->Fg(ToGpui(AccentColor(txtCol, 40)))
+                        ->W(gp::kFill)
+                        ->Truncate());
+        row->Child(text);
+        return row;
+    };
+    gp::El* scroll = VirtualRows(cx, GStrL("signatures-list"), n, (float)kSigRowDy, 0, ui->sigScrollY, rowFn, rows)
+                         ->TrackFocus(focus)
+                         ->FocusOnPress()
+                         ->TabStop(false)
+                         ->FocusRing()
+                         ->Flex1()
+                         ->W(gp::kFill)
+                         ->MinH(0)
+                         ->OnScroll(gp::ListenTo(ui->view, &SidebarView::OnSigScroll));
+    pane->Child(scroll);
+    return pane;
+}
+
+// orig's list box keys: Up / Down move the selection (and go to the page),
+// Enter opens the dialog
+static bool SigOnKeyDown(MainWindow* win, SidebarUI* ui, int vkey) {
+    PdfSigResult* res = SigRows(win, ui);
+    int n = res ? len(res->entries) : 0;
+    if (n == 0) {
+        return false;
+    }
+    if (vkey == VK_RETURN && ui->sigSel >= 0) {
+        ShowSignatureDialog(win, ui->sigSel);
+        return true;
+    }
+    if (vkey == VK_UP || vkey == VK_DOWN) {
+        int sel = ui->sigSel + (vkey == VK_DOWN ? 1 : -1);
+        SidebarSelectSignature(win, limitValue(sel, 0, n - 1));
         return true;
     }
     return false;
@@ -2849,6 +3119,9 @@ gp::El* SidebarBuild(MainWindow* win, gp::Ctx* cx) {
         }
         if (content == SidebarContent::Layers) {
             return BuildLayersPane(win, cx, slot);
+        }
+        if (content == SidebarContent::Signatures) {
+            return BuildSignaturesPane(win, cx, slot);
         }
         return BuildTocPane(win, cx, slot);
     };

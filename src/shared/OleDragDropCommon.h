@@ -1,26 +1,16 @@
 /* Copyright 2026 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
-// --- shared by OleDragDropCommon_win.cpp, orig's Canvas.cpp and ng's gui/OleDragDrop_win.cpp ---
+// --- shared by OleDragDropCommon_win.cpp and orig's Canvas.cpp ---
 
 void FinishDragDrop(IDataObject* dataObj);
 HGLOBAL EncodeBitmapToPngGlobal(HBITMAP hbmp);
 HBITMAP CreateProportionalDragThumbnail(HBITMAP src, int maxEdge);
 HIMAGELIST CreateDragImageList(HBITMAP hbmp);
-TempStr FileNameFromUrlTemp(Str url);
 TempStr GetTextFromDataObject(IDataObject* dataObj);
 TempStr GetUrlFromDataObject(IDataObject* dataObj);
 bool DataObjectHasFiles(IDataObject* dataObj);
 bool DataObjectHasUrl(IDataObject* dataObj);
-
-struct DownloadAndOpenUrlData {
-    Str url;
-    HWND hwndCanvas;
-};
-void DownloadAndOpenUrl(DownloadAndOpenUrlData* data);
-
-// implemented by each app
-void OpenDownloadedPath(Str* path);
 
 // OLE drag-drop support for dragging selected text out of the window
 class TextDropSource : public IDropSource {
@@ -138,12 +128,18 @@ class ImageDropSource : public IDropSource {
 
 class SimpleEnumFormatEtc : public IEnumFORMATETC {
     AtomicInt refCount = 1;
-    const FORMATETC* formats = nullptr;
+    FORMATETC* formats = nullptr;
     ULONG count = 0;
     ULONG index = 0;
 
   public:
-    SimpleEnumFormatEtc(const FORMATETC* fmts, ULONG n) : formats(fmts), count(n) {}
+    SimpleEnumFormatEtc(const FORMATETC* fmts, ULONG n) : count(n) {
+        if (n > 0 && fmts) {
+            formats = AllocArray<FORMATETC>(n);
+            memcpy(formats, fmts, n * sizeof(FORMATETC));
+        }
+    }
+    ~SimpleEnumFormatEtc() { free(formats); }
 
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (riid == IID_IUnknown || riid == IID_IEnumFORMATETC) {
@@ -177,7 +173,7 @@ class SimpleEnumFormatEtc : public IEnumFORMATETC {
         return fetched == celt ? S_OK : S_FALSE;
     }
     STDMETHODIMP Skip(ULONG celt) override {
-        if (index + celt < count) {
+        if (celt <= count - index) {
             index += celt;
             return S_OK;
         }

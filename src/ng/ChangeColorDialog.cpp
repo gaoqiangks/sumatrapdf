@@ -196,7 +196,7 @@ static void ClassifyTab(WindowTab* t) {
     }
     gColor.isImage = engine->isImageCollection;
     gColor.isCbx = engine->kind == kindEngineComicBooks;
-    gColor.isEbook = engine->kind == kindEngineMupdf && !str::EqI(engine->defaultExt, StrL(".pdf"));
+    gColor.isEbook = engine->isReflowable;
 }
 
 // orig's LoadCurrentColor
@@ -250,7 +250,7 @@ static WindowTab* TargetTab() {
     if (!IsMainWindowValidAndNotClosing(gColor.win)) {
         return nullptr;
     }
-    WindowTab* t = FindTabByFilePath(gColor.filePath);
+    WindowTab* t = FindTabByFilePath(gColor.filePath, gColor.win);
     if (!t || t->win != gColor.win) {
         return nullptr;
     }
@@ -381,6 +381,7 @@ static void OpenColorDialog(MainWindow* win, bool reuse) {
     SyncOpacityFromColor();
     UpdateEditFromColor();
     gColor.visible = true;
+    DialogsTrackFrameDialog(IsChangeColorDialogVisible, [] { return gColor.win; }, CloseChangeColorDialog);
     gColor.wantFocus = true;
     if (reuse) {
         ToolWindowActivate(gColorTw);
@@ -647,7 +648,7 @@ static Str AllFilesLabel() {
     if (gColor.isEbook) {
         return Tr("For all &ebooks");
     }
-    return Tr("For all &PDF files");
+    return Tr("For all &PDF, DjVu and XPS files");
 }
 
 // --- orig's layout, for the dialog in a window of its own -------------------
@@ -849,7 +850,7 @@ void TabColorPicked(TabColorTarget* target, ChangeColorsArgs* args) {
     if (args->colorsChanged) {
         SaveCustomColors(args->colors);
     }
-    WindowTab* tab = FindTabByFilePath(target->filePath);
+    WindowTab* tab = FindTabByFilePath(target->filePath, target->win);
     bool tabValid = IsMainWindowValidAndNotClosing(target->win) && tab && tab->win == target->win && tab->ctrl;
     if (args->didSelect && tabValid) {
         tab->tabColor = args->color;

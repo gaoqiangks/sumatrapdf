@@ -1,11 +1,11 @@
 /* Copyright 2026 the SumatraPDF project authors (see AUTHORS file).
    License: GPLv3 */
 
-// ng: gpui has no save-file prompt (PathPrompt opens only), so this is the
-// port's stand-in for win32's GetSaveFileNameW: a dialog with the directory it
-// is in, the sub-directories and matching files in it, and a file-name field.
-// Every save-as in the port goes through ShowSavePathDialog(), which on
-// Windows shows orig's dialog instead (gui/NativeFileDlg_win.cpp).
+// ng: the port's stand-in for win32's GetSaveFileNameW: a dialog with the
+// directory it is in, the sub-directories and matching files in it, and a
+// file-name field. Every save-as in the port goes through ShowSavePathDialog(),
+// which on Windows shows gpui's native save prompt instead
+// (gui/NativeFileDlg.cpp).
 
 #include "gui/GpuiBridge.h"
 
@@ -138,6 +138,16 @@ bool IsSavePathDialogVisible() {
     return gSave.visible;
 }
 
+static void FreeSaveArgs(SavePathArgs* args) {
+    str::Free(args->title);
+    str::Free(args->initialPath);
+    str::Free(args->defExt);
+    str::Free(args->filter);
+    str::Free(args->nativeFile);
+    str::Free(args->nativeDir);
+    delete args;
+}
+
 static void FinishSavePathDialog(Str path) {
     SavePathArgs* args = gSave.args;
     gSave.args = nullptr;
@@ -160,17 +170,11 @@ static void FinishSavePathDialog(Str path) {
         args->onDone.Call(args);
 #if OS_WASM
         // a file in MEMFS is not a file the user has; hand it to the browser
-        if (len(path) > 0) {
+        if (len(path) > 0 && !args->pickOnly) {
             WasmDownloadFile(path);
         }
 #endif
-        str::Free(args->title);
-        str::Free(args->initialPath);
-        str::Free(args->defExt);
-        str::Free(args->filter);
-        str::Free(args->nativeFile);
-        str::Free(args->nativeDir);
-        delete args;
+        FreeSaveArgs(args);
     }
 }
 
@@ -187,6 +191,32 @@ void CloseSavePathDialogFor(MainWindow* win) {
     }
 }
 
+// what TestSaveFileName set: every save prompt answers with it, as Windows'
+// GetSaveFileName does for orig's tests
+static Str gTestSavePath;
+
+void SetTestSavePath(Str path) {
+    str::ReplaceWithCopy(&gTestSavePath, path);
+}
+
+#if !OS_WIN
+// orig's live in base/Win.cpp, which this build does not link. A line each.
+static Str gTestOpenFileNames;
+
+void SetTestOpenFileNames(Str paths) {
+    str::ReplaceWithCopy(&gTestOpenFileNames, paths);
+}
+
+bool TakeTestOpenFileNames(StrVec& out) {
+    if (len(gTestOpenFileNames) == 0) {
+        return false;
+    }
+    Split(&out, gTestOpenFileNames, StrL("\n"), true);
+    SetTestOpenFileNames({});
+    return len(out) > 0;
+}
+#endif
+
 void ShowSavePathDialog(SavePathArgs* args) {
     if (!args) {
         return;
@@ -197,7 +227,7 @@ void ShowSavePathDialog(SavePathArgs* args) {
     MainWindow* win = args->win;
     if (!win || !win->gpuiWin) {
         args->onDone.Call(args);
-        delete args;
+        FreeSaveArgs(args);
         return;
     }
 #if OS_WIN
@@ -206,6 +236,11 @@ void ShowSavePathDialog(SavePathArgs* args) {
         return;
     }
 #endif
+    if (len(gTestSavePath) > 0 && !args->openExisting) {
+        gSave.args = args;
+        FinishSavePathDialog(str::DupTemp(gTestSavePath));
+        return;
+    }
     // the port's dialog does not report a filter
     args->filterIndex = 0;
     gSave.args = args;
@@ -262,7 +297,9 @@ static void TryAccept() {
         }
         return;
     }
-    if (file::Exists(path) && !gSave.confirmingOverwrite) {
+    // confirm again when the name changed after the question
+    bool confirmed = gSave.confirmingOverwrite && str::Eq(path, gSave.pendingPath);
+    if (file::Exists(path) && !confirmed) {
         gSave.confirmingOverwrite = true;
         str::ReplaceWithCopy(&gSave.pendingPath, path);
         AppShellInvalidate(gSave.args ? gSave.args->win : nullptr);
@@ -396,8 +433,10 @@ gp::El* SavePathDialogBuild(MainWindow* win, gp::Ctx* cx) {
     if (!OS_WASM) {
         AddDirBrowser(cx, th, body);
     }
-    body->Child(
-        gpc::Input::New(cx, GStrL("save-name"), gSave.nameEdit)->WithSize(gp::UiSize::Small)->W(gp::kFill)->IntoEl());
+    body->Child(EditStyle(
+        cx,
+        gpc::Input::New(cx, GStrL("save-name"), gSave.nameEdit)->WithSize(gp::UiSize::Small)->W(gp::kFill)->IntoEl(),
+        gSave.nameEdit, EditLook::Frame));
     if (gSave.confirmingOverwrite) {
         TempStr msg = fmt(Tr("File %s already exists. Overwrite?").s, path::GetBaseNameTemp(gSave.pendingPath));
         body->Child(gp::TextEl(cx->a, GpuiDup(cx->a, msg))->Font(13)->Fg(th.danger)->Wrap());

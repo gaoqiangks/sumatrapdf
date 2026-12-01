@@ -76,6 +76,7 @@ struct RefHoverState {
         float destZoom = 0.f;
         // an EPUB footnote link: the region is the note's text
         bool noteRef = false;
+        bool brokenPdfFootnote = false;
         // Source link location, used to recover a more specific destY when
         // the PDF link is page-level (destY < 0). We extract the source
         // link's text from srcPage at srcRect and search for that text on
@@ -110,6 +111,10 @@ struct RefHoverState {
         // dropped as soon as the user interacts (region-shift math for a
         // composited bitmap isn't supported).
         RectF continuationRegion;
+        // Page continuationRegion renders from; 0 means pageNo (same-page
+        // column wrap). Set to pageNo + 1 when the entry's tail sits at the
+        // top of the next page's reference column.
+        int continuationPageNo = 0;
         // initial show: commit displayed.* and show the popup on completion.
         // false for wheel zoom / scroll re-renders, which update displayed.*
         // optimistically and only need the new bitmap.
@@ -227,13 +232,25 @@ void NormalizeGlyphLines(const Rect* coords, Rect* out, int glyphCount);
 
 int StripWatermarkGlyphs(WStr text, const Rect* coords, WCHAR* outText, Rect* outCoords);
 
+int StripMarginLineNumberGlyphs(WStr text, const Rect* coords, RectF mediabox, WCHAR* outText, Rect* outCoords);
+
 RectF LandscapeBox(RectF mediabox, float destX, float destY, WStr text, const Rect* coords);
 RectF NoteBox(RectF mediabox, float destY, WStr text, const Rect* coords);
+RectF FindFootnoteBox(WStr text, const Rect* coords, RectF mediabox, RectF srcRect);
 
 RectF DetectEquationBox(WStr text, const Rect* coords, RectF mediabox, float destX, float destY);
 
+// an entry that may continue on the next page
+struct EntryPageWrap {
+    bool mayWrap = false;
+    // X of its continuation lines relative to its head; 0 if unknown
+    int indentDx = 0;
+};
+
 RectF DetectEntryBox(WStr text, const Rect* coords, RectF mediabox, float destX, float destY,
-                     RectF* continuationOut = nullptr);
+                     RectF* continuationOut = nullptr, EntryPageWrap* pageWrapOut = nullptr);
+
+RectF FindPageWrapContinuation(WStr text, const Rect* coords, RectF mediabox, int indentDx);
 
 bool ShouldSearchNextPage(RectF mediabox, float destY);
 
@@ -283,8 +300,6 @@ constexpr int kRefHoverScrollStepPx = 60;
 constexpr float kRefHoverMinUserZoom = 0.4f;
 constexpr float kRefHoverMaxUserZoom = 3.0f;
 constexpr float kRefHoverUserZoomStep = 1.15f;
-
-constexpr int kRefHoverMaxLiveStates = 32;
 
 bool RefHoverIsLiveState(RefHoverState* s);
 void RefHoverRegisterLiveState(RefHoverState* s);

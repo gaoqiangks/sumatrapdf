@@ -69,7 +69,6 @@ struct Flags {
     int stressParallelCount = 1;
     int stressTestMax = 0;
     int maxFiles = 0;
-    int testPageNo = 0;
     int sleepMs = 0;
     Point startScroll = {-1, -1};
     // -window-pos <width>x<height>@<x>x<y>: open every window exactly there,
@@ -144,3 +143,4 @@ void ShowPrintersDialog(bool consoleOnly = false);
 bool IsValidPageRange(Str ranges);
 bool IsBenchPagesInfo(Str s);
 bool ParsePageRanges(Str ranges, Vec<PageRange>& result);
+TempStr OpenDdeCmdTemp(Str fullPath, const Flags& i, bool isFirstWin, u32 newWindow);

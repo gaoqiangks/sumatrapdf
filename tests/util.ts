@@ -88,6 +88,10 @@ export const TESTS_TMP_DIR = join(ROOT, ".work", "tests-tmp");
 export const TMP_DIR = join(TESTS_TMP_DIR, "tmp");
 export let EXE = SOURCE_EXE;
 
+export function usePreparedTestExe(exe: string): void {
+  EXE = exe;
+}
+
 export function prepareTestEnvironment(): void {
   const sourceExe = resolve(SOURCE_EXE);
   const exeName = basename(sourceExe);
@@ -365,6 +369,23 @@ export function makeTopBottomPdf(pageCount: number): Buffer {
   return Buffer.from(assemblePdf(objs, { header: "%PDF-1.5\n" }), "latin1");
 }
 
+// A page per line, each in 18pt Helvetica at (72, 700).
+export function makeLinesPdf(lines: string[]): Buffer {
+  const objs = ["<< /Type /Catalog /Pages 2 0 R >>", "", HELVETICA];
+  const kids: string[] = [];
+  for (const line of lines) {
+    const pageNum = objs.length + 1;
+    kids.push(`${pageNum} 0 R`);
+    objs.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] ` +
+        `/Resources << /Font << /F1 3 0 R >> >> /Contents ${pageNum + 1} 0 R >>`,
+    );
+    objs.push(contentStream(`BT /F1 18 Tf 72 700 Td (${line}) Tj ET`));
+  }
+  objs[1] = `<< /Type /Pages /Kids [${kids.join(" ")}] /Count ${lines.length} >>`;
+  return Buffer.from(assemblePdf(objs, { header: "%PDF-1.5\n" }), "latin1");
+}
+
 // One page with `line` in 18pt Helvetica at (72, 700). Objects 4, 5, 7-9, 11
 // and 12 are null: tests that add annotations rely on the object numbering.
 export function makeTextPdf(line: string): Buffer {
@@ -505,6 +526,36 @@ export function requireDpiShrank(name: string, high: number, low: number): void 
 export function tmpPath(name: string): string {
   mkdirSync(TMP_DIR, { recursive: true });
   return join(TMP_DIR, name);
+}
+
+// Test files too big or too private for the repo (see agents.md) live in OneDrive.
+export const ONEDRIVE_DIR = IS_WIN
+  ? join(process.env.USERPROFILE || "C:\\Users\\kjk", "OneDrive")
+  : "/Users/kjk/OneDrive";
+
+// <OneDrive>/<relPath> with this platform's separators; relPath uses "/"
+export function oneDrivePath(relPath: string): string {
+  return join(ONEDRIVE_DIR, ...relPath.split("/"));
+}
+
+// Copies <OneDrive>/<relPath> to dst, which the test then opens: a OneDrive file
+// can be a cloud placeholder, and opening one blocks until it downloads. False,
+// after a warning, when it couldn't: the caller stops the test (or the part of
+// it that needs the file).
+export function copyFromOneDrive(relPath: string, dst: string): boolean {
+  const src = oneDrivePath(relPath);
+  if (!existsSync(src)) {
+    console.log(`  warning: ${src} isn't there (a test file from OneDrive)`);
+    return false;
+  }
+  try {
+    mkdirSync(dirname(dst), { recursive: true });
+    copyFileSync(src, dst);
+  } catch (e) {
+    console.log(`  warning: couldn't copy ${src}: ${(e as Error).message}`);
+    return false;
+  }
+  return true;
 }
 
 export function crc32(buf: Uint8Array): number {
@@ -772,6 +823,31 @@ export function startSuiteProgress(total: number): void {
   progressDone = 0;
 }
 
+function nextTestProgress(name: string): string {
+  return progressTotal > 0 ? `${++progressDone}/${progressTotal} ${name}.ts` : "";
+}
+
+export function reportParallelTest(
+  name: string,
+  elapsed: number,
+  ok: boolean,
+  silent: boolean,
+  stdout: string,
+  stderr: string,
+): void {
+  recordTestTime(name, elapsed, ok);
+  const progress = nextTestProgress(name) || name;
+  const duration = formatDuration(elapsed);
+  if (silent && ok) {
+    console.log(`${progress} in ${duration}`);
+    return;
+  }
+  console.log(`\n========== ${name} ==========\n${progress}`);
+  if (stdout) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+  if (ok) console.log(`✅ ${name} passed in ${duration}`);
+}
+
 // run one test and print pass/fail timing
 // win-automation registers this: it returns what the process a failed test
 // was driving wrote to stderr (an ASan report, a crash line), so "exited while
@@ -798,7 +874,7 @@ export async function runTest(name: string, fn: () => void | Promise<void>, opts
   // a Ctrl the machine thinks is held chords every posted key and click.
   // Before the progress line and the muting, so what it says stays visible
   await ensureModifierKeysUp();
-  const progress = progressTotal > 0 ? `${++progressDone}/${progressTotal} ${name}.ts` : "";
+  const progress = nextTestProgress(name);
   // A silent run prints nothing while a test runs, so the line stays open and
   // the timing completes it: "3/34 issue-5964.ts in 2.0s". A verbose run has
   // the test's own output coming next, so end the line right away.
@@ -855,6 +931,7 @@ export type SuiteOptions = {
   keepTestTimes?: boolean;
   heading?: string;
   summary?: boolean;
+  beforeEach?: (name: string) => void | Promise<void>;
 };
 
 export async function runNamedTests(tests: NamedTest[], opts?: SuiteOptions): Promise<void> {
@@ -865,6 +942,9 @@ export async function runNamedTests(tests: NamedTest[], opts?: SuiteOptions): Pr
   const summary = opts?.summary ?? true;
   const t0 = performance.now();
   for (const [name, fn] of tests) {
+    if (opts?.beforeEach) {
+      await opts.beforeEach(name);
+    }
     if (!silent) {
       console.log(`\n========== ${name} ==========`);
     }
@@ -896,8 +976,23 @@ function checkInteractiveDesktop(): void {
   process.exit(1);
 }
 
+// the test scripts are type checked with tsc
+function checkTsc(): void {
+  if (Bun.which("tsc")) {
+    return;
+  }
+  const install = IS_MAC
+    ? "brew install typescript"
+    : IS_WIN
+      ? "npm install -g typescript   (needs Node.js: winget install OpenJS.NodeJS)"
+      : "npm install -g typescript";
+  console.error(`\n❌ tsc (the TypeScript compiler) isn't on PATH. Install it with:\n     ${install}`);
+  process.exit(1);
+}
+
 export async function runSuiteMain(testit: (opts: SuiteOptions) => Promise<void>): Promise<void> {
   const silent = isSilentArg();
+  checkTsc();
   checkInteractiveDesktop();
   // an exe named with -exe is the one to test, so don't build over it
   if (!process.argv.includes("--no-build") && !EXE_FROM_ARGV) {
@@ -943,6 +1038,7 @@ export function buildApp(opts?: { silent?: boolean }): void {
 // builds (unless --no-build), runs testit(), exits 0 on pass / 1 on failure.
 export async function runStandalone(testit: () => void | Promise<void>, name?: string): Promise<void> {
   const label = name ?? (process.argv[1] ?? "test").replace(/\\/g, "/").split("/").pop()!.replace(/\.ts$/, "");
+  checkTsc();
   // a single test is worth running locked (most don't touch the cursor), but
   // say so, or a cursor-driven failure reads as a bug in the code
   if (!hasInteractiveDesktop()) {

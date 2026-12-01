@@ -10,14 +10,19 @@ struct MainWindow;
 
 void ShowPdfBakeDialog(MainWindow* win);
 void ShowPdfExtractTextDialog(MainWindow* win);
+void ShowExportMarkdownDialog(MainWindow* win);
 void ShowPdfCompressDialog(MainWindow* win);
 void ShowPdfDecompressDialog(MainWindow* win);
 void ShowPdfDeletePageDialog(MainWindow* win);
 void ShowPdfExtractPagesDialog(MainWindow* win);
 void ShowMergePdfDialog(MainWindow* win);
+void MakePdfFromImages(MainWindow* win);
+void ExportAnnotations(MainWindow* win);
 TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut);
 void ShowPdfEncryptDialog(MainWindow* win);
 void ShowPdfDecryptDialog(MainWindow* win);
+void ShowPdfWatermarkDialog(MainWindow* win);
+void ShowPdfPageNumbersDialog(MainWindow* win);
 // comic books / image folders / single images → multi-page PDF (issue #4118)
 void ShowConvertToPdfDialog(MainWindow* win);
 TempStr ConvertImageCollectionToPdfResultTemp(Str srcPath, Str destPath, int* exitCodeOut);

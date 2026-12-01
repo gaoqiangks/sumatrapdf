@@ -8,6 +8,7 @@ struct InputState;
 
 struct WindowTab;
 struct TabGroup;
+struct StripGroup;
 struct DocController;
 struct DocControllerCallback;
 struct ChmModel;
@@ -67,6 +68,15 @@ enum class MouseAction {
     SelectingText
 };
 
+// Which end of a touch text selection a finger is dragging (issue #538).
+// A long press over a word selects it and shows a handle under each end;
+// dragging a handle extends the selection from the other end.
+enum class TouchSelHandle {
+    None = 0,
+    Start,
+    End,
+};
+
 enum class SelectionDragEdge {
     None = 0,
     Left,
@@ -91,10 +101,6 @@ struct KeyboardLinkTarget {
     int hintLen = 0;
 };
 
-// ng: orig keeps the scroll range on the canvas HWND and reads it back with
-// GetScrollInfo(). gpui has no window scrollbars, so UpdateScrollbars fills
-// this in and the overlay scrollbars and OnVScroll / OnHScroll read it. The
-// field names are win32's SCROLLINFO, so the ported code stays readable.
 enum class ReadingBarDrag {
     None = 0,
     Move,
@@ -109,10 +115,10 @@ struct Annotation;
 struct AnnotEditToolbar;
 struct AnnotFilterToolbar;
 struct AnnotTextPopup;
+struct MeasurementToolbar;
 
-// ng: orig's cursors that are bitmaps, which gpui's CursorKind cannot name.
-// Windows only: the canvas asks gpui for a stand-in kind and the frame's
-// subclass sets the real cursor (gui/NativeCursors_win.cpp).
+// ng: orig's cursors that are bitmaps, which gpui's CursorKind cannot name;
+// the canvas shows them as gpui cursor images (gui/NativeCursors.cpp).
 enum class NativeCursor {
     None,
     // the hand of a drag-pan (orig's gCursorDrag)
@@ -175,6 +181,10 @@ enum class ResizeHandle {
     Vertex,
 };
 
+// ng: orig keeps the scroll range on the canvas HWND and reads it back with
+// GetScrollInfo(). gpui has no window scrollbars, so UpdateScrollbars fills
+// this in and the overlay scrollbars and OnVScroll / OnHScroll read it. The
+// field names are win32's SCROLLINFO, so the ported code stays readable.
 struct CanvasScrollInfo {
     int nMin = 0;
     int nMax = 0;
@@ -195,10 +205,10 @@ struct MainWindow {
     MainWindow(const MainWindow&) = delete;
     MainWindow& operator=(const MainWindow&) = delete;
     ~MainWindow();
+    u64 lifetimeId = 0;
 
     bool IsCurrentTabAbout() const;
     bool IsDocLoaded() const;
-    bool HasDocsLoaded() const;
 
     DisplayModel* AsFixed() const;
     ChmModel* AsChm() const;
@@ -230,12 +240,16 @@ struct MainWindow {
     // keeps the sequence of tab selection, for restoring the previous tab
     // when the current one is closed (points into tabs)
     Vec<WindowTab*>* tabSelectionHistory = nullptr;
+    // groups of tabs in the tab strip (owned), in strip order
+    Vec<StripGroup*> stripGroups;
     // ng: the gpui side of the tab strip (hover, drag, context menu); orig
     // keeps the same state in its TabsCtrl
     TabsUI* tabsUI = nullptr;
 
     // the menu bar, rebuilt when the document or the selection changes
     MenuModel* menu = nullptr;
+    // a command changed what the menu shows; rebuilt after a pause (ExecuteCmd)
+    bool menuDirty = false;
     bool isMenuBarVisible = true;
     // ng: orig rebuilds the menu on the way out of fullscreen from
     // IsMenubarVisible(); the port's menu bar is a row of its own that F9
@@ -262,6 +276,9 @@ struct MainWindow {
     // gone, and the settings are written after it closes
     Rect frameRc;
     bool isMaximized = false;
+    // -dbg-control's handle for the window, standing in for the HWND a Windows
+    // test has: the first window is 1, the frame a macOS test starts with
+    int testId = 0;
     // last WM_DPICHANGED, rounded to 4. 0: not seen yet (use the monitor)
     int frameDpi = 0;
 
@@ -300,6 +317,9 @@ struct MainWindow {
     int scrollTargetY = 0;
     double scrollAnimY = 0;
     bool scrollAnimActive = false;
+    // the document and DisplayModel::viewChanges scrollTargetY was computed for
+    DisplayModel* scrollAnimDm = nullptr;
+    int scrollAnimViewChanges = 0;
     // a page was still rendering on the last paint, so paint again soon
     bool repaintPending = false;
 
@@ -345,6 +365,11 @@ struct MainWindow {
     Rect selectionEditOrig;
     // a drag after a double click extends the selection a word at a time
     bool selectingByWord = false;
+    // a long press with a finger selected a word and put a drag handle under
+    // each end of the selection (issue #538)
+    bool touchSelHandles = false;
+    // the handle a finger currently has hold of, if any
+    TouchSelHandle touchSelDragging = TouchSelHandle::None;
     // the time and place of the last double click, so a third one nearby is a
     // triple click (line selection)
     u64 lastWordSelectTime = 0;
@@ -361,6 +386,7 @@ struct MainWindow {
     Vec<KeyboardLinkTarget> linkFollowTargets;
     char linkFollowInput[kMaxKeyboardLinkHintLength]{};
     int linkFollowInputLen = 0;
+    Countdown linkFollowRecompute;
 
     SelectionToolbar* selectionToolbar = nullptr;
     // an action was picked for the current selection: stay hidden until it changes
@@ -387,8 +413,6 @@ struct MainWindow {
     bool findMatchWholeWord = false;
     // find-as-you-type is debounced: orig arms a WM_TIMER on hwndFrame, here
     // the shell's tick counts this down and fires the deferred search.
-    // findDebouncePending mirrors findDebounce.IsArmed(): shared code reads it
-    bool findDebouncePending = false;
     Countdown findDebounce;
     // the current find session already recorded its starting view
     bool searchStartMarked = false;
@@ -497,13 +521,15 @@ struct MainWindow {
     // the property row under the selected annotation, and the annotation list
     AnnotEditToolbar* annotEditToolbar = nullptr;
     AnnotFilterToolbar* annotFilterToolbar = nullptr;
+    // the Measure window (CmdMeasure); null while it is closed
+    MeasurementToolbar* measurementToolbar = nullptr;
     // where the annotation list window was last (screen pixels), and whether
     // the user put it there; not saved to the settings file, as in orig
     Rect annotListFloatPos;
     bool annotListFloatPosUserSet = false;
     // read-only card with a clicked annotation's whole text
     AnnotTextPopup* annotTextPopup = nullptr;
-    // what the canvas' cursor is when canvasCursor is the stand-in kind
+    // the canvas' cursor image; canvasCursor is the kind shown without one
     NativeCursor nativeCursor = NativeCursor::None;
     // Edit PDF: the card with the properties of the annotation under the cursor
     AnnotationHoverOverlay* annotationHoverOverlay = nullptr;
@@ -550,6 +576,9 @@ struct MainWindow {
     int contextMenuHighlightPageNo = 0;
     Point contextMenuPt;
     bool contextMenuPtValid = false;
+    // contextMenuPt on its page: the view can scroll while the menu is up
+    int contextMenuPageNo = 0;
+    PointF contextMenuPagePt;
 
     bool showSelection = false;
     // -quicklook: a chrome-less always-on-top preview window (Explorer Space)
@@ -577,6 +606,16 @@ struct MainWindow {
         // ng: orig arms kHideFwdSearchMarkTimerID; the tick counts this down
         Countdown hide;
     } fwdSearchMark;
+
+    // ring blinked around the match Find Next/Prev landed on (FlashFindMatch)
+    struct {
+        bool show = false; // ring visible in the current blink step
+        Vec<Rect> rects;   // match in user coordinates
+        int page = 0;
+        int step = 0;
+        // ng: orig arms kFindFlashTimerID; the tick counts this down
+        Countdown next;
+    } findFlash;
 
     StressTest* stressTest = nullptr;
 
@@ -607,6 +646,7 @@ bool IsMainWindowValidAndNotClosing(MainWindow*);
 bool IsCurrentTab(MainWindow* win, WindowTab* tab);
 bool IsWindowTabValid(WindowTab*);
 void PostForWindow(MainWindow*, void (*fn)(MainWindow*), Kind kind);
+void PostForWindow(MainWindow*, u64 lifetimeId, void (*fn)(MainWindow*), Kind kind);
 void PostForTab(WindowTab*, void (*fn)(WindowTab*), Kind kind);
 extern Vec<MainWindow*> gWindows;
 void CleanRemoteDestNameInPlace(Str& destName);

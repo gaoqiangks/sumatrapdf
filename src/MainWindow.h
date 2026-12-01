@@ -3,6 +3,7 @@
 
 struct DoubleBuffer;
 struct TabGroup;
+struct StripGroup;
 struct Edit;
 struct WebviewWnd;
 struct LinkHandler;
@@ -66,9 +67,6 @@ struct FindMatch {
     int endGlyph = 0;
     Str snippet; // UTF-8, owned (freed when findMatches is rebuilt)
 };
-
-// factor by how large the non-maximized caption should be in relation to the tabbar
-constexpr float kCaptionTabBarDyFactor = 1.0f;
 
 // gap in pixels between top of caption and tabs; this area allows dragging the window
 constexpr int kCaptionTopPadding = 8;
@@ -241,13 +239,13 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     MainWindow(const MainWindow&) = delete;
     MainWindow& operator=(const MainWindow&) = delete;
     ~MainWindow();
+    u64 lifetimeId = 0;
 
     // TODO: error windows currently have
     //       !IsAboutWindow() && !IsDocLoaded()
     //       which doesn't allow distinction between PDF, XPS, etc. errors
     bool IsCurrentTabAbout() const;
     bool IsDocLoaded() const;
-    bool HasDocsLoaded() const;
 
     DisplayModel* AsFixed() const;
     ChmModel* AsChm() const;
@@ -311,7 +309,6 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
 
     // whether the current tab's ToC has been loaded into the tree
     bool tocLoaded = false;
-    // whether the ToC sidebar is currently visible
     // set to temporarily disable UpdateTocSelection
     bool tocKeepSelection = false;
     // Non-owning TOC items that match the current page (same page as best match
@@ -385,6 +382,8 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     // keeps the sequence of tab selection. This is needed for restoration
     // of the previous tab when the current one is closed. (Points into tabs.)
     Vec<WindowTab*>* tabSelectionHistory = nullptr;
+    // groups of tabs in the tab strip (owned), in strip order
+    Vec<StripGroup*> stripGroups;
 
     ButtonInfo captionBtn[CB_BTN_COUNT];
     // where a caption button was pressed (client coords): dragging the app icon
@@ -394,6 +393,8 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     Rect captionRect;
     HWND hwndCaptionOverlay = nullptr;
     bool captionOverlayShown = false;
+    // docked toolbar's y before the revealed caption pushed it down; -1 if not
+    int toolbarYBeforeCaption = -1;
     // SidebarAutoHide: the sidebar floats over the canvas in sidebarOverlayRc
     // (frame client coords), shown while the mouse or the focus is in it
     bool sidebarOverlayShown = false;
@@ -755,6 +756,9 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     LARGE_INTEGER scrollAnimLastTime{};
     bool scrollAnimActive = false;
     bool scrollAnimHiResTimer = false; // timeBeginPeriod(1) while animating
+    // the document and DisplayModel::viewChanges scrollTargetY was computed for
+    DisplayModel* scrollAnimDm = nullptr;
+    int scrollAnimViewChanges = 0;
 
     // suppress Read Aloud user-scroll detection during programmatic follow scrolling
     mutable bool readAloudScrollFromCode = false;
@@ -768,6 +772,14 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
         int page = 0;
         int hideStep = 0; // value used to gradually hide the markers
     } fwdSearchMark;
+
+    // ring blinked around the match Find Next/Prev landed on (FlashFindMatch)
+    struct {
+        bool show = false; // ring visible in the current blink step
+        Vec<Rect> rects;   // match in user coordinates
+        int page = 0;
+        int step = 0;
+    } findFlash;
 
     StressTest* stressTest = nullptr;
 
@@ -869,6 +881,7 @@ bool IsMainWindowValidAndNotClosing(MainWindow*);
 bool IsCurrentTab(MainWindow* win, WindowTab* tab);
 bool IsWindowTabValid(WindowTab*);
 void PostForWindow(MainWindow*, void (*fn)(MainWindow*), Kind kind);
+void PostForWindow(MainWindow*, u64 lifetimeId, void (*fn)(MainWindow*), Kind kind);
 void PostForTab(WindowTab*, void (*fn)(WindowTab*), Kind kind);
 extern Vec<MainWindow*> gWindows;
 extern bool gShowFrameRate;

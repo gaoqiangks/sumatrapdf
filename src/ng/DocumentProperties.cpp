@@ -9,6 +9,7 @@
 #include "gui/GpuiBridge.h"
 #if OS_WIN
 #include "base/Win.h"
+#include "base/WinDynCalls.h"
 #endif
 #include "VirtKeys.h"
 #include "base/File.h"
@@ -47,6 +48,7 @@
 #if OS_WIN
 #include <wincrypt.h>
 #endif
+#include "SumatraDialogs.h"
 #include "DocumentProperties.h"
 #include "DocumentPropertiesCommon.h"
 #include "shared/PdfToolsCommon.h"
@@ -66,6 +68,9 @@ struct PropertiesDlg {
     gp::Bounds oneChar{};
     bool remeasure = false;
     bool eutlUpdating = false;
+    // counts ShowProperties() calls: a font scan finishing late belongs to an
+    // earlier one when its number differs
+    int showNo = 0;
     // orig's window, where the platform can have one (gui/ToolWindow.h);
     // null: a dialog in the frame
     ToolWindow* tw = nullptr;
@@ -96,7 +101,7 @@ struct PropertiesView {
 static gp::Entity<PropertiesView> gPropertiesView;
 
 #if OS_WIN
-static void ViewCertDer(HWND parent, Str der) {
+void ViewCertDer(HWND parent, Str der) {
     if (len(der) == 0) {
         return;
     }
@@ -106,7 +111,7 @@ static void ViewCertDer(HWND parent, Str der) {
         return;
     }
     using Fn = BOOL(WINAPI*)(DWORD, const void*, HWND, LPCWSTR, DWORD, void*);
-    HMODULE dll = LoadLibraryW(L"cryptui.dll");
+    HMODULE dll = SafeLoadLibrary(StrL("cryptui.dll"));
     Fn view = dll ? (Fn)GetProcAddress(dll, "CryptUIDlgViewContext") : nullptr;
     if (view) {
         view(CERT_STORE_CERTIFICATE_CONTEXT, cert, parent, L"Certificate", 0, nullptr);
@@ -179,7 +184,9 @@ void DeletePropertiesWindow(MainWindow* win) {
         return;
     }
     gProps.visible = false;
-    gp::Window* host = gProps.tw ? ToolWindowGpui(gProps.tw) : (gProps.win ? gProps.win->gpuiWin : nullptr);
+    // the tool window's close can arrive after its owner was deleted
+    MainWindow* owner = IsMainWindowValid(gProps.win) ? gProps.win : nullptr;
+    gp::Window* host = gProps.tw ? ToolWindowGpui(gProps.tw) : (owner ? owner->gpuiWin : nullptr);
     if (gProps.textEdit && host) {
         gp::InputBlur(gProps.textEdit, host->app, host);
     }
@@ -196,7 +203,7 @@ void DeletePropertiesWindow(MainWindow* win) {
     FreePdfSigCerts(gProps.certs);
     gProps.certs = nullptr;
 #endif
-    AppShellInvalidate(gProps.win);
+    AppShellInvalidate(owner);
 }
 
 void PropertiesView::OnCopy(PropertiesView*, gp::Ctx* cx, const gp::ClickEvent*) {
@@ -258,7 +265,7 @@ void PropertiesView::OnClose(PropertiesView*, gp::Ctx* cx, const gp::ClickEvent*
 static void PropsToolSizeToContent();
 
 void OnGetFontsFinished(GetFontsResult* result) {
-    if (gProps.visible && gProps.win == result->win) {
+    if (gProps.visible && gProps.win == result->win && gProps.showNo == result->showNo) {
         Str marker = Tr("Getting font information...");
         Str props = ToStr(gProps.propsText);
         int pos = str::IndexOf(props, marker);
@@ -290,6 +297,7 @@ void ShowProperties(MainWindow* win, DocController* ctrl) {
     }
 
     gProps.win = win;
+    gProps.showNo++;
     gProps.propsText.Reset();
     DisplayModel* dm = ctrl->AsFixed();
 #if OS_WIN
@@ -331,6 +339,8 @@ void ShowProperties(MainWindow* win, DocController* ctrl) {
     gProps.textEdit->readonly = true;
     gp::InputSetValue(gProps.textEdit, ToGpui(ToStr(gProps.propsText)));
     gProps.visible = true;
+    DialogsTrackFrameDialog(
+        IsPropertiesDialogVisible, [] { return gProps.win; }, [] { DeletePropertiesWindow(gProps.win); });
     gProps.longestLine = {};
     gProps.oneChar = {};
     gProps.remeasure = true;
@@ -341,11 +351,13 @@ void ShowProperties(MainWindow* win, DocController* ctrl) {
     if (!dm || !dm->engine) {
         auto* result = new GetFontsResult;
         result->win = win;
+        result->showNo = gProps.showNo;
         OnGetFontsFinished(result);
         return;
     }
     auto* data = new GetFontsData;
     data->win = win;
+    data->showNo = gProps.showNo;
     data->engine = dm->engine;
     data->engine->AddRef();
     auto fn = MkFunc0<GetFontsData>(GetFontsThread, data);
@@ -627,7 +639,7 @@ static gp::El* PropsToolBuild(MainWindow*, gp::Ctx* cx) {
                        ->PadX(kPropsEditMarginDx)
                        ->PadY(kPropsEditMarginDy)
                        ->ClipY()
-                       ->ScrollY(state->scrollY)
+                       ->ScrollY((float)state->scrollY)
                        ->ScrollX(state->scrollX)
                        ->ScrollFromPath()
                        ->Bg(ToGpui(colBg))

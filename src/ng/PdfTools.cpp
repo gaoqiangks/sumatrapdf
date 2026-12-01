@@ -56,6 +56,7 @@
 #include "SumatraDialogs.h"
 #include "PdfTools.h"
 #include "PdfToolsCommon.h"
+#include "Cli.h"
 
 #include "SumatraLog.h"
 
@@ -112,7 +113,7 @@ void FinishSaveSelImg(SaveSelImgWork* d) {
             LoadDocument(d->win, d->destPath);
         }
     } else {
-        MessageBoxWarning(winOk ? d->win : nullptr, StrL("Failed to save the selection as an image."),
+        MessageBoxWarning(winOk ? d->win : nullptr, Tr("Failed to save the selection as an image."),
                           Tr("Save Selection As Image"));
     }
     str::Free(d->destPath);
@@ -131,6 +132,7 @@ void FinishSaveSelImg(SaveSelImgWork* d) {
 enum class PdfToolKind {
     Bake,
     ExtractText,
+    ExportMarkdown,
     Compress,
     Decompress,
     DeletePages,
@@ -143,6 +145,8 @@ enum class PdfToolKind {
     Merge,
     ConvertEpubToPdf,
     ConvertCajToPdf,
+    Watermark,
+    PageNumbers,
 };
 
 // orig's three "Pages:" radios of the Convert PDF to Images dialog
@@ -258,6 +262,12 @@ struct PdfToolDlg {
     gpui::InputState* destEdit = nullptr;
     gpui::InputState* pagesEdit = nullptr;
     gpui::InputState* passwordEdit = nullptr;
+    // Add Watermark's text, Add Page Numbers' format ({n}, {total})
+    gpui::InputState* textEdit = nullptr;
+    // Add Page Numbers: where on the page
+    DialogSelect ddPosition;
+    // Compress PDF: what happens to the pictures (PdfCompressQuality)
+    DialogSelect ddQuality;
     // Merge PDF as orig's window, where the platform can have one
     // (gui/ToolWindow.h); null: a dialog in the frame
     ToolWindow* tw = nullptr;
@@ -316,11 +326,14 @@ struct PdfToolDlg {
     StrVec mergeAskPaths;
     MergeInsertAt mergeAskAt = MergeInsertAt::End;
     gp::InputState* mergeAskEdit = nullptr;
+    bool mergeRangeOpen = false;
     bool mergeAskFocus = false;
     // the pages last copied or cut; pasted while the system clipboard still
     // has the text copying them put there (orig: its sequence number)
     Vec<MergePageDlg> mergeClip;
     Str mergeClipText; // owned
+    // the tool running on a thread, if any
+    PdfToolJob* job = nullptr;
 };
 
 // Merge PDF (orig has one such window), and the single-purpose tool that is
@@ -390,6 +403,9 @@ struct PdfToolView {
     static void OnMergeSetRemoved(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t removed);
     static void OnMergeMenu(PdfToolView* self, gp::Ctx* cx, const gp::ActionEvent* ev);
     static void OnMergeSaveAs(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*);
+    static void OnMergeRangeEdit(PdfToolView*, gp::Ctx*, const gp::InputEvent*);
+    static void OnMergeRangeSelect(PdfToolView*, gp::Ctx*, const gp::ClickEvent*);
+    static void OnMergeRangeCancel(PdfToolView*, gp::Ctx*, const gp::ClickEvent*);
     static void OnMergeAskAt(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t at);
     static void OnMergeAskInput(PdfToolView* self, gp::Ctx* cx, const gp::InputEvent* ev);
     static void OnMergeAskOk(PdfToolView* self, gp::Ctx* cx, const gp::ClickEvent*);
@@ -413,6 +429,8 @@ static Str ToolTitleFor(PdfToolKind kind) {
             return Tr("Bake PDF");
         case PdfToolKind::ExtractText:
             return Tr("Extract Text From PDF");
+        case PdfToolKind::ExportMarkdown:
+            return Tr("Export as Markdown");
         case PdfToolKind::Compress:
             return Tr("Compress PDF");
         case PdfToolKind::Decompress:
@@ -437,6 +455,10 @@ static Str ToolTitleFor(PdfToolKind kind) {
             return Tr("Convert EPUB to PDF");
         case PdfToolKind::ConvertCajToPdf:
             return Tr("Convert CAJ to PDF");
+        case PdfToolKind::Watermark:
+            return Tr("Add Watermark");
+        case PdfToolKind::PageNumbers:
+            return Tr("Add Page Numbers");
     }
     return {};
 }
@@ -458,6 +480,8 @@ static Str (*ToolTitleFn(PdfToolKind kind))() {
             return ToolTitleOf<PdfToolKind::Bake>;
         case PdfToolKind::ExtractText:
             return ToolTitleOf<PdfToolKind::ExtractText>;
+        case PdfToolKind::ExportMarkdown:
+            return ToolTitleOf<PdfToolKind::ExportMarkdown>;
         case PdfToolKind::Compress:
             return ToolTitleOf<PdfToolKind::Compress>;
         case PdfToolKind::Decompress:
@@ -478,6 +502,10 @@ static Str (*ToolTitleFn(PdfToolKind kind))() {
             return ToolTitleOf<PdfToolKind::SaveSelectionAsImage>;
         case PdfToolKind::ConvertEpubToPdf:
             return ToolTitleOf<PdfToolKind::ConvertEpubToPdf>;
+        case PdfToolKind::Watermark:
+            return ToolTitleOf<PdfToolKind::Watermark>;
+        case PdfToolKind::PageNumbers:
+            return ToolTitleOf<PdfToolKind::PageNumbers>;
         case PdfToolKind::ConvertCajToPdf:
             return ToolTitleOf<PdfToolKind::ConvertCajToPdf>;
         case PdfToolKind::Merge:
@@ -492,6 +520,8 @@ static Str ToolActionText() {
     switch (gTool.kind) {
         case PdfToolKind::ExtractText:
             return Tr("Extract Text");
+        case PdfToolKind::ExportMarkdown:
+            return Tr("Export");
         case PdfToolKind::DeletePages:
             return Tr("Delete Pages");
         case PdfToolKind::ExtractPages:
@@ -587,9 +617,15 @@ static void DetachMergeThumbs() {
 // `toolWin`: the tool's own window, which is closed a moment later
 static void FreeToolState(gp::Window* toolWin) {
     MainWindow* win = gTool.win;
+    // closed before its tool finished: the output isn't opened
+    if (gTool.job) {
+        gTool.job->owner = nullptr;
+        gTool.job = nullptr;
+    }
     // whichever of them has the focus: the window would keep a pointer to a
     // freed field (the page range of Delete Pages was left focused)
-    gp::InputState* edits[] = {gTool.destEdit, gTool.pagesEdit, gTool.passwordEdit, gTool.mergeAskEdit, gTool.dpiEdit};
+    gp::InputState* edits[] = {gTool.destEdit,     gTool.pagesEdit, gTool.passwordEdit,
+                               gTool.mergeAskEdit, gTool.dpiEdit,   gTool.textEdit};
     for (gp::InputState* e : edits) {
         if (e && win && win->gpuiWin && win->gpuiWin->input == e) {
             InputBlurWhereFocused(e, win->gpuiWin);
@@ -601,15 +637,20 @@ static void FreeToolState(gp::Window* toolWin) {
     delete gTool.destEdit;
     delete gTool.pagesEdit;
     delete gTool.passwordEdit;
+    delete gTool.textEdit;
     delete gTool.mergeAskEdit;
     delete gTool.dpiEdit;
     gTool.dpiEdit = nullptr;
     gTool.mergeAskEdit = nullptr;
+    gTool.mergeRangeOpen = false;
     gTool.mergeAskPaths.Reset();
     gTool.destEdit = nullptr;
     gTool.pagesEdit = nullptr;
     gTool.passwordEdit = nullptr;
+    gTool.textEdit = nullptr;
     gTool.ddFormat.Free();
+    gTool.ddPosition.Free();
+    gTool.ddQuality.Free();
     gTool.ddDpi.Free();
     DetachMergeThumbs();
     for (MergeSourceDlg& source : gTool.mergeSources) {
@@ -675,6 +716,97 @@ static void CloseAndLoad(Str destPath) {
     }
 }
 
+// the action button stays disabled (ActionEnabled) until FinishPdfToolJob
+static void RunToolJob(PdfToolJob* job) {
+    gTool.job = job;
+    job->owner = gCurTool;
+    AppShellInvalidate(gTool.win);
+    ToolWindowInvalidate(gTool.dlgTw);
+    ToolWindowInvalidate(gTool.tw);
+    StartPdfToolJob(job);
+}
+
+// the write failed: the next change of the file is a real one
+static void UnignoreReload(Str path) {
+    WindowTab* tab = FindTabByFilePath(path);
+    if (tab) {
+        tab->ignoreNextAutoReload = false;
+    }
+}
+
+static void MergeAfterSave(Str path);
+
+void FinishPdfToolJob(PdfToolJob* job) {
+    if (job->res != 0 && job->done == PdfToolDone::ReloadDest) {
+        UnignoreReload(job->destPath);
+    }
+    auto* tool = (PdfToolDlg*)job->owner;
+    if (!tool) {
+        return;
+    }
+    ToolScope scope(tool);
+    gTool.job = nullptr;
+    MainWindow* win = gTool.win;
+    AppShellInvalidate(win);
+    ToolWindowInvalidate(gTool.dlgTw);
+    ToolWindowInvalidate(gTool.tw);
+    if (job->res != 0 && job->fail == PdfToolFail::Notification) {
+        ShowWarningNotification(win, job->failMsg, kNotif5SecsTimeOut);
+        return;
+    }
+    if (job->res != 0) {
+        MessageBoxWarning(win, job->failMsg, job->failTitle);
+        return;
+    }
+    if (job->done == PdfToolDone::ShowDest) {
+        TempStr path = str::DupTemp(job->destPath);
+        ClosePdfToolDialog();
+        ShowFileInFolder(win, path);
+        return;
+    }
+    if (job->done == PdfToolDone::ReloadDest) {
+        MergeAfterSave(job->destPath);
+        return;
+    }
+    if (job->done == PdfToolDone::LoadDest) {
+        CloseAndLoad(job->destPath);
+    }
+#if OS_WASM
+    if (job->done == PdfToolDone::KeepOpen) {
+        WasmDownloadFile(job->destPath);
+    }
+#endif
+}
+
+// the footer's hint says which page is being converted
+void PdfToolJobProgress(PdfToolJob* job) {
+    auto* tool = (PdfToolDlg*)job->owner;
+    if (!tool) {
+        return;
+    }
+    ToolScope scope(tool);
+    AppShellInvalidate(gTool.win);
+    ToolWindowInvalidate(gTool.dlgTw);
+}
+
+static TempStr JobProgressTemp() {
+    PdfToolJob* job = gTool.job;
+    if (!job || job->nTotal == 0) {
+        return {};
+    }
+    return fmt(Tr("Page %d of %d").s, AtomicIntGet(&job->nDone) + 1, job->nTotal);
+}
+
+// the tab the dialog was opened for; the user may have switched tabs since
+static WindowTab* ToolSrcTab() {
+    return gTool.win ? FindTabByFilePath(gTool.srcPath, gTool.win) : nullptr;
+}
+
+static DisplayModel* ToolSrcDm() {
+    WindowTab* tab = ToolSrcTab();
+    return tab ? tab->AsFixed() : nullptr;
+}
+
 static void PdfBakeDoIt() {
     TempStr destPath = DestPathTemp();
     if (len(destPath) == 0) {
@@ -683,14 +815,14 @@ static void PdfBakeDoIt() {
     MainWindow* win = gTool.win;
     Str inputPath = gTool.srcPath;
     TempStr tmpPath;
-    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    WindowTab* tab = ToolSrcTab();
     EngineBase* engine = tab ? tab->GetEngine() : nullptr;
     // pdfbake_main re-opens the file from disk, so unsaved session
     // annotations would be missing unless we write them out first (issue #5977).
     if (engine && EngineHasUnsavedAnnotations(engine)) {
         tmpPath = GetTempFilePathTemp(StrL("bake"));
         if (len(tmpPath) == 0 || !EngineMupdfSaveCopy(engine, tmpPath)) {
-            MessageBoxWarning(win, StrL("Failed to bake PDF file."), Tr("Bake PDF"));
+            MessageBoxWarning(win, Tr("Failed to bake PDF file."), Tr("Bake PDF"));
             return;
         }
         inputPath = tmpPath;
@@ -702,20 +834,10 @@ static void PdfBakeDoIt() {
     // build argv for pdfbake_main: "bake" input output
     char* argv[] = {(char*)"bake", (char*)"-p", PdfToolPasswordTemp(win, gTool.srcPath), CStrTemp(inputPath),
                     CStrTemp(destPath)};
-    int argc = dimofi(argv);
-
-    fz_set_optind(0);
-    int res = pdfbake_main(argc, argv);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfBakeDoIt: baked successfully\n");
-        CloseAndLoad(destPath);
-        return;
-    }
-    logf("PdfBakeDoIt: pdfbake_main failed with %d\n", res);
-    MessageBoxWarning(win, StrL("Failed to bake PDF file."), Tr("Bake PDF"));
+    auto* job =
+        NewPdfToolJob(pdfbake_main, StrL("PdfBakeDoIt"), destPath, Tr("Failed to bake PDF file."), Tr("Bake PDF"));
+    SetPdfToolJobArgs(job, argv, dimofi(argv), tmpPath);
+    RunToolJob(job);
 }
 
 static void PdfExtractTextDoIt() {
@@ -731,21 +853,22 @@ static void PdfExtractTextDoIt() {
 
     logf("PdfExtractTextDoIt: extracting text from '%s' to '%s', pages: %s\n", gTool.srcPath, destPath, pages);
 
-    bool ok = false;
-    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    WindowTab* tab = ToolSrcTab();
     bool isPdf = tab && IsPdfDoc(tab);
     if (isPdf) {
         // use muconvert for PDF
         char* argv[] = {(char*)"convert", (char*)"-p",        PdfToolPasswordTemp(win, gTool.srcPath),
                         (char*)"-o",      CStrTemp(destPath), CStrTemp(gTool.srcPath),
                         CStrTemp(pages)};
-        int argc = dimofi(argv);
-        fz_set_optind(0);
-        ok = muconvert_main(argc, argv) == 0;
-    } else {
-        // use engine text extraction for other formats (DjVu, etc.)
-        ok = ExtractTextViaEngine(gTool.win, destPath, pages);
+        auto* job = NewPdfToolJob(muconvert_main, StrL("PdfExtractTextDoIt"), destPath, Tr("Failed to extract text."),
+                                  Tr("Extract Text"));
+        SetPdfToolJobArgs(job, argv, dimofi(argv), {});
+        job->done = PdfToolDone::ShowDest;
+        RunToolJob(job);
+        return;
     }
+    // use engine text extraction for other formats (DjVu, etc.)
+    bool ok = ExtractTextViaEngine(tab, destPath, pages);
 
     if (ok) {
         logf("PdfExtractTextDoIt: extracted successfully\n");
@@ -755,7 +878,31 @@ static void PdfExtractTextDoIt() {
         return;
     }
     logf("PdfExtractTextDoIt: failed to extract text, isPdf: %d\n", (int)isPdf);
-    MessageBoxWarning(win, StrL("Failed to extract text."), Tr("Extract Text"));
+    MessageBoxWarning(win, Tr("Failed to extract text."), Tr("Extract Text"));
+}
+
+// the pages picked as Markdown next to the document, as `cli markdown` writes
+static void ExportMarkdownDoIt() {
+    TempStr destPath = DestPathTemp();
+    Vec<int> pages;
+    if (len(destPath) == 0 || !PageRangeOk(InputTextTemp(gTool.pagesEdit), gTool.pageCount, true, pages)) {
+        return;
+    }
+    MainWindow* win = gTool.win;
+    WindowTab* tab = FindTabByFilePath(gTool.srcPath);
+    EngineBase* engine = tab ? tab->GetEngine() : nullptr;
+    if (!engine) {
+        return;
+    }
+    logf("ExportMarkdownDoIt: %d pages of '%s' to '%s'\n", len(pages), gTool.srcPath, destPath);
+    TempStr md = DocumentToMarkdownTemp(engine, pages, destPath, MarkdownOpts{}, nullptr);
+    if (!file::WriteFile(destPath, md)) {
+        MessageBoxWarning(win, Tr("Failed to save a file"), Tr("Export as Markdown"));
+        return;
+    }
+    TempStr path = str::DupTemp(destPath);
+    ClosePdfToolDialog();
+    ShowFileInFolder(win, path);
 }
 
 static void PdfCleanDoIt(bool decompress) {
@@ -765,29 +912,34 @@ static void PdfCleanDoIt(bool decompress) {
     }
     MainWindow* win = gTool.win;
     Str what = decompress ? StrL("decompress") : StrL("compress");
-    logf("PdfCleanDoIt: %s '%s' to '%s'\n", what, gTool.srcPath, destPath);
-
-    // compress is: clean -gggg -e 100 -f -i -t -Z input output
-    // decompress is: clean -d input output
-    char* pwd = PdfToolPasswordTemp(gTool.win, gTool.srcPath);
-    char* compressArgv[] = {
-        (char*)"clean", (char*)"-p", pwd,         (char*)"-gggg",          (char*)"-e",       (char*)"100", (char*)"-f",
-        (char*)"-i",    (char*)"-t", (char*)"-Z", CStrTemp(gTool.srcPath), CStrTemp(destPath)};
-    char* decompressArgv[] = {(char*)"clean",          (char*)"-p",       pwd, (char*)"-d",
-                              CStrTemp(gTool.srcPath), CStrTemp(destPath)};
-    char** argv = decompress ? decompressArgv : compressArgv;
-    int argc = decompress ? dimofi(decompressArgv) : dimofi(compressArgv);
-
-    fz_set_optind(0);
-    int res = pdfclean_main(argc, argv);
-    if (res == 0) {
-        logf("PdfCleanDoIt: %sed successfully\n", what);
-        CloseAndLoad(destPath);
+    Str msg = decompress ? Tr("Failed to decompress PDF file.") : Tr("Failed to compress PDF file.");
+    Str title = decompress ? Tr("Decompress PDF") : Tr("Compress PDF");
+    WindowTab* tab = ToolSrcTab();
+    TempStr tmpPath;
+    TempStr inputPath = PdfToolInputTemp(tab ? tab->GetEngine() : nullptr, gTool.srcPath, &tmpPath);
+    if (len(inputPath) == 0) {
+        MessageBoxWarning(win, msg, title);
         return;
     }
-    logf("PdfCleanDoIt: pdfclean_main failed with %d\n", res);
-    Str msg = decompress ? StrL("Failed to decompress PDF file.") : StrL("Failed to compress PDF file.");
-    MessageBoxWarning(win, msg, decompress ? Tr("Decompress PDF") : Tr("Compress PDF"));
+    logf("PdfCleanDoIt: %s '%s' to '%s'\n", what, inputPath, destPath);
+
+    // compress is: clean -gggg -e 100 -f -i -t -Z [picture options] input output
+    // decompress is: clean -d input output
+    Vec<char*> argv;
+    VecAppend(argv, (char*)"clean");
+    VecAppend(argv, (char*)"-p");
+    VecAppend(argv, PdfToolPasswordTemp(gTool.win, gTool.srcPath));
+    if (decompress) {
+        VecAppend(argv, (char*)"-d");
+    } else {
+        AppendPdfCompressArgs(argv, (PdfCompressQuality)gTool.ddQuality.sel);
+    }
+    VecAppend(argv, CStrTemp(inputPath));
+    VecAppend(argv, CStrTemp(destPath));
+
+    auto* job = NewPdfToolJob(pdfclean_main, StrL("PdfCleanDoIt"), destPath, msg, title);
+    SetPdfToolJobArgs(job, argv.els, len(argv), tmpPath);
+    RunToolJob(job);
 }
 
 static void PdfDeletePageDoIt() {
@@ -818,7 +970,7 @@ static void PdfDeletePageDoIt() {
         return;
     }
 
-    WindowTab* sourceTab = isExtract ? FindTabByFilePath(gTool.srcPath) : nullptr;
+    WindowTab* sourceTab = FindTabByFilePath(gTool.srcPath);
     EngineBase* sourceEngine = sourceTab ? sourceTab->GetEngine() : nullptr;
 
     TempStr pageRange;
@@ -836,10 +988,12 @@ static void PdfDeletePageDoIt() {
 
     Str inputPath = gTool.srcPath;
     TempStr tmpPath;
-    if (isExtract && sourceEngine && EngineHasUnsavedAnnotations(sourceEngine)) {
+    if (sourceEngine && EngineHasUnsavedAnnotations(sourceEngine)) {
         tmpPath = GetTempFilePathTemp(StrL("extract-pages"));
         if (len(tmpPath) == 0 || !EngineMupdfSaveCopy(sourceEngine, tmpPath)) {
-            MessageBoxWarning(win, StrL("Failed to extract pages from PDF file."), Tr("Extract Pages From PDF"));
+            Str msg =
+                isExtract ? Tr("Failed to extract pages from PDF file.") : Tr("Failed to delete pages from PDF file.");
+            MessageBoxWarning(win, msg, isExtract ? Tr("Extract Pages From PDF") : Tr("Delete Pages From PDF"));
             return;
         }
         inputPath = tmpPath;
@@ -857,23 +1011,11 @@ static void PdfDeletePageDoIt() {
                     (char*)"-f",        (char*)"-i",         (char*)"-t",
                     (char*)"-Z",        CStrTemp(inputPath), CStrTemp(destPath),
                     CStrTemp(pageRange)};
-    int argc = dimofi(argv);
-
-    fz_set_optind(0);
-    int res = pdfclean_main(argc, argv);
-    if (tmpPath) {
-        file::Delete(tmpPath);
-    }
-    if (res == 0) {
-        logf("PdfDeletePageDoIt: %s pages successfully\n", op);
-        CloseAndLoad(destPath);
-        return;
-    }
-    logf("PdfDeletePageDoIt: pdfclean_main failed with %d for %s\n", res, op);
-    Str msg =
-        isExtract ? StrL("Failed to extract pages from PDF file.") : StrL("Failed to delete pages from PDF file.");
+    Str msg = isExtract ? Tr("Failed to extract pages from PDF file.") : Tr("Failed to delete pages from PDF file.");
     Str title = isExtract ? Tr("Extract Pages From PDF") : Tr("Delete Pages From PDF");
-    MessageBoxWarning(win, msg, title);
+    auto* job = NewPdfToolJob(pdfclean_main, StrL("PdfDeletePageDoIt"), destPath, msg, title);
+    SetPdfToolJobArgs(job, argv, dimofi(argv), tmpPath);
+    RunToolJob(job);
 }
 
 static void PdfEncryptDoIt() {
@@ -886,24 +1028,38 @@ static void PdfEncryptDoIt() {
         return;
     }
     MainWindow* win = gTool.win;
+    WindowTab* tab = ToolSrcTab();
+    TempStr tmpPath;
+    TempStr inputPath = PdfToolInputTemp(tab ? tab->GetEngine() : nullptr, gTool.srcPath, &tmpPath);
+    if (len(inputPath) == 0) {
+        MessageBoxWarning(win, Tr("Failed to encrypt PDF file."), Tr("Encrypt PDF"));
+        return;
+    }
 
-    logf("PdfEncryptDoIt: encrypting '%s' to '%s' with AES-256\n", gTool.srcPath, destPath);
+    logf("PdfEncryptDoIt: encrypting '%s' to '%s' with AES-256\n", inputPath, destPath);
 
     // equivalent of: clean -E aes-256 -U <pwd> -O <pwd> input output
     char* pwdZ = CStrTemp(pwd);
-    char* argv[] = {(char*)"clean", (char*)"-E", (char*)"aes-256",        (char*)"-U",       pwdZ,
-                    (char*)"-O",    pwdZ,        CStrTemp(gTool.srcPath), CStrTemp(destPath)};
-    int argc = 9;
+    char* argv[] = {(char*)"clean", (char*)"-E", (char*)"aes-256",    (char*)"-U",       pwdZ,
+                    (char*)"-O",    pwdZ,        CStrTemp(inputPath), CStrTemp(destPath)};
 
-    fz_set_optind(0);
-    int res = pdfclean_main(argc, argv);
-    if (res == 0) {
-        logf("PdfEncryptDoIt: encrypted successfully\n");
-        CloseAndLoad(destPath);
+    auto* job = NewPdfToolJob(pdfclean_main, StrL("PdfEncryptDoIt"), destPath, Tr("Failed to encrypt PDF file."),
+                              Tr("Encrypt PDF"));
+    SetPdfToolJobArgs(job, argv, dimofi(argv), tmpPath);
+    RunToolJob(job);
+}
+
+static void PdfStampDoIt() {
+    TempStr destPath = DestPathTemp();
+    WindowTab* tab = ToolSrcTab();
+    EngineBase* engine = tab ? tab->GetEngine() : nullptr;
+    Vec<int> pages;
+    if (len(destPath) == 0 || !engine || !ParseDeletePages(InputTextTemp(gTool.pagesEdit), gTool.pageCount, pages)) {
         return;
     }
-    logf("PdfEncryptDoIt: pdfclean_main failed with %d\n", res);
-    MessageBoxWarning(win, StrL("Failed to encrypt PDF file."), Tr("Encrypt PDF"));
+    bool watermark = gTool.kind == PdfToolKind::Watermark;
+    logf("PdfStampDoIt: %d pages of '%s' to '%s'\n", len(pages), gTool.srcPath, destPath);
+    RunToolJob(NewStampJob(engine, watermark, InputTextTemp(gTool.textEdit), pages, gTool.ddPosition.sel, destPath));
 }
 
 static void PdfDecryptDoIt() {
@@ -912,22 +1068,25 @@ static void PdfDecryptDoIt() {
         return;
     }
     MainWindow* win = gTool.win;
-
-    logf("PdfDecryptDoIt: decrypting '%s' to '%s'\n", gTool.srcPath, destPath);
-
-    // equivalent of: clean -p <key> -D input output
-    char* argv[] = {(char*)"clean",          (char*)"-p",       PdfToolPasswordTemp(win, gTool.srcPath), (char*)"-D",
-                    CStrTemp(gTool.srcPath), CStrTemp(destPath)};
-
-    fz_set_optind(0);
-    int res = pdfclean_main(dimofi(argv), argv);
-    if (res == 0) {
-        logf("PdfDecryptDoIt: decrypted successfully\n");
-        CloseAndLoad(destPath);
+    WindowTab* tab = ToolSrcTab();
+    TempStr tmpPath;
+    TempStr inputPath = PdfToolInputTemp(tab ? tab->GetEngine() : nullptr, gTool.srcPath, &tmpPath);
+    if (len(inputPath) == 0) {
+        ShowWarningNotification(win, Tr("Failed to decrypt PDF file."), kNotif5SecsTimeOut);
         return;
     }
-    logf("PdfDecryptDoIt: failed, src: '%s'\n", gTool.srcPath);
-    ShowWarningNotification(win, Tr("Failed to decrypt PDF file."), kNotif5SecsTimeOut);
+
+    logf("PdfDecryptDoIt: decrypting '%s' to '%s'\n", inputPath, destPath);
+
+    // equivalent of: clean -p <key> -D input output
+    char* argv[] = {(char*)"clean", (char*)"-p",         PdfToolPasswordTemp(win, gTool.srcPath),
+                    (char*)"-D",    CStrTemp(inputPath), CStrTemp(destPath)};
+
+    auto* job = NewPdfToolJob(pdfclean_main, StrL("PdfDecryptDoIt"), destPath, Tr("Failed to decrypt PDF file."),
+                              Tr("Decrypt PDF"));
+    SetPdfToolJobArgs(job, argv, dimofi(argv), tmpPath);
+    job->fail = PdfToolFail::Notification;
+    RunToolJob(job);
 }
 
 // orig's ConvertEpubToPdfDialog::DoIt: ddFormat holds the page size and the
@@ -949,13 +1108,7 @@ static void ConvertEpubToPdfDoIt() {
     }
     const EbookPdfPageSize& ps = kEbookPdfPageSizes[idx];
     logf("ConvertEpubToPdf: '%s' -> '%s', %s, %d pt\n", gTool.srcPath, destPath, ps.label, fontSize);
-    int nPages = EngineMupdfEbookToPdf(gTool.srcPath, destPath, ps.dx, ps.dy, (float)fontSize);
-    if (nPages == 0) {
-        MessageBoxWarning(win, Tr("Failed to save a file"), Tr("Convert EPUB to PDF"));
-        return;
-    }
-    logf("ConvertEpubToPdf: wrote %d pages\n", nPages);
-    CloseAndLoad(destPath);
+    RunToolJob(NewEpubToPdfJob(gTool.srcPath, destPath, ps, fontSize));
 }
 
 // orig's ConvertCajToPdfDialog::DoIt
@@ -965,11 +1118,7 @@ static void ConvertCajToPdfDoIt() {
         return;
     }
     logf("ConvertCajToPdf: '%s' -> '%s'\n", gTool.srcPath, destPath);
-    if (!ConvertCajToPdf(gTool.srcPath, destPath)) {
-        MessageBoxWarning(gTool.win, CajErrorReasonTemp(gTool.srcPath), Tr("Convert CAJ to PDF"));
-        return;
-    }
-    CloseAndLoad(destPath);
+    RunToolJob(NewCajToPdfJob(gTool.srcPath, destPath));
 }
 
 static void ConvertToPdfDoIt() {
@@ -978,32 +1127,26 @@ static void ConvertToPdfDoIt() {
         return;
     }
     MainWindow* win = gTool.win;
-    if (!win || !win->IsDocLoaded()) {
+    DisplayModel* dm = ToolSrcDm();
+    if (!dm) {
         return;
     }
-    DisplayModel* dm = win->AsFixed();
-    EngineBase* engine = dm ? dm->GetEngine() : nullptr;
-    if (!engine || !engine->isImageCollection) {
+    EngineBase* engine = dm->GetEngine();
+    bool isOfd = engine && EngineMupdfIsOfd(engine);
+    if (!engine || !(engine->isImageCollection || isOfd)) {
         MessageBoxWarning(win, Tr("Failed to save a file"), Tr("Convert to PDF"));
         return;
     }
 
     logf("ConvertToPdf: converting '%s' to '%s'\n", gTool.srcPath, destPath);
-    bool ok = ConvertImageCollectionToPdf(engine, destPath);
-    if (ok) {
-        logf("ConvertToPdf: converted successfully\n");
-        CloseAndLoad(destPath);
-        return;
-    }
-    logf("ConvertToPdf: SaveImageCollectionAsPdf failed\n");
-    MessageBoxWarning(win, Tr("Failed to save a file"), Tr("Convert to PDF"));
+    RunToolJob(NewConvertToPdfJob(engine, destPath));
 }
 
 // the pages the mode picks; false for a custom range that doesn't parse
 static bool SelectedImagePages(Vec<int>& pages) {
     VecReset(pages);
     if (gTool.pagesMode == PagesMode::Current) {
-        DisplayModel* dm = gTool.win ? gTool.win->AsFixed() : nullptr;
+        DisplayModel* dm = ToolSrcDm();
         int cur = dm ? dm->CurrentPageNo() : 0;
         if (cur < 1 || cur > gTool.pageCount) {
             return false;
@@ -1023,7 +1166,7 @@ static int ExistingImageCount() {
     if (gTool.kind != PdfToolKind::ConvertToImages) {
         return 0;
     }
-    DisplayModel* dm = gTool.win ? gTool.win->AsFixed() : nullptr;
+    DisplayModel* dm = ToolSrcDm();
     int cur = dm ? dm->CurrentPageNo() : 0;
     TempStr key = fmt("%d %d %s|%s", (int)gTool.pagesMode, cur, InputTextTemp(gTool.pagesEdit), DestPathTemp());
     if (str::Eq(key, gTool.existKey)) {
@@ -1041,10 +1184,10 @@ static void ConvertPdfToImagesDoIt() {
         return;
     }
     MainWindow* win = gTool.win;
-    DisplayModel* dm = win ? win->AsFixed() : nullptr;
+    DisplayModel* dm = ToolSrcDm();
     EngineBase* engine = dm ? dm->GetEngine() : nullptr;
     if (!engine) {
-        MessageBoxWarning(win, StrL("Failed to convert to images."), Tr("Convert to Images"));
+        MessageBoxWarning(win, Tr("Failed to convert to images."), Tr("Convert to Images"));
         return;
     }
 
@@ -1063,20 +1206,7 @@ static void ConvertPdfToImagesDoIt() {
     }
 
     logf("ConvertPdfToImages: '%s' -> '%s', %d page(s), %d DPI\n", gTool.srcPath, destPath, len(pages), dpi);
-
-    Str firstPath;
-    int nOk = ConvertPagesToImages(engine, dm->GetRotation(), destPath, pages, dpi, &firstPath);
-
-    if (nOk == 0) {
-        str::Free(firstPath);
-        MessageBoxWarning(win, StrL("Failed to convert to images."), Tr("Convert to Images"));
-        return;
-    }
-    logf("ConvertPdfToImages: wrote %d of %d file(s)\n", nOk, len(pages));
-    TempStr openPath = str::DupTemp(firstPath);
-    str::Free(firstPath);
-    ClosePdfToolDialog();
-    ShowFileInFolder(win, openPath);
+    RunToolJob(NewImagesJob(engine, dm->GetRotation(), destPath, pages, dpi));
 }
 
 static void SaveSelectionAsImageDoIt() {
@@ -1085,14 +1215,14 @@ static void SaveSelectionAsImageDoIt() {
         return;
     }
     MainWindow* win = gTool.win;
-    DisplayModel* dm = win ? win->AsFixed() : nullptr;
+    DisplayModel* dm = ToolSrcDm();
     EngineBase* engine = dm ? dm->GetEngine() : nullptr;
     if (!engine) {
         return;
     }
     TempStr withExt = WithDefaultImageExtTemp(destPath);
     if (len(withExt) == 0) {
-        MessageBoxWarning(win, StrL("Unsupported image format."), Tr("Save Selection As Image"));
+        MessageBoxWarning(win, Tr("Unsupported image format."), Tr("Save Selection As Image"));
         return;
     }
     int dpi = SelectedDpi();
@@ -1101,7 +1231,7 @@ static void SaveSelectionAsImageDoIt() {
     }
     Pixmap* px = RenderSelectionPixmap(engine, dm->GetRotation(), gTool.pageNo, gTool.selRect, (float)dpi);
     if (!px) {
-        MessageBoxWarning(win, StrL("Failed to save the selection as an image."), Tr("Save Selection As Image"));
+        MessageBoxWarning(win, Tr("Failed to save the selection as an image."), Tr("Save Selection As Image"));
         return;
     }
 
@@ -1466,6 +1596,17 @@ static void MergeSelectAll() {
     }
 }
 
+static bool MergeSelectByRange(Str range) {
+    int first = SelectMergeRange(gTool.mergePages, range);
+    if (first < 0) {
+        return false;
+    }
+    gTool.mergeAnchorIdx = first;
+    gTool.mergeFocusIdx = first;
+    MergeEnsureVisible(first / std::max(1, gTool.mergeCols));
+    return true;
+}
+
 // the selected pages go together in front of item `before` and stay selected
 static void MergeMoveSelected(int before) {
     Vec<MergePageDlg>& items = gTool.mergePages;
@@ -1707,8 +1848,20 @@ static void AddMergeSourcesAt(const StrVec& paths, int at) {
 //                     [OK] [Cancel]
 // ng: orig's AskInsertPosition runs a modal window and returns the answer;
 // here the question replaces the dialog until OK / Cancel
+static void InitMergeAskEdit(Str value) {
+    if (!gTool.mergeAskEdit) {
+        gTool.mergeAskEdit = new gp::InputState();
+        gTool.mergeAskEdit->focus = gp::FocusHandleNew(gTool.win->gpuiWin ? gTool.win->gpuiWin->app : nullptr);
+    }
+    gTool.mergeAskEdit->onChange = {};
+    gp::InputSetValue(gTool.mergeAskEdit, ToGpui(value));
+    gTool.mergeAskFocus = true;
+    AppShellInvalidate(gTool.win);
+    ToolWindowInvalidate(gTool.tw);
+}
+
 static void MergeAskInsertPosition(const StrVec& paths) {
-    if (len(paths) == 0 || !gTool.win) {
+    if (len(paths) == 0 || !gTool.win || gTool.mergeRangeOpen) {
         return;
     }
     int afterPage = MergeSelectedCount() > 0 ? MergeInsertPosition() : 0;
@@ -1718,13 +1871,24 @@ static void MergeAskInsertPosition(const StrVec& paths) {
         gTool.mergeAskPaths.Append(path);
     }
     gTool.mergeAskAt = hasPage ? MergeInsertAt::AfterPage : MergeInsertAt::End;
-    if (!gTool.mergeAskEdit) {
-        gTool.mergeAskEdit = new gp::InputState();
-        gTool.mergeAskEdit->focus = gp::FocusHandleNew(gTool.win->gpuiWin ? gTool.win->gpuiWin->app : nullptr);
+    InitMergeAskEdit(fmt("%d", hasPage ? afterPage : len(gTool.mergePages)));
+}
+
+static bool MergeRangeDone(bool apply) {
+    if (!gTool.mergeRangeOpen) {
+        return false;
     }
-    gp::InputSetValue(gTool.mergeAskEdit, ToGpui(fmt("%d", hasPage ? afterPage : len(gTool.mergePages))));
-    gTool.mergeAskFocus = true;
+    if (apply && !MergeSelectByRange(InputTextTemp(gTool.mergeAskEdit))) {
+        return false;
+    }
+    gp::Window* window = gTool.tw ? ToolWindowGpui(gTool.tw) : gTool.win->gpuiWin;
+    if (window) {
+        InputBlurWhereFocused(gTool.mergeAskEdit, window);
+    }
+    gTool.mergeRangeOpen = false;
     AppShellInvalidate(gTool.win);
+    ToolWindowInvalidate(gTool.tw);
+    return true;
 }
 
 static void MergeAskDone(bool ok) {
@@ -1772,7 +1936,7 @@ bool PdfToolDialogOnDragOver(MainWindow* win, const PointF* pt, bool hasPdf, boo
         return false;
     }
     int before = -1;
-    if (pt && hasPdf && len(gTool.mergeAskPaths) == 0) {
+    if (pt && hasPdf && !gTool.mergeRangeOpen && len(gTool.mergeAskPaths) == 0) {
         before = MergeDropPositionAt(pt->x - gTool.mergeView.x, pt->y - gTool.mergeView.y);
     }
     *accept = before >= 0;
@@ -1797,7 +1961,7 @@ bool PdfToolDialogOnDropFiles(MainWindow* win, const Str* paths, int n, const Po
             pdfs.Append(paths[i]);
         }
     }
-    if (len(pdfs) > 0 && len(gTool.mergeAskPaths) == 0) {
+    if (len(pdfs) > 0 && !gTool.mergeRangeOpen && len(gTool.mergeAskPaths) == 0) {
         int before = pt ? MergeDropPositionAt(pt->x - gTool.mergeView.x, pt->y - gTool.mergeView.y) : -1;
         if (before < 0) {
             before = MergeInsertPosition();
@@ -1809,20 +1973,23 @@ bool PdfToolDialogOnDropFiles(MainWindow* win, const Str* paths, int n, const Po
     return true;
 }
 
-// Writes the pages not removed to destPath, which may be one of the sources:
-// the result goes to a temp file first
-static bool MergeSaveTo(Str destPath) {
+// The merge of the pages not removed into destPath, which may be one of the
+// sources; nullptr if there's nothing to save
+static PdfToolJob* NewMergeSaveJob(Str destPath, MergeSavePages mode) {
     Vec<PdfMergeSource> sources;
     Vec<PdfMergePage> pages;
     for (const MergePageDlg& page : gTool.mergePages) {
-        if (!page.removed) {
+        if (!page.removed && (mode == MergeSavePages::Included || page.selected)) {
             VecAppend(pages, PdfMergePage{page.sourceNo, page.pageNo, page.rotation});
         }
     }
     if (len(destPath) == 0 || len(pages) == 0) {
-        return false;
+        return nullptr;
     }
     for (const MergeSourceDlg& source : gTool.mergeSources) {
+        if (mode == MergeSavePages::Selected && path::IsSame(source.path, destPath)) {
+            return nullptr;
+        }
         VecAppend(sources, PdfMergeSource{source.path, source.password});
     }
 
@@ -1832,30 +1999,26 @@ static bool MergeSaveTo(Str destPath) {
     if (docEngine && EngineHasUnsavedAnnotations(docEngine)) {
         sourceCopy = GetTempFilePathTemp(StrL("merge-source"));
         if (len(sourceCopy) == 0 || !EngineMupdfSaveCopy(docEngine, sourceCopy)) {
-            return false;
+            return nullptr;
         }
-        sources[0].path = sourceCopy;
     }
+    PdfToolJob* job = NewMergeJob(sources, pages, sourceCopy, destPath);
+    if (mode == MergeSavePages::Selected) {
+        job->done = PdfToolDone::KeepOpen;
+    } else if (WindowTab* tab = FindTabByFilePath(destPath)) {
+        // it's reloaded after; the file watcher needn't
+        tab->ignoreNextAutoReload = true;
+    }
+    return job;
+}
 
-    TempStr tmpPath = GetTempFilePathTemp(StrL("merge"));
-    bool ok = len(tmpPath) > 0 && EngineMupdfMergePdfs(sources, pages, tmpPath);
-    if (ok) {
-        WindowTab* tab = FindTabByFilePath(destPath);
-        if (tab) {
-            // it's reloaded below; the file watcher needn't
-            tab->ignoreNextAutoReload = true;
-        }
-        Str data = file::ReadFile(tmpPath);
-        ok = len(data) > 0 && file::WriteFile(destPath, data);
-        str::Free(data);
+// saves now, for tests
+static bool MergeSaveTo(Str destPath, MergeSavePages mode) {
+    PdfToolJob* job = NewMergeSaveJob(destPath, mode);
+    bool ok = job && RunPdfToolJobNow(job) == 0;
+    if (!ok && mode == MergeSavePages::Included) {
+        UnignoreReload(destPath);
     }
-    if (len(tmpPath) > 0) {
-        file::Delete(tmpPath);
-    }
-    if (len(sourceCopy) > 0) {
-        file::Delete(sourceCopy);
-    }
-    logf("MergeSaveTo: %d pages from %d files to '%s', ok: %d\n", len(pages), len(sources), destPath, (int)ok);
     return ok;
 }
 
@@ -1875,27 +2038,37 @@ static void MergeAfterSave(Str path) {
     }
 }
 
-static void MergeSaveAndClose(Str destPath) {
+// closes the dialog once saved (FinishPdfToolJob)
+static void StartMergeSave(Str destPath, MergeSavePages mode) {
+    if (gTool.job) {
+        return;
+    }
     TempStr path = str::DupTemp(destPath);
-    if (!MergeSaveTo(path)) {
+    PdfToolJob* job = NewMergeSaveJob(path, mode);
+    if (!job) {
         MessageBoxWarning(gTool.win, fmt(Tr("Couldn't save '%s'").s, path), Tr("Merge PDF"));
         return;
     }
-    MergeAfterSave(path);
+    RunToolJob(job);
 }
 
 // Save: over the document itself
 static void MergePdfDoIt() {
-    MergeSaveAndClose(gTool.srcPath);
+    StartMergeSave(gTool.srcPath, MergeSavePages::Included);
 }
 
-static void OnMergeSaveAsPicked(SavePathArgs* args) {
+template <MergeSavePages mode>
+static void OnMergeSaveAsPicked(PdfToolDlg* tool, SavePathArgs* args) {
+    if (tool != &gMainTool && !IsWinTool(tool)) {
+        return;
+    }
+    ToolScope scope(tool);
     // the path is the dialog's (a temp string): copied, never freed
     TempStr picked = str::DupTemp(args->path);
     if (!gTool.visible || gTool.kind != PdfToolKind::Merge || len(picked) == 0) {
         return;
     }
-    MergeSaveAndClose(picked);
+    StartMergeSave(picked, mode);
 }
 
 // Drives the Merge PDF dialog and reports it. action: "open", "add" (arg: a
@@ -2003,6 +2176,10 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
         MergeMoveSelected(n);
     } else if (str::Eq(action, StrL("select"))) {
         selectItems();
+    } else if (str::Eq(action, StrL("selectrange"))) {
+        out.Append(fmt("selected=%d ", (int)MergeSelectByRange(arg)));
+    } else if (str::Eq(action, StrL("saveselected"))) {
+        return finish(0, fmt("OK saved=%d", (int)MergeSaveTo(arg, MergeSavePages::Selected)));
     } else if (str::Eq(action, StrL("remove")) || str::Eq(action, StrL("restore"))) {
         selectItems();
         MergeSetRemoved(str::Eq(action, StrL("remove")));
@@ -2020,13 +2197,33 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
         MergePaste();
     } else if (str::Eq(action, StrL("save")) || str::Eq(action, StrL("saveas"))) {
         TempStr path = str::DupTemp(str::Eq(action, StrL("save")) ? gTool.srcPath : arg);
-        bool ok = MergeSaveTo(path);
+        bool ok = MergeSaveTo(path, MergeSavePages::Included);
         TempStr res = fmt("OK saved=%d", (int)ok);
         if (ok) {
             MergeAfterSave(path);
         }
         return finish(0, res);
     } else if (str::Eq(action, StrL("close"))) {
+        ClosePdfToolDialog();
+        return finish(0, str::DupTemp(StrL("OK closed")));
+    } else if (str::Eq(action, StrL("closepaint"))) {
+        // free the files, paint while the window is still up, then close it
+        gp::Window* gw = ToolWindowGpui(gTool.tw);
+#if OS_WIN
+        HWND hwnd = ToolWindowHwnd(gTool.tw);
+        FreeToolState(gw);
+        if (hwnd) {
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+            RECT rc{};
+            if (GetWindowRect(hwnd, &rc)) {
+                SetWindowPos(hwnd, nullptr, 0, 0, (rc.right - rc.left) + 40, rc.bottom - rc.top,
+                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+        }
+#else
+        FreeToolState(gw);
+#endif
         ClosePdfToolDialog();
         return finish(0, str::DupTemp(StrL("OK closed")));
     } else if (str::Eq(action, StrL("key"))) {
@@ -2099,10 +2296,10 @@ TempStr MergePdfResultTemp(Str action, Str arg, int n, int* exitCodeOut) {
 
 // orig's UpdateButton(): what makes the action button clickable
 static bool ActionEnabled() {
-    if (len(DestPathTemp()) == 0) {
+    if (gTool.job || len(DestPathTemp()) == 0) {
         return false;
     }
-    if (IsPageRangeTool() || gTool.kind == PdfToolKind::ExtractText) {
+    if (IsPageRangeTool() || gTool.kind == PdfToolKind::ExtractText || gTool.kind == PdfToolKind::ExportMarkdown) {
         Vec<int> parsed;
         bool isExtract = gTool.kind != PdfToolKind::DeletePages;
         return PageRangeOk(InputTextTemp(gTool.pagesEdit), gTool.pageCount, isExtract, parsed);
@@ -2110,6 +2307,11 @@ static bool ActionEnabled() {
     if (gTool.kind == PdfToolKind::Encrypt) {
         // there is nothing to encrypt with until a password is typed
         return len(InputTextTemp(gTool.passwordEdit)) > 0;
+    }
+    if (gTool.kind == PdfToolKind::Watermark || gTool.kind == PdfToolKind::PageNumbers) {
+        Vec<int> parsed;
+        return len(InputTextTemp(gTool.textEdit)) > 0 &&
+               ParseDeletePages(InputTextTemp(gTool.pagesEdit), gTool.pageCount, parsed);
     }
     if (gTool.kind == PdfToolKind::ConvertEpubToPdf) {
         return EbookPdfFontSizeFromText(InputTextTemp(gTool.dpiEdit)) > 0;
@@ -2125,7 +2327,7 @@ static bool ActionEnabled() {
         return ParseDeletePages(InputTextTemp(gTool.pagesEdit), gTool.pageCount, parsed);
     }
     if (gTool.kind == PdfToolKind::SaveSelectionAsImage) {
-        DisplayModel* dm = gTool.win ? gTool.win->AsFixed() : nullptr;
+        DisplayModel* dm = ToolSrcDm();
         EngineBase* engine = dm ? dm->GetEngine() : nullptr;
         if (!engine) {
             return false;
@@ -2161,6 +2363,9 @@ static void PdfToolDoIt() {
         case PdfToolKind::ExtractText:
             PdfExtractTextDoIt();
             break;
+        case PdfToolKind::ExportMarkdown:
+            ExportMarkdownDoIt();
+            break;
         case PdfToolKind::Compress:
             PdfCleanDoIt(false);
             break;
@@ -2195,16 +2400,24 @@ static void PdfToolDoIt() {
         case PdfToolKind::Merge:
             MergePdfDoIt();
             break;
+        case PdfToolKind::Watermark:
+        case PdfToolKind::PageNumbers:
+            PdfStampDoIt();
+            break;
     }
 }
 
-static void MergeSaveAsPrompt();
+static void MergeSaveAsPrompt(MergeSavePages mode);
 
 static void ToolOnEnter() {
     // orig's Merge PDF window: Save As... is the default button
     if (gTool.kind == PdfToolKind::Merge) {
+        if (gTool.mergeRangeOpen) {
+            MergeRangeDone(true);
+            return;
+        }
         if (ActionEnabled()) {
-            MergeSaveAsPrompt();
+            MergeSaveAsPrompt(MergeSavePages::Included);
         }
         return;
     }
@@ -2452,6 +2665,8 @@ enum {
     kMenuRotateLeft,
     kMenuRotateRight,
     kMenuSelectAll,
+    kMenuSelectRange,
+    kMenuSaveSelected,
     kMenuCut,
     kMenuCopy,
     kMenuPaste,
@@ -2470,6 +2685,11 @@ void PdfToolView::OnMergeMenu(PdfToolView*, gp::Ctx* cx, const gp::ActionEvent* 
         MergeRotate(cmd == kMenuRotateRight ? 90 : -90);
     } else if (cmd == kMenuSelectAll) {
         MergeSelectAll();
+    } else if (cmd == kMenuSelectRange) {
+        gTool.mergeRangeOpen = true;
+        InitMergeAskEdit({});
+    } else if (cmd == kMenuSaveSelected) {
+        MergeSaveAsPrompt(MergeSavePages::Selected);
     } else if (cmd == kMenuCut) {
         MergeCutSelected();
     } else if (cmd == kMenuCopy) {
@@ -2483,18 +2703,45 @@ void PdfToolView::OnMergeMenu(PdfToolView*, gp::Ctx* cx, const gp::ActionEvent* 
 
 void PdfToolView::OnMergeSaveAs(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
     gp::Notify(cx);
-    MergeSaveAsPrompt();
+    MergeSaveAsPrompt(MergeSavePages::Included);
 }
 
-static void MergeSaveAsPrompt() {
+static void MergeSaveAsPrompt(MergeSavePages mode) {
+    if (gTool.job) {
+        return;
+    }
     auto* args = new SavePathArgs();
     args->win = gTool.win;
-    args->title = str::Dup(Tr("Save As"));
     args->initialPath = str::Dup(MakeUniqueFilePathTemp(gTool.srcPath));
     args->defExt = str::Dup(StrL(".pdf"));
     args->filter = str::Dup(StrL("PDF documents\1*.pdf\1"));
-    args->onDone = MkFunc1Void<SavePathArgs*>(OnMergeSaveAsPicked);
+    if (mode == MergeSavePages::Selected) {
+        args->title = str::Dup(Tr("Save Selected As..."));
+        args->nativeTitle = true;
+        args->pickOnly = true;
+        args->onDone = MkFunc1(OnMergeSaveAsPicked<MergeSavePages::Selected>, gCurTool);
+    } else {
+        args->title = str::Dup(Tr("Save As"));
+        args->onDone = MkFunc1(OnMergeSaveAsPicked<MergeSavePages::Included>, gCurTool);
+    }
     ShowSavePathDialog(args);
+}
+
+void PdfToolView::OnMergeRangeEdit(PdfToolView*, gp::Ctx* cx, const gp::InputEvent* ev) {
+    if (ev->kind == gp::InputEventKind::PressEnter) {
+        MergeRangeDone(true);
+    }
+    gp::Notify(cx);
+}
+
+void PdfToolView::OnMergeRangeSelect(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    MergeRangeDone(true);
+    gp::Notify(cx);
+}
+
+void PdfToolView::OnMergeRangeCancel(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
+    MergeRangeDone(false);
+    gp::Notify(cx);
 }
 
 void PdfToolView::OnMergeAskAt(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*, int64_t at) {
@@ -2536,7 +2783,7 @@ static bool MergeContextMenuFromKey(MainWindow* win, gp::Ctx* cx) {
     if (!gTool.visible || gTool.win != win || gTool.kind != PdfToolKind::Merge || !cx->win) {
         return false;
     }
-    if (len(gTool.mergeAskPaths) > 0 || len(gTool.mergePages) == 0) {
+    if (gTool.mergeRangeOpen || len(gTool.mergeAskPaths) > 0 || len(gTool.mergePages) == 0) {
         return false;
     }
     const gpui::Bounds& b = gTool.mergePagesBounds;
@@ -2571,6 +2818,9 @@ bool PdfToolDialogOnKeyDown(MainWindow* win, int vk, bool ctrl, bool shift) {
 static bool MergeOnKeyDown(MainWindow* win, int vk, bool ctrl, bool shift) {
     if (!gTool.visible || gTool.win != win || gTool.kind != PdfToolKind::Merge) {
         return false;
+    }
+    if (gTool.mergeRangeOpen) {
+        return vk == VK_ESCAPE && MergeRangeDone(false);
     }
     if (len(gTool.mergeAskPaths) > 0) {
         if (vk == VK_ESCAPE) {
@@ -2722,6 +2972,8 @@ void PdfToolView::OnBrowse(PdfToolView*, gp::Ctx* cx, const gp::ClickEvent*) {
         args->nativeFile = str::Dup(shown);
     } else if (gTool.kind == PdfToolKind::ExtractText) {
         args->filter = str::Dup(StrL("Text Files\1*.txt\1All Files\1*.*\1"));
+    } else if (gTool.kind == PdfToolKind::ExportMarkdown) {
+        args->filter = str::Dup(StrL("Markdown Files\1*.md\1All Files\1*.*\1"));
     } else {
         args->filter = str::Dup(StrL("PDF Files\1*.pdf\1All Files\1*.*\1"));
     }
@@ -2807,6 +3059,8 @@ static const char* ToolWindowName(PdfToolKind kind) {
             return "pdfbake";
         case PdfToolKind::ExtractText:
             return "pdfextracttext";
+        case PdfToolKind::ExportMarkdown:
+            return "pdfexportmarkdown";
         case PdfToolKind::Compress:
             return "pdfcompress";
         case PdfToolKind::Decompress:
@@ -2829,6 +3083,10 @@ static const char* ToolWindowName(PdfToolKind kind) {
             return "converttoimages";
         case PdfToolKind::SaveSelectionAsImage:
             return "saveselectionasimage";
+        case PdfToolKind::Watermark:
+            return "pdfwatermark";
+        case PdfToolKind::PageNumbers:
+            return "pdfpagenumbers";
         case PdfToolKind::Merge:
             break;
     }
@@ -2867,6 +3125,7 @@ static bool StartToolDialog(MainWindow* win, PdfToolKind kind, Str destPath, Str
     gTool.pagesEdit = nullptr;
     gTool.passwordEdit = nullptr;
     gTool.visible = true;
+    DialogsTrackFrameDialog(IsPdfToolDialogVisible, [] { return gTool.win; }, ClosePdfToolDialog);
     gTool.wantFocus = true;
     gTool.focusPages = false;
     if (!ownWindow) {
@@ -2936,6 +3195,23 @@ void ShowPdfExtractTextDialog(MainWindow* win) {
     AppShellInvalidate(win);
 }
 
+void ShowExportMarkdownDialog(MainWindow* win) {
+    ToolScope scope;
+    if (!CanShowToolDialog(win, false)) {
+        return;
+    }
+    Str srcPath = win->CurrentTab()->filePath;
+    logf("ShowExportMarkdownDialog: opening for '%s'\n", srcPath);
+    TempStr mdPath = str::JoinTemp(path::GetPathNoExtTemp(srcPath), StrL(".md"));
+    if (!StartToolDialog(win, PdfToolKind::ExportMarkdown, MakeUniqueFilePathTemp(mdPath), StrL(".md"))) {
+        return;
+    }
+    int pageCount = win->ctrl ? win->ctrl->PageCount() : 1;
+    gTool.pagesEdit = NewInput(win, fmt("1-%d", pageCount));
+    gTool.focusPages = true;
+    AppShellInvalidate(win);
+}
+
 void ShowPdfCompressDialog(MainWindow* win) {
     ToolScope scope;
     if (!CanShowToolDialog(win, true)) {
@@ -2946,6 +3222,10 @@ void ShowPdfCompressDialog(MainWindow* win) {
                          StrL(".pdf"))) {
         return;
     }
+    gTool.ddQuality.Init(win->gpuiWin ? win->gpuiWin->app : nullptr);
+    StrVec items;
+    PdfCompressQualityLabels(items);
+    gTool.ddQuality.SetItems(items, (int)PdfCompressQuality::Same);
     AppShellInvalidate(win);
 }
 
@@ -3062,6 +3342,37 @@ void ShowPdfEncryptDialog(MainWindow* win) {
     AppShellInvalidate(win);
 }
 
+// Add Watermark / Add Page Numbers: text on the pages of a copy of the PDF
+static void ShowPdfStampDialog(MainWindow* win, PdfToolKind kind) {
+    ToolScope scope;
+    if (!CanShowToolDialog(win, true)) {
+        return;
+    }
+    WindowTab* tab = win->CurrentTab();
+    logf("ShowPdfStampDialog: opening for '%s'\n", tab->filePath);
+    if (!StartToolDialog(win, kind, MakeUniqueFilePathTemp(tab->filePath), StrL(".pdf"))) {
+        return;
+    }
+    bool watermark = kind == PdfToolKind::Watermark;
+    gTool.textEdit = NewInput(win, watermark ? StrL("DRAFT") : StrL("{n}"));
+    gTool.pagesEdit = NewInput(win, fmt("1-%d", gTool.pageCount));
+    if (!watermark) {
+        gTool.ddPosition.Init(win->gpuiWin ? win->gpuiWin->app : nullptr);
+        StrVec items;
+        PageNumberPositionLabels(items);
+        gTool.ddPosition.SetItems(items, 0);
+    }
+    AppShellInvalidate(win);
+}
+
+void ShowPdfWatermarkDialog(MainWindow* win) {
+    ShowPdfStampDialog(win, PdfToolKind::Watermark);
+}
+
+void ShowPdfPageNumbersDialog(MainWindow* win) {
+    ShowPdfStampDialog(win, PdfToolKind::PageNumbers);
+}
+
 void ShowPdfDecryptDialog(MainWindow* win) {
     ToolScope scope;
     if (!CanShowToolDialog(win, true)) {
@@ -3087,7 +3398,7 @@ void ShowConvertToPdfDialog(MainWindow* win) {
     }
     WindowTab* tab = win->CurrentTab();
     EngineBase* engine = tab->GetEngine();
-    if (!engine || !engine->isImageCollection) {
+    if (!engine || !(engine->isImageCollection || EngineMupdfIsOfd(engine))) {
         return;
     }
     if (!engine->AllowsPrinting()) {
@@ -3576,6 +3887,41 @@ static gp::El* MergeAskDialogBuild(gp::Ctx* cx) {
     return dlg;
 }
 
+static gp::El* MergeRangeDialogBuild(gp::Ctx* cx) {
+    gp::InputState* edit = gTool.mergeAskEdit;
+    edit->onChange = gp::ListenTo(gToolView, &PdfToolView::OnMergeRangeEdit);
+    Vec<int> pages;
+    bool valid = ParseDeletePages(InputTextTemp(edit), len(gTool.mergePages), pages);
+    auto cancel = gp::ListenTo(gToolView, &PdfToolView::OnMergeRangeCancel);
+    gp::El* body = gp::Div(cx->a)->FlexCol()->W(gp::kFill)->Gap(kToolDlgGapDx);
+    body->Child(gp::TextEl(cx->a, GpuiDup(cx->a, fmt(Tr("Thumbnail positions (1-%d)").s, len(gTool.mergePages)))));
+    body->Child(DlgUnderlineInput(cx, GStrL("merge-range-input"), edit, kToolDlgTextFontPx, ThemeEdgeColor()));
+    body->Child(gp::TextEl(cx->a, ToGpui(PageRangeHint()))->Fg(ToGpui(ThemeWindowTextDisabledColor())));
+    gp::El* footer = gp::Div(cx->a)->FlexRow()->ItemsCenter()->W(gp::kFill)->Gap(kToolDlgGapDx);
+    footer->Child(gp::Div(cx->a)->Flex1());
+    footer->Child(gpc::Button::New(cx, GStrL("merge-range-cancel"))
+                      ->Label(ToGpui(Tr("Cancel")))
+                      ->Outline()
+                      ->WithSize(gp::UiSize::Small)
+                      ->OnClick(cancel)
+                      ->IntoEl());
+    footer->Child(DlgFilledButton(cx, GStrL("merge-range-select"), Tr("Select"),
+                                  gp::ListenTo(gToolView, &PdfToolView::OnMergeRangeSelect), !valid));
+    gp::El* dlg = gpc::Dialog::New(cx)
+                      ->Open(true)
+                      ->Title(ToGpui(Tr("Select by Range")))
+                      ->Body(body)
+                      ->Footer(footer)
+                      ->W(kMergeAskDx)
+                      ->OnClose(cancel)
+                      ->IntoEl(gp::WindowSize(cx->win));
+    if (gTool.mergeAskFocus) {
+        gTool.mergeAskFocus = false;
+        gp::InputFocus(edit, cx->app, cx->win);
+    }
+    return dlg;
+}
+
 // the page grid with its context menu
 static gp::El* MergePagesEl(gp::Ctx* cx, float viewDx, float viewDy) {
     gp::El* pages = MergeGridEl(cx, viewDx, viewDy);
@@ -3614,6 +3960,10 @@ static gp::El* MergePagesEl(gp::Ctx* cx, float viewDx, float viewDy) {
     menu->MenuWithAction(GpuiDup(cx->a, ParseMenuAccelTextTemp(Tr("Select &All")).display), ActMergeMenu(),
                          (intptr_t)kMenuSelectAll);
     menu->Kbd(GStrL("Ctrl+A"));
+    menu->MenuWithAction(ToGpui(Tr("Select by Range...")), ActMergeMenu(), (intptr_t)kMenuSelectRange);
+    menu->Disabled(len(gTool.mergePages) == 0);
+    menu->MenuWithAction(ToGpui(Tr("Save Selected As...")), ActMergeMenu(), (intptr_t)kMenuSaveSelected);
+    menu->Disabled(nSel <= nSelRemoved || gTool.job);
     // ContextMenu::IntoEl() puts its own click path and mouse-down on the
     // child it is given, so the grid goes inside a wrapper
     gp::El* pagesWrap = gp::Div(cx->a)->W(gp::kFill)->BoundsOut(&gTool.mergePagesBounds)->Child(pages);
@@ -3801,6 +4151,9 @@ static gp::El* MergeToolBuild(MainWindow* win, gp::Ctx* cx) {
     gp::WinSize ws = gp::WindowSize(cx->win);
     float viewDy = std::max(100.f, ws.dipH - MergeFooterDy() - MergeLegendDy(cx, MergeLegendDx(ws.dipW)));
     gp::El* col = gp::Div(cx->a)->FlexCol()->W(gp::kFill)->Flex1()->MinH(0)->Child(MergeColumn(cx, ws.dipW, viewDy));
+    if (gTool.mergeRangeOpen) {
+        return col->Child(MergeRangeDialogBuild(cx));
+    }
     if (len(gTool.mergeAskPaths) == 0) {
         return col;
     }
@@ -3816,6 +4169,16 @@ static bool MergeToolOnKey(MainWindow* win, gp::Ctx* cx, const gp::KeyEvent* ev)
         return false;
     }
     bool editFocused = cx->win->input && cx->win->input->focused;
+    if (gTool.mergeRangeOpen) {
+        if (ev->vk == VK_ESCAPE) {
+            return MergeRangeDone(false);
+        }
+        if (ev->vk == VK_RETURN && !editFocused) {
+            MergeRangeDone(true);
+            return true;
+        }
+        return false;
+    }
     if (len(gTool.mergeAskPaths) > 0) {
         if (ev->vk == VK_ESCAPE) {
             MergeAskDone(false);
@@ -3844,6 +4207,11 @@ static bool MergeToolOnKey(MainWindow* win, gp::Ctx* cx, const gp::KeyEvent* ev)
     return MergeOnKeyDown(win, ev->vk, ev->ctrl || ev->platform, ev->shift);
 }
 
+// PDFs dropped on the Merge PDF window
+static void MergeToolOnDropFiles(MainWindow* win, const Str* paths, int n, PointF pt) {
+    PdfToolDialogOnDropFiles(win, paths, n, &pt, DropHost::ToolWindow);
+}
+
 // the caption's close box, or the frame went away
 static void MergeToolOnClosed(MainWindow*) {
     gTool.tw = nullptr;
@@ -3859,7 +4227,7 @@ static ToolWindowDesc MergeToolDesc() {
     desc.resize = ToolWinResize::Resizable;
     desc.owner = ToolWinOwner::Owned;
     desc.minClient = Size(kMergeWinMinDx, kMergeWinMinDy);
-    desc.dropFiles = true;
+    desc.onDropFiles = MergeToolOnDropFiles;
     desc.build = MergeToolBuild;
     desc.onKey = MergeToolOnKey;
     desc.onClosed = MergeToolOnClosed;
@@ -4032,7 +4400,10 @@ static gp::El* ToolDlgFooter(gp::Ctx* cx, Str hint) {
                       ->Gap(kToolDlgGapDx);
     // files Convert would overwrite replace the hint (#6439)
     int nExisting = ExistingImageCount();
-    if (nExisting > 0) {
+    TempStr progress = JobProgressTemp();
+    if (len(progress) > 0) {
+        row->Child(ToolText(cx, progress, kToolDlgMetaFontPx, ThemeWindowTextDisabledColor()));
+    } else if (nExisting > 0) {
         row->Child(ToolText(cx, ExistingImagesTextTemp(nExisting), kToolDlgMetaFontPx, ThemeWindowTextColor()));
         row->Child(DlgGhostButton(cx, GStrL("pdftool-newnames"), Tr("Use New Names"),
                                   gp::ListenTo(gToolView, &PdfToolView::OnUseNewNames)));
@@ -4057,16 +4428,51 @@ static gp::El* PdfToolColumn(MainWindow* win, gp::Ctx* cx) {
     int nLines = 0;
     switch (gTool.kind) {
         case PdfToolKind::ExtractText:
+        case PdfToolKind::ExportMarkdown:
         case PdfToolKind::DeletePages:
         case PdfToolKind::ExtractPages:
             col->Child(ToolPagesLine(cx, gTool.kind != PdfToolKind::DeletePages));
             nLines++;
             hint = PageRangeHint();
             break;
+        case PdfToolKind::Compress:
+            col->Child(
+                ToolLine(cx, Tr("Pictures"))
+                    ->Child(gp::Div(cx->a)
+                                ->W(kCompressQualityDx)
+                                ->Shrink0()
+                                ->Child(gTool.ddQuality.Build(cx, StrL("pdftool-quality"), kCompressQualityDx))));
+            nLines++;
+            break;
         case PdfToolKind::Encrypt:
             col->Child(
                 ToolLine(cx, Tr("Password"))->Child(ToolLineInput(cx, GStrL("pdftool-pwd"), gTool.passwordEdit, true)));
             nLines++;
+            break;
+        case PdfToolKind::Watermark:
+        case PdfToolKind::PageNumbers:
+            col->Child(ToolLine(cx, Tr("Text"))->Child(ToolLineInput(cx, GStrL("pdftool-text"), gTool.textEdit)));
+            nLines++;
+            if (gTool.kind == PdfToolKind::PageNumbers) {
+                col->Child(
+                    ToolLine(cx, Tr("Position"))
+                        ->Child(gp::Div(cx->a)
+                                    ->W(kToolDlgComboDx)
+                                    ->Shrink0()
+                                    ->Child(gTool.ddPosition.Build(cx, StrL("pdftool-position"), kToolDlgComboDx))));
+                nLines++;
+                hint = Tr("{n} is the page number, {total} the last one");
+            }
+            {
+                gp::El* line = ToolLine(cx, Tr("Pages"));
+                line->Child(ToolLineInput(cx, GStrL("pdftool-pages"), gTool.pagesEdit));
+                TempStr pages = InputTextTemp(gTool.pagesEdit);
+                Vec<int> parsed;
+                bool ok = ParseDeletePages(pages, gTool.pageCount, parsed);
+                line->Child(ToolMeta(cx, PageRangeCountTemp(pages, gTool.pageCount, true), ok));
+                col->Child(line);
+                nLines++;
+            }
             break;
         case PdfToolKind::ConvertToImages:
             col->Child(ToolPagesModeLine(cx));
@@ -4111,6 +4517,9 @@ static void PdfToolFocusFirst(gp::Ctx* cx) {
     if (gTool.kind == PdfToolKind::Encrypt) {
         focusOn = gTool.passwordEdit;
     }
+    if (gTool.textEdit) {
+        focusOn = gTool.textEdit;
+    }
     gp::InputFocus(focusOn, cx->app, cx->win);
     gp::InputSelectAll(focusOn, cx->app, cx->win);
     logf("PdfTool: %s\n", PdfToolStateTemp());
@@ -4129,17 +4538,26 @@ static gp::El* PdfToolBuildCurrent(MainWindow* win, gp::Ctx* cx) {
     if (gTool.kind == PdfToolKind::Merge && len(gTool.mergeAskPaths) > 0) {
         return MergeAskDialogBuild(cx);
     }
+    if (gTool.kind == PdfToolKind::Merge && gTool.mergeRangeOpen) {
+        return MergeRangeDialogBuild(cx);
+    }
     if (HasFormatDropDown() && gTool.ddFormat.PollChanged(cx->app)) {
         SetDestExtFromFormat();
     }
     if (gTool.kind == PdfToolKind::ConvertEpubToPdf) {
         gTool.ddFormat.PollChanged(cx->app);
     }
+    if (gTool.kind == PdfToolKind::PageNumbers) {
+        gTool.ddPosition.PollChanged(cx->app);
+    }
+    if (gTool.kind == PdfToolKind::Compress) {
+        gTool.ddQuality.PollChanged(cx->app);
+    }
     if (HasDpiCombo()) {
         gTool.dpiEdit->onChange = gp::ListenTo(gToolView, &PdfToolView::OnInput);
         gTool.ddDpi.TakeComboPicked();
     }
-    for (gp::InputState* e : {gTool.destEdit, gTool.pagesEdit, gTool.passwordEdit}) {
+    for (gp::InputState* e : {gTool.destEdit, gTool.pagesEdit, gTool.passwordEdit, gTool.textEdit}) {
         if (e) {
             e->onChange = gp::ListenTo(gToolView, &PdfToolView::OnInput);
         }
@@ -4186,4 +4604,93 @@ gp::El* PdfToolDialogBuild(MainWindow* win, gp::Ctx* cx) {
     }
     ToolScope scope(tool);
     return PdfToolBuildCurrent(win, cx);
+}
+
+// --- Make PDF From Images (CmdImagesToPdf) -----------------------------------
+
+// the images picked, while the Save As question is up
+static StrVec gImagesToPdfPaths;
+
+static void OnImagesToPdfDest(SavePathArgs* args) {
+    MainWindow* win = args->win;
+    TempStr dest = str::DupTemp(args->path);
+    if (len(dest) == 0 || len(gImagesToPdfPaths) == 0 || !IsMainWindowValidAndNotClosing(win)) {
+        gImagesToPdfPaths.Reset();
+        return;
+    }
+    TempStr err = MakePdfFromImagesTemp(gImagesToPdfPaths, dest);
+    gImagesToPdfPaths.Reset();
+    if (len(err) > 0) {
+        ShowWarningNotification(win, err, kNotif5SecsTimeOut);
+        return;
+    }
+    LoadDocument(win, dest);
+}
+
+// the prompt runs a message loop, so it is shown from the ui task queue,
+// after gpui has unwound from the command
+static void ImagesToPdfPromptNow(MainWindow* win) {
+    if (!IsMainWindowValidAndNotClosing(win)) {
+        return;
+    }
+    StrVec paths;
+    if (!AppShellPromptForFiles(win, ImagesToPdfFilter(), &paths)) {
+        return;
+    }
+    // in name order: scan1, scan2, ...
+    SortNatural(&paths);
+    gImagesToPdfPaths = paths;
+
+    auto* args = new SavePathArgs();
+    args->win = win;
+    args->title = str::Dup(Tr("Save As"));
+    args->initialPath = str::Dup(ImagesToPdfDestTemp(paths[0]));
+    args->defExt = str::Dup(StrL(".pdf"));
+    args->filter = str::Dup(StrL("PDF documents\1*.pdf\1"));
+    args->onDone = MkFunc1Void<SavePathArgs*>(OnImagesToPdfDest);
+    ShowSavePathDialog(args);
+}
+
+// orig's MakePdfFromImages: picks images, then where the PDF goes, makes it
+// with a page per image and opens it
+void MakePdfFromImages(MainWindow* win) {
+    PostForWindow(win, ImagesToPdfPromptNow, "ImagesToPdf");
+}
+
+// --- Export Annotations (CmdExportAnnotations) -------------------------------
+
+static void OnAnnotationsExportDest(SavePathArgs* args) {
+    MainWindow* win = args->win;
+    TempStr dest = str::DupTemp(args->path);
+    if (len(dest) == 0 || !IsMainWindowValidAndNotClosing(win)) {
+        return;
+    }
+    WindowTab* tab = win->CurrentTab();
+    EngineBase* engine = tab ? tab->GetEngine() : nullptr;
+    if (!engine) {
+        return;
+    }
+    TempStr err = ExportAnnotationsTemp(engine, tab->filePath, dest);
+    if (len(err) > 0) {
+        ShowWarningNotification(win, err, kNotif5SecsTimeOut);
+        return;
+    }
+    ShowTemporaryNotification(win, fmt(Tr("Saved annotations to '%s'").s, dest));
+}
+
+// orig's ExportAnnotations: the PDF's annotations, unsaved ones too, as
+// Markdown or CSV, to a file the Save As dialog picks
+void ExportAnnotations(MainWindow* win) {
+    WindowTab* tab = win ? win->CurrentTab() : nullptr;
+    if (!tab || !tab->GetEngine() || len(tab->filePath) == 0) {
+        return;
+    }
+    auto* args = new SavePathArgs();
+    args->win = win;
+    args->title = str::Dup(Tr("Save As"));
+    args->initialPath = str::Dup(AnnotationsExportDestTemp(tab->filePath));
+    args->defExt = str::Dup(StrL(".md"));
+    args->filter = str::Dup(StrL("Markdown\1*.md\1CSV\1*.csv\1"));
+    args->onDone = MkFunc1Void<SavePathArgs*>(OnAnnotationsExportDest);
+    ShowSavePathDialog(args);
 }

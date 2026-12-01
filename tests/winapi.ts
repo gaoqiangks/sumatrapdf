@@ -18,11 +18,24 @@ import { IS_MAC, IS_WIN } from "./host.ts";
 import {
   macClientToScreen,
   macControlRequest,
+  macCaptureClientPixels,
+  macClipboardImageInfo,
   macDdeExecute,
   macFrameClientRect,
   macFrameVisible,
+  macPostKeyDown,
+  macPostKeyWithModifier,
   macSendMessage,
   macSendText,
+  macShowWindow,
+  macToolWindowMessage,
+  macActivateToolWindow,
+  macPlaceToolWindow,
+  macToolClientRect,
+  macToolInset,
+  macWindow,
+  macWindows,
+  macWithTarget,
   TestLayout,
   type InputTarget,
 } from "./mac-control.ts";
@@ -64,7 +77,7 @@ const user32 = loadDll("user32.dll", {
     returns: FFIType.bool,
   },
   SetWindowPos: {
-    args: [FFIType.ptr, FFIType.ptr, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.u32],
+    args: [FFIType.ptr, FFIType.i64, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.u32],
     returns: FFIType.bool,
   },
   GetWindowLongW: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
@@ -87,6 +100,8 @@ const user32 = loadDll("user32.dll", {
   ClientToScreen: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.bool },
   GetWindowTextW: { args: [FFIType.ptr, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
   GetWindowRect: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.bool },
+  MonitorFromWindow: { args: [FFIType.ptr, FFIType.u32], returns: FFIType.u64 },
+  GetMonitorInfoW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
   IsWindowVisible: { args: [FFIType.ptr], returns: FFIType.bool },
   IsWindowEnabled: { args: [FFIType.ptr], returns: FFIType.bool },
   WindowFromPoint: { args: [FFIType.i64], returns: FFIType.u64 },
@@ -99,8 +114,11 @@ const user32 = loadDll("user32.dll", {
   GetSystemMetrics: { args: [FFIType.i32], returns: FFIType.i32 },
   SystemParametersInfoW: { args: [FFIType.u32, FFIType.u32, FFIType.ptr, FFIType.u32], returns: FFIType.bool },
   SetProcessDpiAwarenessContext: { args: [FFIType.i64], returns: FFIType.bool },
+  GetDpiForWindow: { args: [FFIType.ptr], returns: FFIType.u32 },
   InitializeTouchInjection: { args: [FFIType.u32, FFIType.u32], returns: FFIType.bool },
   InjectTouchInput: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.bool },
+  CreateSyntheticPointerDevice: { args: [FFIType.u32, FFIType.u32, FFIType.u32], returns: FFIType.u64 },
+  InjectSyntheticPointerInput: { args: [FFIType.u64, FFIType.ptr, FFIType.u32], returns: FFIType.bool },
   GetCursorPos: { args: [FFIType.ptr], returns: FFIType.bool },
   GetGUIThreadInfo: { args: [FFIType.u32, FFIType.ptr], returns: FFIType.bool },
   GetCursorInfo: { args: [FFIType.ptr], returns: FFIType.bool },
@@ -126,6 +144,7 @@ const user32 = loadDll("user32.dll", {
   GetMenuStringW: { args: [FFIType.u64, FFIType.u32, FFIType.ptr, FFIType.i32, FFIType.u32], returns: FFIType.i32 },
   GetMenuState: { args: [FFIType.u64, FFIType.u32, FFIType.u32], returns: FFIType.u32 },
   OpenClipboard: { args: [FFIType.ptr], returns: FFIType.bool },
+  IsClipboardFormatAvailable: { args: [FFIType.u32], returns: FFIType.bool },
   CloseClipboard: { args: [], returns: FFIType.bool },
   GetClipboardData: { args: [FFIType.u32], returns: FFIType.u64 },
   EnumClipboardFormats: { args: [FFIType.u32], returns: FFIType.u32 },
@@ -227,6 +246,8 @@ const kernel32 = loadDll("kernel32.dll", {
   CreateToolhelp32Snapshot: { args: [FFIType.u32, FFIType.u32], returns: FFIType.u64 },
   Process32FirstW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
   Process32NextW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
+  Module32FirstW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
+  Module32NextW: { args: [FFIType.u64, FFIType.ptr], returns: FFIType.bool },
   OpenProcess: { args: [FFIType.u32, FFIType.bool, FFIType.u32], returns: FFIType.u64 },
   TerminateProcess: { args: [FFIType.u64, FFIType.u32], returns: FFIType.bool },
   WaitForSingleObject: { args: [FFIType.u64, FFIType.u32], returns: FFIType.u32 },
@@ -373,6 +394,8 @@ export const SRCCOPY = 0x00cc0020;
 export const COLORONCOLOR = 3; // StretchBlt mode: no smoothing
 // ShowWindow commands
 export const SW_SHOWMINNOACTIVE = 7;
+export const SW_MINIMIZE = 6;
+export const SW_SHOWMINIMIZED = 2;
 export const SW_SHOWNOACTIVATE = 4;
 export const SW_RESTORE = 9;
 export const SW_MAXIMIZE = 3;
@@ -418,6 +441,45 @@ const SPI_GETWORKAREA = 0x0030;
 const SM_CXSCREEN = 0;
 const SM_CYSCREEN = 1;
 
+// NSScreen.visibleFrame in the same top-left space as the app's window rects.
+// A fixed menu and dock guess is wrong when the dock hides or the bar is taller.
+function macVisibleWorkArea(): Rect | null {
+  const script = `ObjC.import("AppKit");
+function rect(r) { return [r.origin.x, r.origin.y, r.size.width, r.size.height].join(","); }
+var screens = $.NSScreen.screens;
+var n = screens.count;
+var lines = [];
+for (var i = 0; i < n; i++) {
+  var s = screens.objectAtIndex(i);
+  lines.push(rect(s.frame) + ";" + rect(s.visibleFrame));
+}
+lines.join("\\n");`;
+  const r = Bun.spawnSync(["osascript", "-l", "JavaScript", "-e", script], { stdout: "pipe", stderr: "pipe" });
+  if (r.exitCode !== 0) {
+    return null;
+  }
+  const rows = r.stdout
+    .toString()
+    .trim()
+    .split("\n")
+    .map((line) => line.split(";").map((part) => part.split(",").map(Number)));
+  const frames = rows.filter(
+    (row) => row.length === 2 && row[0]!.length === 4 && row[1]!.every((n) => Number.isFinite(n)),
+  );
+  if (frames.length === 0) {
+    return null;
+  }
+  const primary = frames.find((row) => row[0]![0] === 0 && row[0]![1] === 0) ?? frames[0]!;
+  const flipH = primary[0]![3]!;
+  const vis = (frames[0] ?? primary)[1]!;
+  const x = vis[0]!;
+  const y = vis[1]!;
+  const w = vis[2]!;
+  const h = vis[3]!;
+  const top = flipH - (y + h);
+  return { left: x, top, right: x + w, bottom: top + h };
+}
+
 function macDisplaySize(): { w: number; h: number } {
   try {
     const cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", {
@@ -438,10 +500,17 @@ function macDisplaySize(): { w: number; h: number } {
 }
 
 // the desktop minus the taskbar (and any other appbar)
+let macWorkArea: Rect | null = null;
+
 export function getWorkArea(): Rect {
   if (IS_MAC) {
+    if (!macWorkArea) {
+      macWorkArea = macVisibleWorkArea();
+    }
+    if (macWorkArea) {
+      return macWorkArea;
+    }
     const s = macDisplaySize();
-    // menu bar on top, dock along the bottom
     return { left: 0, top: 25, right: s.w, bottom: Math.max(s.h - 70, 25) };
   }
   const buf = new Int32Array(4);
@@ -536,6 +605,15 @@ export function testWindowPos(): WindowPos {
   return { x: wa.left + dx, y: wa.top, dx, dy };
 }
 
+// -window-pos for the "rightHalf" layout whatever the runner asks for: for a
+// test whose Fit Page / Fit Visible zoom must stay in the range it was written for
+export function localWindowPosArg(): string {
+  const wa = getWorkArea();
+  const dx = Math.floor((wa.right - wa.left) / 2);
+  const dy = Math.floor(((wa.bottom - wa.top) * 3) / 4);
+  return `${dx}x${dy}@${wa.left + dx}x${wa.top}`;
+}
+
 export function sleep(ms: number): Promise<void> {
   return Bun.sleep(ms);
 }
@@ -546,6 +624,9 @@ export function packCoords(x: number, y: number): number {
 }
 
 export function getClassName(hwnd: number): string {
+  if (IS_MAC) {
+    return macWindow(hwnd)?.className ?? "";
+  }
   if (!IS_WIN) {
     return "";
   }
@@ -559,31 +640,53 @@ export function getClassName(hwnd: number): string {
 }
 
 export function getWindowPid(hwnd: number): number {
+  if (IS_MAC) {
+    return macWindow(hwnd)?.pid ?? 0;
+  }
   const out = new Uint32Array(1);
   user32.symbols.GetWindowThreadProcessId(hwnd, ptr(out));
   return out[0];
 }
 
-// Which window has keyboard focus in the thread that owns hwnd. GetFocus() only
-// answers for the calling thread, so a test in another process must go through
-// GUITHREADINFO { DWORD cbSize, flags; HWND active, focus, capture, menuOwner,
-// moveSize, caret; RECT rcCaret; } = 72 bytes on x64, focus at offset 16.
-export function getFocusedHwnd(hwndInSameThread: number): number {
+export function getWindowThreadId(hwnd: number): number {
   if (IS_MAC) {
-    return hwndInSameThread;
+    return 0;
   }
-  const tid = user32.symbols.GetWindowThreadProcessId(hwndInSameThread, null);
+  return user32.symbols.GetWindowThreadProcessId(hwnd, null);
+}
+
+// GetFocus() and GetCapture() only report state for the calling thread.
+// GUITHREADINFO has focus at offset 16 and capture at offset 24 on x64.
+function guiThreadInfo(hwnd: number): DataView | null {
+  const tid = getWindowThreadId(hwnd);
   const buf = new ArrayBuffer(72);
   const dv = new DataView(buf);
   dv.setUint32(0, 72, true);
   if (!user32.symbols.GetGUIThreadInfo(tid, ptr(buf))) {
-    return 0;
+    return null;
   }
-  return Number(dv.getBigUint64(16, true));
+  return dv;
+}
+
+export function getFocusedHwnd(hwnd: number): number {
+  return IS_MAC ? hwnd : Number(guiThreadInfo(hwnd)?.getBigUint64(16, true) ?? 0n);
+}
+
+export function getCapturedHwnd(hwnd: number): number {
+  return IS_WIN ? Number(guiThreadInfo(hwnd)?.getBigUint64(24, true) ?? 0n) : 0;
 }
 
 // visit returns false to stop enumeration early
 export function enumWindows(visit: (hwnd: number) => boolean): void {
+  // macOS: the frames of the app the test is connected to
+  if (IS_MAC) {
+    for (const w of macWindows()) {
+      if (!visit(w.hwnd)) {
+        return;
+      }
+    }
+    return;
+  }
   if (!IS_WIN) {
     return;
   }
@@ -624,6 +727,24 @@ export function findTopWindow(pid: number, className: string): number {
     return true;
   });
   return found;
+}
+
+// Puts a process's visible top-level windows above every non-topmost window,
+// without activating them. Injected touch and pen input goes to whatever window
+// is under the point, so a window in front (a terminal) would get it instead.
+export function raiseProcessWindows(pid: number): void {
+  if (IS_MAC) {
+    return;
+  }
+  const flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+  enumWindows((hwnd) => {
+    if (getWindowPid(hwnd) === pid && isWindowVisible(hwnd)) {
+      // topmost lifts it over everything; not-topmost keeps it at the top of the normal band
+      user32.symbols.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+      user32.symbols.SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+    }
+    return true;
+  });
 }
 
 // find a descendant window of a given class (0 if none)
@@ -682,7 +803,7 @@ export async function waitForChildWindow(parent: number, className: string, time
 
 export function getClientRect(hwnd: number): Rect {
   if (IS_MAC) {
-    return macFrameClientRect();
+    return macToolClientRect(hwnd) ?? macWithTarget(hwnd, macFrameClientRect);
   }
   const buf = new Int32Array(4);
   user32.symbols.GetClientRect(hwnd, ptr(buf));
@@ -691,7 +812,12 @@ export function getClientRect(hwnd: number): Rect {
 
 export function clientToScreen(hwnd: number, x: number, y: number): { x: number; y: number } {
   if (IS_MAC) {
-    return macClientToScreen(x, y);
+    const w = macWindow(hwnd);
+    if (w?.toolName) {
+      const inset = macToolInset(hwnd);
+      return { x: w.rect.left + inset.x + x, y: w.rect.top + inset.y + y };
+    }
+    return macWithTarget(hwnd, () => macClientToScreen(x, y));
   }
   const buf = new Int32Array([x, y]);
   user32.symbols.ClientToScreen(hwnd, ptr(buf));
@@ -733,7 +859,7 @@ export function getScrollPos(hwnd: number, bar: number = SB_VERT): number {
 }
 
 const WM_RBUTTONDBLCLK = 0x0206;
-const WM_MBUTTONUP = 0x0208;
+export const WM_MBUTTONUP = 0x0208;
 const WM_MBUTTONDBLCLK = 0x0209;
 const WM_MOUSEWHEEL = 0x020a;
 const WM_MOUSEHWHEEL = 0x020e;
@@ -823,7 +949,21 @@ export function postMessage(hwnd: number, msg: number, wParam: number, lParam: n
     return true;
   }
   if (IS_MAC) {
-    macSendMessage(msg, wParam, lParam);
+    // 1000 and up: a tool window. One that is gone drops the message, as Windows does
+    if (hwnd >= 1000) {
+      const tw = macWindow(hwnd)?.toolName;
+      if (tw) {
+        macToolWindowMessage(tw, msg, wParam, lParam);
+      }
+      return !!tw;
+    }
+    macWithTarget(hwnd, () => {
+      if (msg === WM_KEYDOWN) {
+        macPostKeyDown(wParam, lParam);
+      } else {
+        macSendMessage(msg, wParam, lParam);
+      }
+    });
     return true;
   }
   return user32.symbols.PostMessageW(hwnd, msg, BigInt(wParam), BigInt(lParam));
@@ -855,7 +995,11 @@ export function sendMessage(hwnd: number, msg: number, wParam: number | bigint, 
     return 0n;
   }
   if (IS_MAC) {
-    return macSendMessage(msg, wParam, lParam);
+    if (hwnd >= 1000) {
+      const tw = macWindow(hwnd)?.toolName;
+      return tw ? macToolWindowMessage(tw, msg, wParam, lParam) : 0n;
+    }
+    return macWithTarget(hwnd, () => macSendMessage(msg, wParam, lParam));
   }
   return user32.symbols.SendMessageW(hwnd, msg, BigInt(wParam), BigInt(lParam)) as bigint;
 }
@@ -870,6 +1014,48 @@ export function sendCopyDataW(hwnd: number, dataId: number, text: string): bigin
   const cds = new Uint8Array(24);
   const view = new DataView(cds.buffer);
   view.setBigUint64(0, BigInt(dataId), true);
+  view.setUint32(8, payload.byteLength, true);
+  view.setBigUint64(16, BigInt(ptr(payload)), true);
+  return sendMessage(hwnd, WM_COPYDATA, 0, BigInt(ptr(cds)));
+}
+
+// Same payload, but returns when the window has not answered. A modal dialog
+// runs on that thread, and a plain SendMessage would block the suite.
+const SMTO_ABORTIFHUNG = 0x0002;
+
+export function sendCopyDataWTimeout(hwnd: number, dataId: number, text: string, timeoutMs: number): boolean {
+  if (IS_MAC) {
+    return sendCopyDataW(hwnd, dataId, text) !== 0n;
+  }
+  const payload = wideZ(text);
+  const cds = new Uint8Array(24);
+  const view = new DataView(cds.buffer);
+  view.setBigUint64(0, BigInt(dataId), true);
+  view.setUint32(8, payload.byteLength, true);
+  view.setBigUint64(16, BigInt(ptr(payload)), true);
+  const ret = user32.symbols.SendMessageTimeoutW(
+    hwnd,
+    WM_COPYDATA,
+    0n,
+    BigInt(ptr(cds)),
+    SMTO_ABORTIFHUNG,
+    timeoutMs,
+    null,
+  );
+  return ret !== 0n;
+}
+
+// The reuse-instance open request (kCopyDataOpen): u32 newWindow, then the
+// UTF-8 path, NUL-terminated. The receiver loads it after replying.
+export function sendOpenCopyData(hwnd: number, path: string, newWindow = 0): bigint {
+  const kCopyDataOpen = 0x4f70656e;
+  const utf8 = new TextEncoder().encode(path + "\0");
+  const payload = new Uint8Array(4 + utf8.byteLength);
+  new DataView(payload.buffer).setUint32(0, newWindow, true);
+  payload.set(utf8, 4);
+  const cds = new Uint8Array(24);
+  const view = new DataView(cds.buffer);
+  view.setBigUint64(0, BigInt(kCopyDataOpen), true);
   view.setUint32(8, payload.byteLength, true);
   view.setBigUint64(16, BigInt(ptr(payload)), true);
   return sendMessage(hwnd, WM_COPYDATA, 0, BigInt(ptr(cds)));
@@ -953,13 +1139,16 @@ export function repaintWindow(hwnd: number): void {
 
 export function moveWindow(hwnd: number, x: number, y: number, w: number, h: number, repaint = true): boolean {
   if (IS_MAC) {
-    const res = macControlRequest(122, ["place", x, y, w, h, 0]);
-    return res[0] === 0;
+    return setWindowPos(hwnd, x, y, w, h);
   }
   return user32.symbols.MoveWindow(hwnd, x, y, w, h, repaint);
 }
 
 // SWP_* flags (subset)
+export const HWND_TOPMOST = -1;
+export const HWND_NOTOPMOST = -2;
+export const SWP_NOSIZE = 0x0001;
+export const SWP_NOMOVE = 0x0002;
 export const SWP_NOZORDER = 0x0004;
 export const SWP_NOACTIVATE = 0x0010;
 export const SWP_FRAMECHANGED = 0x0020;
@@ -996,14 +1185,37 @@ export function setWindowPos(
   w: number,
   h: number,
   flags = SWP_NOZORDER | SWP_NOACTIVATE,
+  insertAfter = 0,
 ): boolean {
-  return user32.symbols.SetWindowPos(hwnd, 0, x, y, w, h, flags);
+  // macOS: a tool window is moved by name. A frame's "place" takes its index.
+  if (IS_MAC) {
+    const windows = macWindows();
+    const listed = windows.find((m) => m.hwnd === hwnd);
+    if (listed?.toolName) {
+      return macPlaceToolWindow(listed.toolName, x, y, w, h);
+    }
+    const idx = windows.filter((m) => !m.toolName).findIndex((m) => m.hwnd === hwnd);
+    const above = insertAfter === HWND_TOPMOST ? 1 : 0;
+    return macControlRequest(TestUiState, ["place", x, y, w, h, idx, above])[0] === 0;
+  }
+  return user32.symbols.SetWindowPos(hwnd, insertAfter, x, y, w, h, flags);
 }
 
 export function showWindow(hwnd: number, cmd: number): boolean {
   if (IS_MAC) {
+    if (cmd === SW_SHOWMINNOACTIVE || cmd === SW_MINIMIZE || cmd === SW_SHOWMINIMIZED) {
+      macShowWindow(true);
+      return true;
+    }
+    if (isIconic(hwnd)) {
+      macShowWindow(false);
+    }
     if (cmd === SW_RESTORE && isZoomed(hwnd)) {
       return moveWindow(hwnd, 80, 80, 1200, 900);
+    }
+    if (cmd === SW_MAXIMIZE) {
+      const wa = getWorkArea();
+      return setWindowPos(hwnd, wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top);
     }
     return true;
   }
@@ -1052,7 +1264,14 @@ export function isKeyDownAsync(vk: number): boolean {
 
 const KEYEVENTF_KEYUP = 0x0002;
 
+// ControlCommand.TestUiState (control.ts imports this file)
+const TestUiState = 122;
+const TestWindows = 172;
+
 export function isIconic(hwnd: number): boolean {
+  if (IS_MAC) {
+    return / minimized=1/.test(String(macControlRequest(TestUiState, [])[1] ?? ""));
+  }
   return user32.symbols.IsIconic(hwnd);
 }
 
@@ -1069,6 +1288,10 @@ export function postKeyWithShift(hwnd: number, vk: number): () => void {
 
 // postKeyWithShift for any modifier (VK_CONTROL for a Ctrl shortcut)
 export function postKeyWithModifier(hwnd: number, vk: number, modVk: number): () => void {
+  if (IS_MAC) {
+    macPostKeyWithModifier(vk, modVk);
+    return () => {};
+  }
   const appThread = user32.symbols.GetWindowThreadProcessId(hwnd, null);
   const ourThread = kernel32.symbols.GetCurrentThreadId();
   if (!user32.symbols.AttachThreadInput(ourThread, appThread, true)) {
@@ -1125,6 +1348,11 @@ const MODIFIER_RELEASE_TRIES = 10;
 // the keys we last warned about as impossible to release, so a session that
 // stays disconnected doesn't repeat the warning before every test
 let unreleasedWarned = "";
+let manageModifiers = true;
+
+export function disableModifierRelease(): void {
+  manageModifiers = false;
+}
 
 function heldModifierKeys(): [string, number][] {
   return MODIFIER_KEYS.filter(([, vk]) => isKeyDownAsync(vk));
@@ -1135,7 +1363,7 @@ function modifierNames(keys: [string, number][]): string {
 }
 
 export async function ensureModifierKeysUp(): Promise<void> {
-  if (!IS_WIN) {
+  if (!IS_WIN || !manageModifiers) {
     return;
   }
   let held = heldModifierKeys();
@@ -1226,6 +1454,9 @@ export function tryDeleteFile(path: string): { ok: boolean; error: number } {
 
 export function getWindowText(hwnd: number): string {
   if (IS_MAC) {
+    if (hwnd > 1) {
+      return macWindow(hwnd)?.title ?? "";
+    }
     const text = String(macControlRequest(TestLayout, [])[1] ?? "");
     return /^windowTitle=(.*)$/m.exec(text)?.[1] ?? "";
   }
@@ -1290,6 +1521,9 @@ export function getClipboardFormats(): number[] | null {
 // pixels are not black, read from the header and pixel bytes. null when there
 // is no CF_DIB (or the clipboard can't be opened).
 export function getClipboardDibInfo(): { width: number; height: number; bitCount: number; nonBlack: number } | null {
+  if (IS_MAC) {
+    return macClipboardImageInfo();
+  }
   if (!user32.symbols.OpenClipboard(null)) {
     return null;
   }
@@ -1336,6 +1570,9 @@ export function getClipboardDibInfo(): { width: number; height: number; bitCount
 
 // Puts `text` on the clipboard as CF_UNICODETEXT, verbatim (no line ending conversion).
 export function setClipboardText(text: string): boolean {
+  if (IS_MAC) {
+    return Bun.spawnSync(["pbcopy"], { stdin: Buffer.from(text, "utf8") }).exitCode === 0;
+  }
   const CF_UNICODETEXT = 13;
   const GMEM_MOVEABLE = 0x2;
   if (!user32.symbols.OpenClipboard(null)) {
@@ -1367,10 +1604,31 @@ export function setClipboardText(text: string): boolean {
 
 // Changes on every clipboard update; reading it doesn't open the clipboard.
 export function clipboardSeqNo(): number {
+  if (IS_MAC) {
+    // NSPasteboard's changeCount
+    const r = Bun.spawnSync(
+      ["osascript", "-l", "JavaScript", "-e", 'ObjC.import("AppKit"); $.NSPasteboard.generalPasteboard.changeCount'],
+      { stdout: "pipe", stderr: "ignore" },
+    );
+    return Number(r.stdout.toString().trim()) || 0;
+  }
   return user32.symbols.GetClipboardSequenceNumber();
 }
 
+// Windows only: an image (CF_BITMAP) is on the clipboard
+export function clipboardHasImage(): boolean {
+  const CF_BITMAP = 2;
+  return user32.symbols.IsClipboardFormatAvailable(CF_BITMAP);
+}
+
 export function emptyClipboard(): boolean {
+  if (IS_MAC) {
+    const r = Bun.spawnSync(
+      ["osascript", "-l", "JavaScript", "-e", 'ObjC.import("AppKit"); $.NSPasteboard.generalPasteboard.clearContents'],
+      { stdout: "ignore", stderr: "ignore" },
+    );
+    return r.exitCode === 0;
+  }
   if (!user32.symbols.OpenClipboard(null)) {
     return false;
   }
@@ -1384,6 +1642,11 @@ export function emptyClipboard(): boolean {
 // Keeps the clipboard open for `ms`, as a clipboard listener (rdpclip,
 // clipboard history) does after a change.
 export async function holdClipboard(ms: number): Promise<boolean> {
+  // the macOS pasteboard has no open / close to hold
+  if (IS_MAC) {
+    await sleep(ms);
+    return true;
+  }
   if (!user32.symbols.OpenClipboard(null)) {
     return false;
   }
@@ -1457,6 +1720,12 @@ export function getWindowTextFull(hwnd: number, maxChars = 16384): string {
 // window rectangle in screen coordinates (vs getClientRect's client-relative one)
 export function getWindowRect(hwnd: number): Rect {
   if (IS_MAC) {
+    // TestWindows already has every frame and tool window. Aiming TestLayout
+    // at a tool window's id finds no frame and reports an empty rect.
+    const listed = macWindows().find((m) => (hwnd > 0 ? m.hwnd === hwnd : !m.toolName));
+    if (listed) {
+      return listed.rect;
+    }
     const text = String(macControlRequest(TestLayout, [])[1] ?? "");
     const m = /window rect=(-?\d+),(-?\d+),(-?\d+),(-?\d+)/.exec(text);
     if (!m) {
@@ -1485,7 +1754,7 @@ export function getExtendedFrameBounds(hwnd: number): Rect {
 // it rather than resizing it to nothing). Ask the OS instead.
 export function isWindowVisible(hwnd: number): boolean {
   if (IS_MAC) {
-    return macFrameVisible();
+    return hwnd > 1 ? !!macWindow(hwnd)?.visible : macFrameVisible();
   }
   return user32.symbols.IsWindowVisible(hwnd);
 }
@@ -1503,6 +1772,9 @@ export function getWindow(hwnd: number, cmd: number): number {
 }
 
 export function getWindowOwner(hwnd: number): number {
+  if (IS_MAC) {
+    return macWindow(hwnd)?.owner ?? 0;
+  }
   return Number(user32.symbols.GetWindow(hwnd, GW_OWNER));
 }
 
@@ -1532,6 +1804,11 @@ export function windowFromPoint(x: number, y: number): number {
 }
 
 export function topLevelWindowFromPoint(x: number, y: number): number {
+  // macOS: the app's frame there, 0 for another app's window or none
+  if (IS_MAC) {
+    const origin = macClientToScreen(0, 0);
+    return Number(macControlRequest(TestWindows, ["at", x - origin.x, y - origin.y])[1] ?? 0);
+  }
   const h = windowFromPoint(x, y);
   if (!h) {
     return 0;
@@ -1544,13 +1821,37 @@ export function getRootWindow(hwnd: number): number {
   return Number(user32.symbols.GetAncestor(hwnd, GA_ROOT)) || hwnd;
 }
 
+// the window's DPI: 96 at 100% scaling
+export function getDpiForWindow(hwnd: number): number {
+  // macOS: a test's client pixels are dips
+  if (IS_MAC) {
+    return 96;
+  }
+  return user32.symbols.GetDpiForWindow(hwnd) || 96;
+}
+
 export function getParentWindow(hwnd: number): number {
   const GA_PARENT = 1;
   return Number(user32.symbols.GetAncestor(hwnd, GA_PARENT));
 }
 
 export function setForegroundWindow(hwnd: number): boolean {
+  if (IS_MAC) {
+    const name = macWindow(hwnd)?.toolName;
+    return name ? macActivateToolWindow(name) : true;
+  }
   return user32.symbols.SetForegroundWindow(hwnd);
+}
+
+// the full rectangle (not the work area) of the monitor the window is on
+export function monitorRectOfWindow(hwnd: number): Rect {
+  const MONITOR_DEFAULTTONEAREST = 2;
+  const mon = user32.symbols.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  // MONITORINFO: cbSize, rcMonitor, rcWork, dwFlags
+  const buf = new Int32Array(10);
+  buf[0] = 40;
+  user32.symbols.GetMonitorInfoW(mon, ptr(buf));
+  return { left: buf[1], top: buf[2], right: buf[3], bottom: buf[4] };
 }
 
 // the window the user is currently working with (across processes). Use it to
@@ -1606,6 +1907,59 @@ export function injectTouch(x: number, y: number, flag: number): boolean {
   v.setInt32(32, x, true);
   v.setInt32(36, y, true);
   return user32.symbols.InjectTouchInput(1, ptr(buf));
+}
+
+// Pen injection through a synthetic pointer device (Windows 10 1809+).
+// flag is POINTER_FLAG_DOWN / UPDATE / UP; an UPDATE with contact false is
+// the pen hovering in range, with inRange false too it leaves. A pen flips
+// to its eraser end only out of range.
+export const PEN_FLAG_BARREL = 0x1;
+// the eraser end; Windows adds PEN_FLAG_ERASER while it touches
+export const PEN_FLAG_INVERTED = 0x2;
+export type PenOpts = { contact?: boolean; inRange?: boolean; penFlags?: number };
+const PT_PEN = 3;
+const POINTER_FLAG_FIRSTBUTTON = 0x10;
+const POINTER_FLAG_SECONDBUTTON = 0x20;
+const POINTER_FEEDBACK_NONE = 3;
+// sizeof(POINTER_TYPE_INFO) on x64: type, padding, then the POINTER_PEN_INFO
+// union member (POINTER_INFO is 96 bytes, penFlags follows it)
+const kPointerTypeInfoSize = 152;
+const kPenInfoOffset = 8;
+let penDevice = 0n;
+
+export function injectPen(x: number, y: number, flag: number, opts: PenOpts = {}): boolean {
+  if (!IS_WIN) {
+    return false;
+  }
+  if (!penDevice) {
+    penDevice = BigInt(user32.symbols.CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE));
+    if (!penDevice) {
+      return false;
+    }
+  }
+  const penFlags = opts.penFlags ?? 0;
+  const contact = flag !== POINTER_FLAG_UP && (opts.contact ?? true);
+  let flags = flag;
+  if (opts.inRange ?? true) {
+    flags |= POINTER_FLAG_INRANGE;
+  }
+  if (contact) {
+    flags |= POINTER_FLAG_INCONTACT;
+    flags |= penFlags & PEN_FLAG_BARREL ? POINTER_FLAG_SECONDBUTTON : POINTER_FLAG_FIRSTBUTTON;
+  }
+  const buf = new Uint8Array(kPointerTypeInfoSize);
+  const v = new DataView(buf.buffer);
+  v.setUint32(0, PT_PEN, true);
+  const o = kPenInfoOffset;
+  v.setUint32(o, PT_PEN, true);
+  v.setUint32(o + 12, flags, true);
+  v.setInt32(o + 32, x, true);
+  v.setInt32(o + 36, y, true);
+  v.setUint32(o + 96, penFlags, true);
+  // PEN_MASK_PRESSURE, half way
+  v.setUint32(o + 100, 1, true);
+  v.setUint32(o + 104, contact ? 512 : 0, true);
+  return user32.symbols.InjectSyntheticPointerInput(penDevice as unknown as number, ptr(buf), 1);
 }
 
 // The real cursor position, in screen (physical, when this process is DPI
@@ -1795,6 +2149,10 @@ export function captureWindowPixels(
   hwnd: number,
   area: "client" | "window" = "client",
 ): { w: number; h: number; data: Uint8Array } | null {
+  // the app draws the window into a PNG; there is no non-client area
+  if (IS_MAC) {
+    return macCaptureClientPixels(hwnd);
+  }
   const rc = area === "client" ? getClientRect(hwnd) : getWindowRect(hwnd);
   const w = rc.right - rc.left;
   const h = rc.bottom - rc.top;
@@ -1847,6 +2205,30 @@ export function captureWindowDCRegionPixels(
 ): Uint8Array | null {
   if (w <= 0 || h <= 0) {
     return null;
+  }
+  // macOS: that region of the window's capture. A tool window's capture is
+  // the client; window-DC coords include the title bar.
+  if (IS_MAC) {
+    const cap = macCaptureClientPixels(hwnd);
+    if (!cap) {
+      return null;
+    }
+    const inset = macWindow(hwnd)?.toolName ? macToolInset(hwnd) : { x: 0, y: 0 };
+    const out = new Uint8Array(w * h * 4);
+    for (let row = 0; row < h; row++) {
+      const sy = y + row - inset.y;
+      if (sy < 0 || sy >= cap.h) {
+        continue;
+      }
+      for (let col = 0; col < w; col++) {
+        const sx = x + col - inset.x;
+        if (sx < 0 || sx >= cap.w) {
+          continue;
+        }
+        out.set(cap.data.subarray((sy * cap.w + sx) * 4, (sy * cap.w + sx) * 4 + 4), (row * w + col) * 4);
+      }
+    }
+    return out;
   }
   const src = openWindowDC(hwnd);
   const winDC = src.dc;
@@ -2308,6 +2690,34 @@ export function listPidsByExeName(exeName: string): number[] {
   }
 }
 
+const TH32CS_SNAPMODULE = 0x00000008;
+// x64 MODULEENTRY32W: szModule (WCHAR[256]) at 48, szExePath (WCHAR[260]) after it
+const MODULEENTRY32W_SIZE = 1080;
+const MODULEENTRY32W_NAME = 48;
+
+// lower-case names of the DLLs loaded in pid, e.g. "sapi.dll"
+export function listProcessModules(pid: number): string[] {
+  const snap = kernel32.symbols.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+  if (!snap || snap === INVALID_HANDLE_VALUE) {
+    return [];
+  }
+  try {
+    const buf = new Uint8Array(MODULEENTRY32W_SIZE);
+    new DataView(buf.buffer).setUint32(0, MODULEENTRY32W_SIZE, true);
+    const names: string[] = [];
+    for (
+      let ok = kernel32.symbols.Module32FirstW(snap, ptr(buf));
+      ok;
+      ok = kernel32.symbols.Module32NextW(snap, ptr(buf))
+    ) {
+      names.push(readWideZ(buf, MODULEENTRY32W_NAME).toLowerCase());
+    }
+    return names;
+  } finally {
+    kernel32.symbols.CloseHandle(snap);
+  }
+}
+
 // Terminate a pid and block until it is gone. Already-exited is success.
 export function killPid(pid: number, timeoutMs = 5000): boolean {
   if (!pid) {
@@ -2433,6 +2843,7 @@ export function getMenuItemText(hmenu: bigint, pos: number): string {
 
 export const MF_BYPOSITION = 0x400;
 export const MF_GRAYED = 0x0001;
+export const MF_CHECKED = 0x0008;
 export const MF_DISABLED = 0x0002;
 
 // the shortcut a menu item advertises (the part after the tab), "" if none
@@ -2447,7 +2858,7 @@ export function getMenuItemAccel(hmenu: bigint, pos: number): string {
   return parts.length > 1 ? parts[1]!.replace(/&/g, "") : "";
 }
 
-export type MenuItem = { text: string; accel?: string; items?: MenuItem[]; disabled?: boolean };
+export type MenuItem = { text: string; accel?: string; items?: MenuItem[]; disabled?: boolean; checked?: boolean };
 
 export function getMenuItemDisabled(hmenu: bigint, pos: number): boolean {
   const st = user32.symbols.GetMenuState(hmenu, pos, MF_BYPOSITION);
@@ -2458,9 +2869,8 @@ export function getMenuItemDisabled(hmenu: bigint, pos: number): boolean {
 }
 
 export function getMenuItemChecked(hmenu: bigint, pos: number): boolean {
-  const MF_CHECKED = 0x0008;
-  const state = user32.symbols.GetMenuState(hmenu, pos, MF_BYPOSITION);
-  return state !== 0xffffffff && (state & MF_CHECKED) !== 0;
+  const st = user32.symbols.GetMenuState(hmenu, pos, MF_BYPOSITION);
+  return st !== 0xffffffff && (st & MF_CHECKED) !== 0;
 }
 
 // the whole menu tree, submenus included. Separators (empty labels) are skipped
@@ -2480,6 +2890,9 @@ export function readMenuTree(hmenu: bigint): MenuItem[] {
       }
       if (getMenuItemDisabled(hmenu, i)) {
         item.disabled = true;
+      }
+      if (getMenuItemChecked(hmenu, i)) {
+        item.checked = true;
       }
       out.push(item);
     }
@@ -2545,4 +2958,70 @@ export function getWindowVirtualDesktopId(hwnd: number): string {
     return "";
   }
   return guidString(guid);
+}
+
+// --- DDE client (DDEML): a request as a DDE client like Acrobat's would send ---
+
+const APPCMD_CLIENTONLY = 0x10;
+const CP_WINUNICODE = 1200;
+const CF_UNICODETEXT = 13;
+const XTYP_REQUEST = 0x20b0;
+const kDdeTimeoutMs = 5000;
+
+const ddeml = IS_WIN
+  ? dlopen("user32.dll", {
+      DdeInitializeW: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32, FFIType.u32], returns: FFIType.u32 },
+      DdeUninitialize: { args: [FFIType.u32], returns: FFIType.i32 },
+      DdeCreateStringHandleW: { args: [FFIType.u32, FFIType.ptr, FFIType.i32], returns: FFIType.u64 },
+      DdeFreeStringHandle: { args: [FFIType.u32, FFIType.u64], returns: FFIType.i32 },
+      DdeConnect: { args: [FFIType.u32, FFIType.u64, FFIType.u64, FFIType.ptr], returns: FFIType.u64 },
+      DdeDisconnect: { args: [FFIType.u64], returns: FFIType.i32 },
+      DdeClientTransaction: {
+        args: [FFIType.ptr, FFIType.u32, FFIType.u64, FFIType.u64, FFIType.u32, FFIType.u32, FFIType.u32, FFIType.ptr],
+        returns: FFIType.u64,
+      },
+      DdeGetData: { args: [FFIType.u64, FFIType.ptr, FFIType.u32, FFIType.u32], returns: FFIType.u32 },
+      DdeFreeDataHandle: { args: [FFIType.u64], returns: FFIType.i32 },
+    })
+  : null;
+
+// Sends one XTYP_REQUEST for `item` to the SUMATRA / control DDE server and
+// returns the answer, or null if there is no server or it doesn't answer.
+export function ddeRequest(item: string, service = "SUMATRA", topic = "control"): string | null {
+  if (!ddeml) {
+    return null;
+  }
+  const dde = ddeml.symbols;
+  const cb = new JSCallback(() => 0n, {
+    args: [FFIType.u32, FFIType.u32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64],
+    returns: FFIType.u64,
+  });
+  const inst = new Uint32Array(1);
+  if (dde.DdeInitializeW(ptr(inst), cb.ptr, APPCMD_CLIENTONLY, 0) !== 0) {
+    cb.close();
+    return null;
+  }
+  const wz = (s: string) => Buffer.from(s + "\0", "utf16le");
+  const hszService = dde.DdeCreateStringHandleW(inst[0]!, ptr(wz(service)), CP_WINUNICODE);
+  const hszTopic = dde.DdeCreateStringHandleW(inst[0]!, ptr(wz(topic)), CP_WINUNICODE);
+  const hszItem = dde.DdeCreateStringHandleW(inst[0]!, ptr(wz(item)), CP_WINUNICODE);
+  let answer: string | null = null;
+  const conv = dde.DdeConnect(inst[0]!, hszService, hszTopic, null);
+  if (conv) {
+    const data = dde.DdeClientTransaction(null, 0, conv, hszItem, CF_UNICODETEXT, XTYP_REQUEST, kDdeTimeoutMs, null);
+    if (data) {
+      const n = dde.DdeGetData(data, null, 0, 0);
+      const buf = Buffer.alloc(n);
+      dde.DdeGetData(data, ptr(buf), n, 0);
+      answer = buf.toString("utf16le").replace(/\0+$/, "");
+      dde.DdeFreeDataHandle(data);
+    }
+    dde.DdeDisconnect(conv);
+  }
+  for (const h of [hszService, hszTopic, hszItem]) {
+    dde.DdeFreeStringHandle(inst[0]!, h);
+  }
+  dde.DdeUninitialize(inst[0]!);
+  cb.close();
+  return answer;
 }

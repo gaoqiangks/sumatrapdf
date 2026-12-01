@@ -14,6 +14,13 @@
 // lets the app drop raw pointers it keeps to a controller (e.g. for DDE)
 Func1<DocController*> gOnDocControllerDestroyed;
 
+static AtomicInt gNextDocControllerLifetimeId = 0;
+
+DocController::DocController(DocControllerCallback* cb) : cb(cb) {
+    ReportIf(!cb);
+    lifetimeId = AtomicIntInc(&gNextDocControllerLifetimeId);
+}
+
 DocController::~DocController() {
     gOnDocControllerDestroyed.Call(this);
 }
@@ -62,7 +69,8 @@ TocTree* BuildBrowserTocTree(Arena* arena, Vec<BrowserTocTraceItem>& trace) {
         item->id = ++idCounter;
         if (ti.level <= len(levels)) {
             VecRemoveAtN(levels, ti.level, len(levels) - ti.level);
-            VecLast(levels)->AddSiblingAtEnd(item);
+            VecLast(levels)->next = item;
+            VecLast(levels) = item;
         } else {
             *nextChild = item;
             VecAppend(levels, item);
@@ -176,8 +184,13 @@ void BrowserDocController::ScrollTo(int pageNo, RectF rect, float zoom) {
     GoToPage(pageNo, false);
 }
 
-bool BrowserDocController::HandleLink(IPageDestination* link, ILinkHandler*) {
+bool BrowserDocController::HandleLink(IPageDestination* link, ILinkHandler* linkHandler) {
     Kind kind = link->GetKind();
+    // a ToC entry for an external url (NewBrowserDestination) opens in the browser
+    if (kind == kindDestinationLaunchURL && linkHandler) {
+        linkHandler->GotoLink(link);
+        return true;
+    }
     if (kind != kindDestinationScrollTo) {
         logf("BrowserDocController::HandleLink: unsupported kind '%s'\n", Str(kind));
         ReportIf(kind != kindDestinationScrollTo);
@@ -341,15 +354,10 @@ bool BrowserDocController::SetParentWindow(MainWindow* win, HWND hwndParent) {
         }
         BrowserViewDelete(docView);
         docView = nullptr;
-        delete browserCb;
-        browserCb = nullptr;
     }
 
-    browserCb = CreateBrowserCallback();
-    docView = BrowserViewCreate(win, hwndParent, browserCb, BrowserVirtualHost());
+    docView = BrowserViewCreate(win, hwndParent, this, BrowserVirtualHost());
     if (!docView) {
-        delete browserCb;
-        browserCb = nullptr;
         return false;
     }
     BrowserViewSetVisible(docView, true);
@@ -371,23 +379,20 @@ void BrowserDocController::RemoveParentWindow() {
 }
 
 void BrowserDocController::DestroyParentWindow() {
-    if (!docView && !browserCb) {
+    if (!docView) {
         return;
     }
     SaveHtmlScrollPos();
     restoreHtmlScrollPos = true;
     BrowserViewDelete(docView);
     docView = nullptr;
-    delete browserCb;
-    browserCb = nullptr;
 }
 
+// Called by the derived destructors while the browser can still use the model.
 void BrowserDocController::CloseBrowser() {
     docAccess.Lock();
     BrowserViewDelete(docView);
     docView = nullptr;
-    delete browserCb;
-    browserCb = nullptr;
     ClearDataCache();
     docAccess.Unlock();
 }
@@ -428,6 +433,7 @@ void BrowserDocController::UpdateTheme() {
     if (!docView || len(currentPageUrl) == 0) {
         return;
     }
+    logf("BrowserDocController::UpdateTheme: reloading '%s'\n", currentPageUrl);
     SaveHtmlScrollPos();
     restoreHtmlScrollPos = true;
     DisplayPage(currentPageUrl);
@@ -504,6 +510,7 @@ void BrowserDocController::GetDisplayState(FileState* fs) {
     ZoomToString(&fs->zoom, GetZoomVirtual(), fs);
     str::ReplaceWithCopy(&fs->pageNo, StoredPagePosFromCtrlTemp(this));
     fs->pageCount = PageCount();
+    fs->flatPageNo = 0;
     SaveHtmlScrollPos();
     fs->scrollPos = htmlScrollPos;
 }

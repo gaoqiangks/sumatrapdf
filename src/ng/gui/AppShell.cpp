@@ -9,6 +9,7 @@
 #include "gui/GpuiBridge.h"
 #include "VirtKeys.h"
 #include "base/UITask.h"
+#include "base/Launch.h"
 #include "base/File.h"
 #if OS_WASM
 #include <emscripten/emscripten.h>
@@ -46,6 +47,7 @@
 #include "HexView.h"
 #include "gui/NativeFileDlg.h"
 #include "gui/AppShell.h"
+#include "gui/DragDrop.h"
 #include "gui/WasmBridge.h"
 #include "gui/GpuiTheme.h"
 #include "gui/DocCanvas.h"
@@ -68,14 +70,13 @@
 #include "ReadAloud.h"
 #include "SelectTextKeyboard.h"
 #include "SumatraDialogs.h"
+#include "SignatureUI.h"
 #include "PdfTools.h"
 #include "gui/Sidebar.h"
 #include "gui/NavFilesUI.h"
 #include "gui/ToolWindow.h"
-#if !OS_WIN && !OS_WASM
-#include "gui/ToolWindowPlat.h"
-#endif
 #include "HomePage.h"
+#include "ServerFiles.h"
 #include "DocumentProperties.h"
 #include "TabGroupsManage.h"
 #include "Annotation.h"
@@ -83,6 +84,7 @@
 #include "AnnotFilterToolbar.h"
 #include "AnnotPlacement.h"
 #include "AnnotTextPopup.h"
+#include "MeasurementToolbar.h"
 #include "RefHover.h"
 #include "FormFields.h"
 #include "ImageSaveCropResize.h"
@@ -96,13 +98,17 @@
 
 #include "SumatraLog.h"
 
-// every command goes through one gpui action, with the command id as its
-// argument. The bindings carry a key context so a menu row does not pick up
+// Command bindings carry a key context so a menu row does not pick up
 // another command's stroke through Kbd::ForAction
 static const char* kShellKeyContext = "SumatraWindow";
 
 static uint32_t ActSumatraCmd() {
     static uint32_t id = gp::ActionOf(GStrL("sumatra::Cmd"));
+    return id;
+}
+
+static uint32_t ActMarkupShortcut() {
+    static uint32_t id = gp::ActionOf(GStrL("sumatra::MarkupShortcut"));
     return id;
 }
 
@@ -136,11 +142,14 @@ struct ShellView {
     bool sysMenuDragged = false;
     // when the last tick ran (gp::TimeNow) and the sub-millisecond carry
     double lastTickTime = 0;
+    // the elapsed seconds the loading message shows
+    u64 loadingSecsShown = 0;
     double tickMsRest = 0;
     // 16 ms while something is moving, 100 ms while the window is idle.
     // Rearming happens off the timer callback: cancelling the timer that is
     // firing shifts the window's other timers under the dispatch loop.
     int tickTimer = 0;
+    int menuRebuildTimer = 0;
     int tickMs = 0;
     int tickWanted = 0;
     bool tickRearmPosted = false;
@@ -154,6 +163,8 @@ struct ShellView {
     static void OnSystemMenuDrag(ShellView* self, gp::Ctx* cx, const gp::DragMoveEvent* ev);
     static void OnTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent* ev);
     static void OnRearmTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent*);
+    static void OnRevealCheck(ShellView* self, gp::Ctx* cx, const gp::TickEvent*);
+    static void OnMenuRebuildDue(ShellView* self, gp::Ctx* cx, const gp::TickEvent*);
     static void OnMouseDown(ShellView* self, gp::Ctx* cx, const gp::MouseDownEvent* ev);
     static void OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev);
     static void OnKeyUp(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev);
@@ -169,7 +180,62 @@ struct ShellView {
 struct ShellUI {
     gp::Entity<ShellView> view;
     gp::FocusHandle frameFocus;
+    // the startup window stays hidden until it can show page 1 (see
+    // MaybeRevealStartupWindow), not a blank page while it renders
+    bool hiddenUntilReady = false;
+    double hiddenSince = 0;
+    int framesBuilt = 0;
 };
+
+// when the startup window came on screen (ms from process start) and why;
+// -1 before. For -dbg-control's TestPerfStats
+static double gStartupShownMs = -1;
+static const char* gStartupShownWhy = "";
+
+double AppShellStartupShownMs(const char** whyOut) {
+    if (whyOut) {
+        *whyOut = gStartupShownWhy;
+    }
+    return gStartupShownMs;
+}
+
+// a page that may take this long to render gets the window shown without it
+constexpr int kStartupRevealMaxMs = 1000;
+
+// The startup window comes on screen with page 1 drawn in it: once a page
+// tile has been painted, or at once when there is no page to wait for (the
+// home page, a document that isn't pages), or when a dialog needs the window
+// (a password prompt), or after kStartupRevealMaxMs at the latest.
+static void MaybeRevealStartupWindow(MainWindow* win, const char* why = nullptr) {
+    ShellUI* ui = win->shell;
+    if (!ui || !ui->hiddenUntilReady || !win->gpuiWin) {
+        return;
+    }
+    WindowTab* tab = win->CurrentTab();
+    // a document being loaded, or loaded with pages; not one that failed
+    bool loading = tab && (tab->loadState == WindowTab::LoadState::Loading ||
+                           tab->loadState == WindowTab::LoadState::LoadedPending);
+    bool waitsForPage = tab && !win->IsCurrentTabAbout() && (loading || (win->IsDocLoaded() && win->AsFixed()));
+    if (why) {
+        // asked for: something has to happen to the window on screen
+    } else if ((gp::TimeNow() - ui->hiddenSince) * 1000 >= kStartupRevealMaxMs) {
+        why = "deadline";
+    } else if (ToolWindowModalOf(win) || ToolWindowActiveOf(win)) {
+        why = "dialog";
+    } else if (ui->framesBuilt > 0 && !waitsForPage) {
+        why = "no-page";
+    } else if (ui->framesBuilt > 0 && win->IsDocLoaded() && CanvasFirstPaintMs() >= 0) {
+        why = "page";
+    }
+    if (!why) {
+        return;
+    }
+    ui->hiddenUntilReady = false;
+    gStartupShownMs = AppElapsedMs();
+    gStartupShownWhy = why;
+    logf("MaybeRevealStartupWindow: shown after %.0f ms (%s)\n", gStartupShownMs, Str(why));
+    gp::WindowSetVisible(win->gpuiWin, true, true);
+}
 
 static gp::Entity<ShellView> ShellViewOf(MainWindow* win) {
     return win->shell ? win->shell->view : gp::Entity<ShellView>{};
@@ -182,7 +248,12 @@ void AppShellInvalidate(MainWindow* win) {
     if (BrowserViewCreateInProgress()) {
         return;
     }
-    if (win && win->gpuiWin) {
+    // A dialog repaints the window it was opened for when it closes, and on
+    // quit it closes after that window was deleted (CloseCustomZoomDialog)
+    if (!IsMainWindowValid(win)) {
+        return;
+    }
+    if (win->gpuiWin) {
         gp::AppInvalidate(win->gpuiWin);
     }
     // what a tool window shows is this window's state
@@ -215,8 +286,6 @@ void AppShellOnDpiChanged(MainWindow* win, int dpi) {
     AppShellInvalidate(win);
 }
 
-// gpui keeps the last kFrameTraceCap frames per window; the cursor makes each
-// call report only what was drawn since the previous one
 // --- the caption (orig's tabsInTitlebar) -------------------------------------
 
 static gp::El* BuildMenuBar(ShellView* self, gp::Ctx* cx);
@@ -292,6 +361,15 @@ static int CaptionDy(MainWindow* win, bool twoRow, bool tabsVisible) {
         dy += kTabBarDy;
     }
     return dy;
+}
+
+// bottom of a revealed hidden caption in frame coordinates; 0 when there is none
+int AppShellRevealedCaptionDy(MainWindow* win) {
+    if (!ShowCaption(win) || gSettings->showCaption || !win->captionOverlayShown) {
+        return 0;
+    }
+    bool twoRow = win->isMenuBarVisible && !gp::AppHasMenuBar();
+    return AppShellFrameBorder(win) + CaptionDy(win, twoRow, TabsAreVisible(win));
 }
 
 bool AppShellCaptionRects(MainWindow* win, Rect* menuOut, Rect* tabsOut, int* dyOut) {
@@ -480,6 +558,8 @@ static void BuildCaption(ShellView* self, gp::Ctx* cx, gp::El* root, bool twoRow
     }
 }
 
+// gpui keeps the last kFrameTraceCap frames per window; the cursor makes each
+// call report only what was drawn since the previous one
 TempStr AppShellFrameStatsTemp(MainWindow* win, bool reset) {
     static u64 cursor = 0;
     if (reset) {
@@ -539,6 +619,11 @@ static gp::MouseButton TestButton(int b) {
             return gp::MouseButton::Right;
         case 2:
             return gp::MouseButton::Middle;
+        // the side buttons, Windows' XBUTTON1 / XBUTTON2
+        case 3:
+            return gp::MouseButton::NavigateBack;
+        case 4:
+            return gp::MouseButton::NavigateForward;
     }
     return gp::MouseButton::Left;
 }
@@ -577,12 +662,23 @@ static bool ForwardTestWheelToBrowser(MainWindow* win, int delta, int mods) {
     return true;
 }
 
+// a trackpad pinch at (x, y) dips: phase 0 begin, 1 change, 2 end;
+// magnification in thousandths. Replies with the zoom after it.
+static TempStr TestPinchTemp(MainWindow* win, int x, int y, int phase, int milli) {
+    bool handled = DocCanvasPinch(win, (PinchPhase)phase, (float)milli / 1000.f, (float)x, (float)y);
+    DisplayModel* dm = win ? win->AsFixed() : nullptr;
+    float zoom = dm ? dm->GetZoomVirtual(true) : 0.f;
+    return fmt("OK handled=%d zoom=%.2f", handled ? 1 : 0, zoom);
+}
+
 // ng: kinds are key / keyup (a = vk, b = mods: 1 Ctrl, 2 Shift, 4 Alt,
 // 8 auto-repeat), char (a = code point), down / up / click (a, b = x, y in
 // dips; c = button: 0 left, 1 right, 2 middle; d = mods: 1 Ctrl, 2 Shift,
 // 4 Alt, 8 Command), move (c = pressed
-// button + 1, or 0) and wheel (c = delta in 120ths of a notch, 1000000 + delta
-// for a horizontal one). k is dips per unit of a mouse x, y.
+// button + 1, or 0), wheel (c = delta in 120ths of a notch, 1000000 + delta
+// for a horizontal one) and wheelxy (a trackpad slide: c = deltaY, d = deltaX
+// in 120ths of a notch, positive scrolls up / left) and pinch (see
+// TestPinchTemp). k is dips per unit of a mouse x, y.
 TempStr AppShellTestInput(MainWindow* win, Str kind, int a, int b, int c, int d, float k) {
     // a modal dialog in a window of its own has the input, as on screen: the
     // main window is disabled, so what a test sends "to the window" is the
@@ -615,6 +711,9 @@ TempStr AppShellTestInput(MainWindow* win, Str kind, int a, int b, int c, int d,
     // subclass proc; a real key still toggles from OnKeyDown.
     if (str::Eq(kind, StrL("char")) && SelectTextWithKeyboardOnChar(win, a)) {
         return StrL("OK");
+    }
+    if (str::Eq(kind, StrL("pinch"))) {
+        return TestPinchTemp(win, a, b, c, d);
     }
     return AppShellTestInputGpui(win ? win->gpuiWin : nullptr, kind, a, b, c, d, k);
 }
@@ -655,6 +754,14 @@ TempStr AppShellTestInputGpui(gp::Window* gw, Str kind, int a, int b, int c, int
         float delta = (float)c / 120.f * gp::WheelNotchPixels(gw->app);
         gp::PlatformInput in = gp::InputScrollWheel(x, y, horizontal ? -delta : 0.f, horizontal ? 0.f : delta, false,
                                                     TestMods(d), gp::TouchPhase::Moved);
+        gp::WindowDispatchInput(gw, &in);
+        return StrL("OK");
+    }
+    if (str::Eq(kind, StrL("wheelxy"))) {
+        float notch = gp::WheelNotchPixels(gw->app);
+        float dy = (float)c / 120.f * notch;
+        float dx = (float)d / 120.f * notch;
+        gp::PlatformInput in = gp::InputScrollWheel(x, y, dx, dy, true, gp::Modifiers{}, gp::TouchPhase::Moved);
         gp::WindowDispatchInput(gw, &in);
         return StrL("OK");
     }
@@ -751,25 +858,6 @@ bool AppShellOnWmContextMenu(MainWindow* win, int screenX, int screenY) {
 }
 #endif
 
-bool AppShellNativeCursorActive(MainWindow* win) {
-    gp::Window* gw = IsMainWindowValid(win) ? win->gpuiWin : nullptr;
-    if (!gw || win->nativeCursor == NativeCursor::None) {
-        return false;
-    }
-    return (int)gw->cursor == win->canvasCursor && gw->cursor == gp::CursorKind::OpenHand;
-}
-
-void AppShellAfterNativeDrag(MainWindow* win) {
-    gp::Window* gw = IsMainWindowValid(win) ? win->gpuiWin : nullptr;
-    if (!gw || !gw->mouseDown) {
-        return;
-    }
-    gp::PlatformInput in =
-        gp::InputMouseUp(gp::MouseButton::Left, gw->mouseX, gw->mouseY, {}, gp::WindowCurrentClickCount(gw));
-    gp::WindowDispatchInput(gw, &in);
-    AppShellInvalidate(win);
-}
-
 static bool NotifShownNow(MainWindow* win, NotificationWnd* n);
 
 // every outline row, collapsed ones included: the native tree only inserts a
@@ -857,6 +945,10 @@ TempStr AppShellUiStateTemp(MainWindow* win) {
     bool dialogUp = dlgWin || DialogsAccelTable(win) != DialogAccels::All;
     out.Append(fmt(" popup=%d dialog=%d overlay=%d", IsTrackedPopupOpenInApp(gw->app) ? 1 : 0, dialogUp ? 1 : 0,
                    paletteWin || (view && view->overlayUp) ? 1 : 0));
+    // macOS has no IsIconic for a test to call
+    out.Append(fmt(" minimized=%d", gp::AppIsMinimized(gw) ? 1 : 0));
+    // what -for-testing kept from opening in a browser or Finder
+    out.Append(fmt(" launchesBlocked=%d", gExternalLaunchesBlocked));
     // the toast is drawn in the frame, so a test cannot find it as a child window
     int nNotif = 0;
     str::Builder notifs;
@@ -892,8 +984,14 @@ void AppShellActivateWindow(MainWindow* win) {
     }
 }
 
+#if !OS_DARWIN
+void AppShellRaiseAbove(MainWindow*) {}
+#endif
+
 void AppShellMinimizeWindow(MainWindow* win) {
     if (win && win->gpuiWin) {
+        // a window that isn't on screen yet can't be minimized
+        MaybeRevealStartupWindow(win, "minimize");
         gp::AppMinimize(win->gpuiWin);
     }
 }
@@ -906,6 +1004,14 @@ bool AppShellIsFrameFocused(MainWindow* win) {
     gp::FocusHandle focused = gp::WindowFocused(win->gpuiWin);
     return !focused.IsValid() || gp::FocusHandleIsFocused(win->gpuiWin, win->shell->frameFocus);
 }
+
+#if !OS_WIN
+// the OS's preferred languages, as BCP 47 tags ("zh-Hans-CN") or $LANG values
+void GetSystemPreferredLocales(StrVec& out) {
+    Str all = FromGpui(gp::PlatPreferredLocalesTemp());
+    Split(&out, all, StrL("\n"), true);
+}
+#endif
 
 void AppShellFocusFrame(MainWindow* win) {
     if (!win || !win->gpuiWin || !win->shell) {
@@ -944,18 +1050,18 @@ void AppShellSetFullScreen(MainWindow* win, bool fullScreen, bool) {
     // toggleFullScreen refuses a client-titlebar window and can close it.
     // Cover the monitor, and put the old frame back on the way out.
     if (fullScreen) {
-        Rect cur = ToolWinNativeFrame(gw);
+        Rect cur = FromGpui(gp::WindowFrameBounds(gw));
         if (!cur.IsEmpty()) {
             win->normalWindowRc = cur;
         }
-        Rect mon = ToolWinNativeMonitor(gw);
+        gp::ScreenBounds mon = gp::WindowDisplayBounds(gw);
         if (!mon.IsEmpty()) {
-            ToolWinNativeSetFrame(gw, mon, false);
+            gp::WindowSetFrameBounds(gw, mon);
         }
         return;
     }
     if (!win->normalWindowRc.IsEmpty()) {
-        ToolWinNativeSetFrame(gw, win->normalWindowRc, false);
+        gp::WindowSetFrameBounds(gw, ToGpuiScreen(win->normalWindowRc));
     }
 #else
     gp::WindowSetFullScreen(gw, fullScreen);
@@ -998,33 +1104,11 @@ Rect AppShellShiftToWorkArea(Rect rect, MainWindow*, bool) {
 
 #else // macOS, Linux
 
-// same rules as ShiftRectToWorkArea
-static Rect ShiftIntoWorkArea(Rect rect, Rect monitor, bool fully) {
-    if (monitor.IsEmpty()) {
-        return rect;
-    }
-    if (rect.y + rect.dy <= monitor.y || (fully && rect.y < monitor.y)) {
-        rect.Offset(0, monitor.y - rect.y);
-    } else if (rect.y >= monitor.y + monitor.dy || (fully && rect.y + rect.dy > monitor.y + monitor.dy)) {
-        rect.Offset(0, monitor.y - rect.y + monitor.dy - rect.dy);
-    }
-    if (rect.x + rect.dx <= monitor.x || (fully && rect.x < monitor.x)) {
-        rect.Offset(monitor.x - rect.x, 0);
-    } else if (rect.x >= monitor.x + monitor.dx || (fully && rect.x + rect.dx > monitor.x + monitor.dx)) {
-        rect.Offset(monitor.x - rect.x + monitor.dx - rect.dx, 0);
-    }
-    return rect;
-}
-
-static bool MainWindowTitled(gp::Window* gw) {
-    return gw && !gw->opts.borderless && !gw->opts.clientTitleBar;
-}
-
 Rect AppShellWindowScreenRect(MainWindow* win) {
     if (!win || !win->gpuiWin) {
         return {};
     }
-    Rect r = ToolWinNativeFrame(win->gpuiWin);
+    Rect r = FromGpui(gp::WindowFrameBounds(win->gpuiWin));
     return r.IsEmpty() ? win->frameRc : r;
 }
 
@@ -1032,7 +1116,7 @@ Rect AppShellCanvasScreenRect(MainWindow* win) {
     if (!win || !win->gpuiWin || win->canvasRc.IsEmpty()) {
         return {};
     }
-    Rect content = ToolWinNativeContentRect(win->gpuiWin);
+    Rect content = FromGpui(gp::WindowContentBounds(win->gpuiWin));
     if (content.IsEmpty()) {
         return {};
     }
@@ -1045,14 +1129,13 @@ bool AppShellPlaceWindow(MainWindow* win, Rect r, bool maximize) {
     if (!gw) {
         return false;
     }
-    bool titled = MainWindowTitled(gw);
     if (!r.IsEmpty()) {
-        ToolWinNativeSetFrame(gw, r, titled);
+        gp::WindowSetFrameBounds(gw, ToGpuiScreen(r));
     }
     if (maximize) {
-        Rect work = ToolWinNativeWorkArea(gw);
+        gp::ScreenBounds work = gp::WindowDisplayVisibleBounds(gw);
         if (!work.IsEmpty()) {
-            ToolWinNativeSetFrame(gw, work, titled);
+            gp::WindowSetFrameBounds(gw, work);
         }
         win->isMaximized = true;
         gw->maximized = true;
@@ -1061,15 +1144,17 @@ bool AppShellPlaceWindow(MainWindow* win, Rect r, bool maximize) {
 }
 
 Rect AppShellWorkArea(MainWindow* win) {
-    return ToolWinNativeWorkArea(win ? win->gpuiWin : nullptr);
+    return FromGpui(gp::WindowDisplayVisibleBounds(win ? win->gpuiWin : nullptr));
 }
 
 Rect AppShellMonitorRect(MainWindow* win) {
-    return ToolWinNativeMonitor(win ? win->gpuiWin : nullptr);
+    return FromGpui(gp::WindowDisplayBounds(win ? win->gpuiWin : nullptr));
 }
 
+// same rules as ShiftRectToWorkArea
 Rect AppShellShiftToWorkArea(Rect rect, MainWindow* win, bool fully) {
-    return ShiftIntoWorkArea(rect, AppShellWorkArea(win), fully);
+    gp::ScreenBounds area = gp::WindowDisplayVisibleBounds(win ? win->gpuiWin : nullptr);
+    return FromGpui(gp::ScreenBoundsShiftInto(ToGpuiScreen(rect), area, fully));
 }
 
 #endif // macOS, Linux
@@ -1087,8 +1172,64 @@ gp::App* AppShellGetApp() {
     return gApp;
 }
 
+// where the window's content (client area) starts on screen
+Point AppShellContentOrigin(MainWindow* win) {
+#if OS_WIN
+    POINT o{0, 0};
+    if (HWND hwnd = AppShellNativeHwnd(win)) {
+        ClientToScreen(hwnd, &o);
+    }
+    return Point(o.x, o.y);
+#else
+    Rect content = win && win->gpuiWin ? FromGpui(gp::WindowContentBounds(win->gpuiWin)) : Rect{};
+    if (content.IsEmpty()) {
+        content = AppShellWindowScreenRect(win);
+    }
+    return Point(content.x, content.y);
+#endif
+}
+
+// A rect in window dips as screen pixels, for tests. Off Windows tests use
+// gpui's window coordinates, so it comes back as is.
+Rect AppShellDipsToScreen(gp::Window* gw, float x, float y, float dx, float dy) {
+#if OS_WIN
+    HWND hwnd = gw ? (HWND)gp::PlatWindowHandle(gw) : nullptr;
+    float scale = hwnd ? (float)DpiGetForHwnd(hwnd) / 96.f : 1.f;
+    POINT p{(int)(x * scale), (int)(y * scale)};
+    if (hwnd) {
+        ClientToScreen(hwnd, &p);
+    }
+    return Rect{p.x, p.y, (int)(dx * scale), (int)(dy * scale)};
+#else
+    (void)gw;
+    return Rect{(int)x, (int)y, (int)dx, (int)dy};
+#endif
+}
+
+#if !OS_WIN
+static bool SystemUsesDarkMode() {
+    return gApp && gp::AppWindowAppearance(gApp) == gp::WindowAppearance::Dark;
+}
+
+static void OnWindowAppearanceChanged(gp::App*, gp::WindowAppearance) {
+    UpdateThemeAfterSystemColorChange();
+}
+#endif
+
+void AppShellSettingChanged() {
+    MenuCuesRefresh();
+}
+
 void AppShellSetApp(gp::App* app) {
     gApp = app;
+#if !OS_WIN
+    // orig's WM_SETTINGCHANGE "ImmersiveColorSet": Theme = System follows the
+    // system's light / dark mode. LoadSettings() resolved it before there was
+    // an app to ask.
+    ThemeSetSystemDarkModeQuery(SystemUsesDarkMode);
+    gp::AppOnWindowAppearanceChanged(app, OnWindowAppearanceChanged);
+    UpdateThemeAfterSystemColorChange();
+#endif
 }
 
 void AppShellCloseWindow(MainWindow* win) {
@@ -1123,7 +1264,7 @@ void AppShellReapClosedWindows() {
         }
         logf("AppShellReapClosedWindows: window 0x%p was closed\n", win);
         win->gpuiWin = nullptr;
-        CloseWindow(win, false, false);
+        CloseWindow(win, false);
     }
 }
 
@@ -1209,28 +1350,15 @@ bool AppShellPickFileAsync(MainWindow* win, Str title, Str filter, const Func1<S
 }
 
 // ng: the same open prompt with a caller-chosen title (a certificate, an
-// image); gpui's PathPrompt has no file-type filter
+// image)
 TempStr AppShellPromptForPathTemp(MainWindow* win, Str title, Str filter, Str initialPath) {
-    if (!win || !win->gpuiWin) {
+    // orig's GetOpenFileNameW on Windows has no title of its own
+    Str shown = NativeFileDlgEnabled() ? Str{} : (len(title) > 0 ? title : Tr("Open"));
+    StrVec paths;
+    if (!NativeOpenFileDlg(win, shown, filter, initialPath, false, &paths)) {
         return {};
     }
-#if OS_WIN
-    if (NativeFileDlgEnabled()) {
-        // orig's GetOpenFileNameW, which has no title of its own
-        StrVec paths;
-        if (!NativeOpenFileDlg(win, filter, initialPath, false, &paths)) {
-            return {};
-        }
-        return str::DupTemp(paths[0]);
-    }
-#endif
-    (void)filter;
-    (void)initialPath;
-    gp::PathPrompt prompt;
-    prompt.files = true;
-    prompt.title = ToGpui(len(title) > 0 ? title : Tr("Open"));
-    gp::TempStr path = gp::PromptForPathTemp(win->gpuiWin, prompt);
-    return str::DupTemp(FromGpui(path));
+    return str::DupTemp(paths[0]);
 }
 
 // a folder, with gpui's prompt (it has no initial folder)
@@ -1284,7 +1412,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE int sumatra_wasm_key_wanted(int vk, int ch, int 
     if (inTextField && ctrl && !alt && IsTextEditKey(vk)) {
         return 1;
     }
-    return WasmAcceleratorCmd((u16)vk, (u32)ch, ctrl != 0, shift != 0, alt != 0) != 0 ? 1 : 0;
+    return WasmAcceleratorCmd((u16)vk, (u32)ch, ctrl != 0, shift != 0, alt != 0, GetMarkupSelection(win)) != 0;
 }
 
 // the key the page took from the browser, delivered the way gpui delivers keys
@@ -1327,7 +1455,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void sumatra_wasm_fullscreen_left() {
 extern "C" EMSCRIPTEN_KEEPALIVE const char* sumatra_wasm_build_info() {
     static char* info = nullptr;
     if (!info) {
-        info = str::Dup(fmt("%s %s", currentVersion, gitCommidId)).s;
+        info = str::Dup(fmt("%s %s", currentVersion, gitCommitId)).s;
     }
     return info;
 }
@@ -1379,7 +1507,9 @@ extern "C" EMSCRIPTEN_KEEPALIVE int sumatra_wasm_has_unsaved() {
 // the browser's file input answers on a later event-loop turn, so the document
 // is loaded from the callback and the prompt itself has nothing to return
 static void OnWasmFilePicked(MainWindow* win, Str path) {
-    LoadDocument(win, path);
+    if (IsMainWindowValidAndNotClosing(win)) {
+        LoadDocument(win, path);
+    }
 }
 #endif
 
@@ -1400,16 +1530,14 @@ TempStr AppShellPromptForFileTemp(MainWindow* win) {
 #endif
 }
 
-// ng: gpui's prompt answers one path (see "gpui gaps"); Windows' own dialog
-// has orig's OFN_ALLOWMULTISELECT
+// orig's OFN_ALLOWMULTISELECT. ng: the browser's picker answers one path
 bool AppShellPromptForFiles(MainWindow* win, Str filter, StrVec* pathsOut) {
     if (!win || !win->gpuiWin) {
         return false;
     }
-#if OS_WIN
-    if (NativeFileDlgEnabled()) {
-        return NativeOpenFileDlg(win, filter, {}, true, pathsOut);
-    }
+#if !OS_WASM
+    Str title = NativeFileDlgEnabled() ? Str{} : Tr("Open");
+    return NativeOpenFileDlg(win, title, filter, {}, true, pathsOut);
 #endif
     (void)filter;
     TempStr path = AppShellPromptForFileTemp(win);
@@ -1422,7 +1550,14 @@ bool AppShellPromptForFiles(MainWindow* win, Str filter, StrVec* pathsOut) {
 
 // --- key bindings -----------------------------------------------------------
 
+static void OnCmdOutsideShell(gp::Window* gw, gp::ActionEvent* ev);
+
 static void BindKeys() {
+    static bool cmdFallbackSet = false;
+    if (!cmdFallbackSet) {
+        gp::AppOnAction(ActSumatraCmd(), OnCmdOutsideShell);
+        cmdFallbackSet = true;
+    }
     int n = 0;
     const AccelStroke* strokes = GetAcceleratorStrokes(n);
     auto* bindings = AllocArrayTemp<gp::KeyBinding>(n);
@@ -1435,7 +1570,7 @@ static void BindKeys() {
         }
         gp::KeyBinding& b = bindings[nBind++];
         b.stroke = strokes[i].stroke.s;
-        b.action = ActSumatraCmd();
+        b.action = strokes[i].markup == MarkupSelection::None ? ActSumatraCmd() : ActMarkupShortcut();
         b.context = kShellKeyContext;
         b.arg = (intptr_t)strokes[i].cmd;
     }
@@ -1525,31 +1660,49 @@ static void InstallNativeMenu(MainWindow* win) {
     gp::MenuDef* defs = AllocArrayTemp<gp::MenuDef>(nTop + 2);
     int n = 0;
 
-    gp::MenuRow* appRows = AllocArrayTemp<gp::MenuRow>(4);
-    appRows[0].label = ToGpui(ParseMenuAccelTextTemp(Tr("&About")).display);
-    appRows[0].action = ActSumatraCmd();
-    appRows[0].arg = CmdHelpAbout;
-    appRows[1].label = ToGpui(ParseMenuAccelTextTemp(Tr("&Settings...")).display);
-    appRows[1].action = ActSumatraCmd();
-    appRows[1].arg = CmdOptions;
-    appRows[2].separator = true;
-    appRows[3].label = ToGpui(Tr("Quit"));
-    appRows[3].action = ActSumatraCmd();
-    appRows[3].arg = CmdExit;
-    appRows[3].stroke = "cmd-q";
+    // the layout every Mac application's menu has; the role rows are AppKit's
+    auto cmdRow = [](gp::MenuRow& row, Str title, int cmdId) {
+        row.label = ToGpui(ParseMenuAccelTextTemp(title).display);
+        row.action = ActSumatraCmd();
+        row.arg = cmdId;
+    };
+    constexpr int kAppRows = 11;
+    gp::MenuRow* appRows = AllocArrayTemp<gp::MenuRow>(kAppRows);
+    // the application menu names the application: About SumatraPDF, Quit SumatraPDF
+    cmdRow(appRows[0], Tr("About SumatraPDF"), CmdHelpAbout);
+    appRows[1].separator = true;
+    cmdRow(appRows[2], Tr("&Settings..."), CmdOptions);
+    appRows[3].separator = true;
+    appRows[4].role = gp::MenuRole::Services;
+    appRows[5].separator = true;
+    appRows[6].role = gp::MenuRole::Hide;
+    appRows[7].role = gp::MenuRole::HideOthers;
+    appRows[8].role = gp::MenuRole::ShowAll;
+    appRows[9].separator = true;
+    cmdRow(appRows[10], Tr("Quit SumatraPDF"), CmdExit);
+    appRows[10].stroke = "cmd-q";
     defs[n].name = GStrL("SumatraPDF");
     defs[n].items = appRows;
-    defs[n].n = 4;
+    defs[n].n = kAppRows;
     n++;
 
+    // AppKit lists the open windows after these
+    constexpr int kWindowRows = 4;
+    gp::MenuRow* windowRows = AllocArrayTemp<gp::MenuRow>(kWindowRows);
+    windowRows[0].role = gp::MenuRole::Minimize;
+    windowRows[1].role = gp::MenuRole::Zoom;
+    windowRows[2].separator = true;
+    windowRows[3].role = gp::MenuRole::BringAllToFront;
     gp::MenuDef windowDef = {};
     windowDef.name = GStrL("Window");
+    windowDef.items = windowRows;
+    windowDef.n = kWindowRows;
     bool windowPlaced = false;
     for (const MenuItemModel& it : win->menu->items) {
         if (!it.submenu) {
             continue;
         }
-        if (!windowPlaced && MenuContainsCmd(it.submenu, CmdHelpAbout)) {
+        if (!windowPlaced && MenuContainsCmd(it.submenu, CmdHelpOpenManual)) {
             defs[n++] = windowDef;
             windowPlaced = true;
         }
@@ -1564,6 +1717,8 @@ static void InstallNativeMenu(MainWindow* win) {
     if (!windowPlaced) {
         defs[n++] = windowDef;
     }
+    // View has ng's own Fullscreen
+    gp::AppSetOsFullScreenMenuItem(false);
     gp::AppSetMenus(gApp, defs, n);
 }
 
@@ -1615,8 +1770,12 @@ static void SetMenuRowCue(gp::Ctx* cx, gpc::PopupMenu* menu, gp::Str label, cons
     menu->items[menu->items.len - 1].element = MenuCueLabel(cx, label, at, fg);
 }
 
-static gpc::PopupMenu* BuildPopup(gp::Ctx* cx, MenuModel* model, Str id, bool cues) {
+// one MenuModel level as a popup, for the menu bar and the caption's menu button
+gpc::PopupMenu* AppShellMenuPopup(gp::Ctx* cx, MenuModel* model, Str id, bool cues) {
     gpc::PopupMenu* menu = gpc::PopupMenu::New(cx, GpuiDup(cx->a, id))->MinW(220);
+    if (!model) {
+        return menu;
+    }
     int i = -1;
     for (const MenuItemModel& it : model->items) {
         i++;
@@ -1628,7 +1787,7 @@ static gpc::PopupMenu* BuildPopup(gp::Ctx* cx, MenuModel* model, Str id, bool cu
         gp::Str label = GpuiDup(cx->a, at.display);
         if (it.submenu) {
             TempStr subId = fmt("%s-%d", id, i);
-            menu->Submenu(label, BuildPopup(cx, it.submenu, subId, cues));
+            menu->Submenu(label, AppShellMenuPopup(cx, it.submenu, subId, cues));
             menu->Disabled(it.disabled);
         } else {
             menu->MenuWithAction(label, ActSumatraCmd(), (intptr_t)it.cmdId);
@@ -1674,6 +1833,7 @@ static void UnderlineMenuBarTitle(gp::Ctx* cx, gp::El* bar, int barIdx, gp::Str 
 // matched here (orig lets win32 open the menu and underline the letter)
 static bool MenuBarOnAltKey(ShellView* self, gp::Ctx* cx, u16 vk) {
     MainWindow* win = self->win;
+    RebuildMenuIfDirty(win);
     // the macOS menu bar is the system's; it has no Alt access keys
     if (gp::AppHasMenuBar() || !win->menu) {
         return false;
@@ -1721,6 +1881,7 @@ static int MenuBarTitleCount(MainWindow* win) {
 // its first title, with no menu open
 static void MenuBarArm(ShellView* self, gp::Ctx* cx) {
     MainWindow* win = self->win;
+    RebuildMenuIfDirty(win);
     if (gp::AppHasMenuBar() || !win->menu || MenuBarTitleCount(win) == 0) {
         return;
     }
@@ -1872,6 +2033,10 @@ static gp::El* BuildMenuBar(ShellView* self, gp::Ctx* cx) {
         self->menuCues = false;
     }
     bool cues = self->menuCues || MenuCuesAlways();
+    // an open menu shows what the last command changed, even mid-burst
+    if (menuOpen) {
+        RebuildMenuIfDirty(win);
+    }
 
     struct BarTitle {
         gp::Str label;
@@ -1893,7 +2058,12 @@ static gp::El* BuildMenuBar(ShellView* self, gp::Ctx* cx) {
         MenuAccelText at = ParseMenuAccelTextTemp(it.title);
         gp::Str label = GpuiDup(cx->a, at.display);
         titles[nTitles++] = {label, at};
-        gpc::PopupMenu* popup = BuildPopup(cx, it.submenu, id, cues);
+        // the Read Aloud menu lists the voices once it is open
+        bool isOpen = state && state->selected == barIdx;
+        if (isOpen && MenuContainsCmd(it.submenu, CmdTtsMenuReadCurrentPage) && ReadAloudLoadVoices()) {
+            RebuildReadAloudMenu(win, it.submenu);
+        }
+        gpc::PopupMenu* popup = AppShellMenuPopup(cx, it.submenu, id, cues);
         if (state && state->selected == barIdx && self->menuPopupIdx < 0) {
             gp::PopupMenuState* popupState = popup->state.Get(cx);
             if (popupState) {
@@ -1945,8 +2115,43 @@ static BrowserView* UpdateBrowserViews(MainWindow* win, bool overlayUp) {
     return curr;
 }
 
+// the error page is built every frame; check the disk once per failed tab
+static bool FailedTabFileExists(WindowTab* tab) {
+    static WindowTab* lastTab = nullptr;
+    static const char* lastPath = nullptr;
+    static bool lastExists = false;
+    if (tab != lastTab || tab->filePath.s != lastPath) {
+        lastTab = tab;
+        lastPath = tab->filePath.s;
+        lastExists = file::Exists(tab->filePath);
+    }
+    return lastExists;
+}
+
 // a fixed-page document draws through DocCanvas, the Home tab through
 // HomePage, a CHM or markdown document through the browser view
+// the popup menus open in the frame (tab, toolbar and context menus, a menu
+// bar drop-down), in frame client pixels. A popup not laid out yet asks for
+// another frame.
+static void PopupMenuRects(ShellView* self, gp::Ctx* cx, Vec<Rect>& out) {
+    Vec<gp::Bounds> bounds;
+    TrackedPopupBounds(cx, bounds);
+    auto* mb = (gpc::AppMenuBarState*)gp::EntityGet(cx->app, self->menuBarState.id);
+    if (mb && mb->selected >= 0 && self->menuPopupIdx >= 0) {
+        AppendPopupMenuBounds(cx, self->menuPopupState.Get(cx), bounds);
+    }
+    float k = gp::WindowScaleFactor(cx->win);
+    for (const gp::Bounds& b : bounds) {
+        if (b.w <= 0 || b.h <= 0) {
+            AppShellInvalidate(self->win);
+            continue;
+        }
+        int x = (int)floorf(b.x * k);
+        int y = (int)floorf(b.y * k);
+        VecAppend(out, Rect(x, y, (int)ceilf((b.x + b.w) * k) - x, (int)ceilf((b.y + b.h) * k) - y));
+    }
+}
+
 static gp::El* BuildCanvas(ShellView* self, gp::Ctx* cx, bool overlayUp) {
     MainWindow* win = self->win;
     const gp::Theme& th = gp::ThemeNow(cx->app);
@@ -1970,6 +2175,9 @@ static gp::El* BuildCanvas(ShellView* self, gp::Ctx* cx, bool overlayUp) {
         if (win->captionOverlayShown && ShowCaption(win) && !gSettings->showCaption) {
             clipTop = std::max(0, CaptionDy(win, win->isMenuBarVisible, TabsAreVisible(win)) - win->canvasRc.y);
         }
+        Vec<Rect> holes;
+        PopupMenuRects(self, cx, holes);
+        BrowserViewSetHoles(browser, holes);
         box->Child(BrowserViewBuild(browser, cx, clipTop));
         return box;
     }
@@ -1986,7 +2194,7 @@ static gp::El* BuildCanvas(ShellView* self, gp::Ctx* cx, bool overlayUp) {
                 canvas->Child(gp::TextEl(cx->a, GpuiDup(cx->a, reason))->Font(16)->Fg(th.foreground));
             }
             // looking at the bytes can tell why; not when the file is gone
-            if (file::Exists(tab->filePath) && CanAccessDisk()) {
+            if (FailedTabFileExists(tab) && CanAccessDisk()) {
                 canvas->Child(gp::TextEl(cx->a, GpuiDup(cx->a, Tr("Open in hex view")))
                                   ->Font(16)
                                   ->Fg(ToGpui(ThemeWindowLinkColor()))
@@ -1995,6 +2203,12 @@ static gp::El* BuildCanvas(ShellView* self, gp::Ctx* cx, bool overlayUp) {
                                   ->PathClick(GStrL("load-error-hex"))
                                   ->OnClick(gp::ListenTo(ShellViewOf(win), &ShellView::OnOpenInHexView)));
             }
+            return canvas;
+        }
+        // a lazy tab loading in the background, as orig's canvas says
+        if (tab && tab->loadState == WindowTab::LoadState::Loading && len(tab->filePath) > 0) {
+            TempStr msg = LoadingMessageTemp(tab);
+            canvas->Child(gp::TextEl(cx->a, GpuiDup(cx->a, msg))->Font(16)->Fg(th.foreground));
             return canvas;
         }
         canvas->Child(gp::TextEl(cx->a, GStrL("SumatraPDF is a PDF reader"))->Font(16)->Fg(th.mutedFg));
@@ -2107,6 +2321,10 @@ static gp::El* BuildBody(ShellView* self, gp::Ctx* cx, bool overlayUp) {
         win->sidebarOverlayShown = false;
     }
     gp::El* aiChat = overlayUp ? nullptr : AIChatPanelBuild(win, cx);
+    // its web view would cover the dialog / palette, as UpdateBrowserViews() says
+    if (overlayUp) {
+        AIChatPanelHideView(win);
+    }
     // orig docks the folder picker's window beside the frame; here it is the
     // frame's last column
     gp::El* navFiles = NavFilesUIBuild(win, cx);
@@ -2161,11 +2379,18 @@ static gp::El* BuildBody(ShellView* self, gp::Ctx* cx, bool overlayUp) {
 // canvas it belongs to, with orig's five NotifCorner anchors, its close box
 // and the tip markup ([text](CmdFoo), **bold**, (Kbd/..)) as real spans.
 
-constexpr int kNotifPadX = 10;
-constexpr int kNotifPadY = 6;
+// orig's NotificationWnd::BuildTree padding and kCloseLeftMargin - padding
+constexpr int kNotifPadX = 12;
+constexpr int kNotifPadY = 8;
 // orig's kTopLeftMargin
 constexpr int kNotifTopLeftMargin = 8;
-constexpr int kNotifCloseGap = 8;
+constexpr int kNotifCloseGap = 4;
+// orig's kProgressDy
+constexpr int kNotifProgressDy = 5;
+// orig's kPadding between stacked notifications
+constexpr int kNotifStackGap = 6;
+// orig's VirtCloseButton x (kColCloseXDef)
+constexpr Color kNotifCloseCol = MkRgb(0xa0, 0xa0, 0xa0);
 constexpr int kNotifCloseDx = 16;
 
 static bool NotifShownNow(MainWindow* win, NotificationWnd* n);
@@ -2190,8 +2415,8 @@ static bool NotifShownNow(MainWindow* win, NotificationWnd* n) {
 // close box stays reachable even for a very long message (issue #2916)
 static float NotifMaxTextDx(MainWindow* win) {
     int dx = win->canvasRc.dx - 2 * DpiScale(kNotifTopLeftMargin);
-    // the card's border, its padding and the close box after the text
-    dx -= 2 + 2 * kNotifPadX + kNotifCloseGap + kNotifCloseDx;
+    // the card's padding and the close box after the text
+    dx -= 2 * kNotifPadX + kNotifCloseGap + kNotifCloseDx;
     return dx > 0 ? (float)dx : (float)(1 << 20);
 }
 
@@ -2238,12 +2463,7 @@ static gp::El* BuildNotifCard(gp::Ctx* cx, NotificationWnd* n) {
     Color colText = n->warning ? ThemeNotificationsHighlightTextColor() : ThemeNotificationsTextColor();
     Color colLink = n->warning ? ThemeNotificationsHighlightLinkColor() : ThemeWindowLinkColor();
     bool isBar = n->corner == NotifCorner::BottomBar;
-    gp::El* card = gp::Div(cx->a)
-                       ->FlexCol()
-                       ->PadX((float)kNotifPadX)
-                       ->PadY((float)kNotifPadY)
-                       ->Bg(ToGpui(colBg))
-                       ->Border(1, ToGpui(ThemeWindowTextColor()));
+    gp::El* card = gp::Div(cx->a)->FlexCol()->PadX((float)kNotifPadX)->PadY((float)kNotifPadY)->Bg(ToGpui(colBg));
     gp::El* row = gp::Div(cx->a)->FlexRow()->ItemsCenter()->Gap((float)kNotifCloseGap);
     if (isBar) {
         card->W(gp::kFill);
@@ -2251,16 +2471,18 @@ static gp::El* BuildNotifCard(gp::Ctx* cx, NotificationWnd* n) {
     }
     row->Child(BuildNotifSpans(cx, n, colText, colLink));
     row->Child(gp::TextEl(cx->a, GStrL("\xc3\x97"))
-                   ->Font(14)
-                   ->Fg(ToGpui(colText))
+                   ->Font(18)
+                   ->Fg(ToGpui(kNotifCloseCol))
                    ->Cursor(gp::CursorKind::Pointer)
                    ->PathClick(GpuiDup(cx->a, fmt("notif-%d-close", (int)n->key)))
                    ->OnClick(gp::ListenTo(ShellViewOf(n->win), &ShellView::OnNotifClose, (intptr_t)n->key)));
     card->Child(row);
+    // flat: a light track with the done part in the progress color over it
     if (n->progressPerc >= 0) {
-        gp::Rgba col = ToGpui(ThemeNotificationsProgressColor());
-        gp::El* progress = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->H(5)->Border(1, col);
-        progress->Child(gp::Div(cx->a)->WFrac((float)n->progressPerc / 100.f)->H(gp::kFill)->Bg(col));
+        float frac = (float)std::clamp(n->progressPerc, 0, 100) / 100.f;
+        gp::El* progress = gp::Div(cx->a)->FlexRow()->W(gp::kFill)->H((float)kNotifProgressDy);
+        progress->Bg(ToGpui(ThemeNotificationsProgressTrackColor(colBg)));
+        progress->Child(gp::Div(cx->a)->WFrac(frac)->H(gp::kFill)->Bg(ToGpui(ThemeNotificationsProgressColor())));
         card->Gap((float)kNotifPadY)->Child(progress);
     }
     return card;
@@ -2280,16 +2502,17 @@ static void BuildNotifications(MainWindow* win, gp::Ctx* cx, gp::El* parent) {
         if (!stacks[ci]) {
             bool atRight = n->corner == NotifCorner::TopRight || n->corner == NotifCorner::BottomRight;
             bool atBottom = n->corner != NotifCorner::TopLeft && n->corner != NotifCorner::TopRight;
-            gp::El* st = gp::Div(cx->a)->FlexCol()->Gap(4)->Absolute();
+            gp::El* st = gp::Div(cx->a)->FlexCol()->Gap((float)kNotifStackGap)->Absolute();
             if (n->corner == NotifCorner::BottomBar) {
                 st->Left(0)->Right(0)->Bottom(0);
             } else {
                 float mx = (float)DpiScale(n->xMargin);
                 float my = (float)DpiScale(n->yMargin);
+                // each card as wide as its own message, as orig sizes each window
                 if (atRight) {
                     st->Right(mx)->ItemsEnd();
                 } else {
-                    st->Left(mx);
+                    st->Left(mx)->ItemsStart();
                 }
                 if (atBottom) {
                     st->Bottom(my);
@@ -2408,49 +2631,95 @@ void ShellView::OnExternalDrop(ShellView* self, gp::Ctx*, const gp::DropEvent* e
     if (!self || !self->win || !ev) {
         return;
     }
-    Str all = FromGpui(ev->externalPaths);
-    if (len(all) <= 0) {
-        return;
-    }
-
     constexpr int kMaxDropped = 64;
     Str paths[kMaxDropped];
-    int n = 0;
-    int i = 0;
-    while (i < len(all) && n < kMaxDropped) {
-        int start = i;
-        while (i < len(all) && all.s[i] != '\n' && all.s[i] != '\r') {
-            i++;
-        }
-        int lineLen = i - start;
-        while (lineLen > 0 && (all.s[start] == ' ' || all.s[start] == '\t')) {
-            start++;
-            lineLen--;
-        }
-        if (lineLen > 0) {
-            paths[n++] = Str(all.s + start, lineLen);
-        }
-        if (i < len(all) && all.s[i] == '\r') {
-            i++;
-        }
-        if (i < len(all) && all.s[i] == '\n') {
-            i++;
-        }
+    int n = SplitDroppedPaths(FromGpui(ev->externalPaths), paths, kMaxDropped);
+    if (n <= 0) {
+        return;
     }
     AppShellAcceptDrop(self->win, ev->x, ev->y, paths, n, FileDropPhase::Drop);
 }
 
+// The text edit a command means when a text field has focus, or None.
+static gp::InputAction EditActionOf(int cmdId) {
+    switch (cmdId) {
+        case CmdSelectAll:
+            return gp::InputAction::SelectAll;
+        case CmdCopySelection:
+            return gp::InputAction::Copy;
+        case CmdCutAnnotation:
+            return gp::InputAction::Cut;
+        case CmdPasteClipboardImage:
+            return gp::InputAction::Paste;
+        case CmdUndo:
+            return gp::InputAction::Undo;
+        case CmdRedo:
+            return gp::InputAction::Redo;
+    }
+    return gp::InputAction::None;
+}
+
+// A menu bar row takes its shortcut before a text field sees it: ⌘A in the
+// command palette must select the typed text, not the document.
+static bool SendEditToInput(gp::App* app, gp::Window* gw, int cmdId) {
+    gp::InputAction action = EditActionOf(cmdId);
+    gp::InputState* input = gw ? gw->input : nullptr;
+    if (action == gp::InputAction::None || !input || !input->focused) {
+        return false;
+    }
+    gp::InputPerform(input, app, gw, action, false);
+    return true;
+}
+
+// The main window a palette or tool window belongs to.
+static MainWindow* OwnerMainWindow(gp::Window* gw) {
+    for (; gw; gw = gw->opts.parent) {
+        for (MainWindow* win : gWindows) {
+            if (win && win->gpuiWin == gw) {
+                return win;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// A menu bar row chosen while a window without a shell (the command palette,
+// a tool window) is in front: its text field takes the edit commands, the
+// main window it belongs to the rest.
+static void OnCmdOutsideShell(gp::Window* gw, gp::ActionEvent* ev) {
+    int cmdId = (int)ev->arg;
+    if (SendEditToInput(gw->app, gw, cmdId)) {
+        gp::AppInvalidate(gw);
+        return;
+    }
+    MainWindow* win = OwnerMainWindow(gw);
+    if (!win || !IsMainWindowValidAndNotClosing(win)) {
+        ev->propagate = true;
+        return;
+    }
+    ExecuteCmd(win, cmdId);
+    AppShellInvalidate(win);
+}
+
 void ShellView::OnCmd(ShellView* self, gp::Ctx* cx, const gp::ActionEvent* ev) {
-    if (gChordKey && !gCmdSuppressed) {
+    int cmd = (int)ev->arg;
+    if (ev->action == ActMarkupShortcut()) {
+        cmd = ResolveMarkupShortcut(cmd, GetMarkupSelection(self->win));
+    }
+    if (gChordKey && !gCmdSuppressed && cmd) {
         gIgnoreRepeatKey = gChordKey;
     }
     gChordKey = 0;
-    if (gCmdSuppressed) {
+    if (gCmdSuppressed || !cmd) {
         gCmdSuppressed = false;
         const_cast<gp::ActionEvent*>(ev)->propagate = true;
         return;
     }
-    ExecuteCmd(self->win, (int)ev->arg);
+    if (SendEditToInput(cx->app, cx->win, cmd)) {
+        gp::Notify(cx);
+        return;
+    }
+    ExecuteCmd(self->win, cmd);
     gp::Notify(cx);
 }
 
@@ -2572,6 +2841,7 @@ void ShellView::OnMouseDown(ShellView* self, gp::Ctx* cx, const gp::MouseDownEve
             bool isBack = ev->button == gp::MouseButton::NavigateBack;
             const gp::Modifiers& m = ev->modifiers;
             int cmd = AcceleratorCmd(isBack ? VK_XBUTTON1 : VK_XBUTTON2, m.control, m.shift, m.alt, m.platform);
+            cmd = ResolveMarkupShortcut(cmd, GetMarkupSelection(self->win));
             if (!cmd) {
                 cmd = isBack ? CmdNavigateBack : CmdNavigateForward;
             }
@@ -2644,7 +2914,8 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
         self->menuKey = 0;
     }
     bool editFocused = IsTextFieldFocused(cx);
-    gCmdSuppressed = editFocused && SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform) == 0;
+    gCmdSuppressed = editFocused && SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform,
+                                                       GetMarkupSelection(win)) == 0;
     // orig's dialogs are windows of their own with no accelerator table, so
     // no shortcut reaches the document while one is up. Properties keeps the
     // edit table only in its own window: Home and End on the frame still
@@ -2734,7 +3005,8 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
     if (navRes == NavKeyResult::Typed) {
         // its filter box has the focus now: the character goes there and the
         // key must not also run a command
-        gCmdSuppressed = SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform) == 0;
+        gCmdSuppressed =
+            SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform, GetMarkupSelection(win)) == 0;
         gp::Notify(cx);
         return;
     }
@@ -2872,7 +3144,7 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
     // orig's FrameOnKeydown / FrameOnChar: a black or white presentation screen
     // swallows a key that is not an accelerator and goes back to the slide
     if (win->InBlankPresentation()) {
-        if (SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform) == 0) {
+        if (SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform, GetMarkupSelection(win)) == 0) {
             if (ev->vk == VK_ESCAPE || (ev->vk == 0 && ev->ch != 0)) {
                 win->ChangePresentationMode(WindowMode::Presentation);
             }
@@ -2883,8 +3155,9 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
     }
     // orig translates accelerators before its Esc handling, so a Shift + Esc
     // shortcut (e.g. CmdMinimizeWindow, #6491) runs instead
-    bool escShortcut = (ev->shift || ev->ctrl || ev->alt) &&
-                       SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform) != 0;
+    bool escShortcut =
+        (ev->shift || ev->ctrl || ev->alt) &&
+        SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform, GetMarkupSelection(win)) != 0;
     if (ev->vk == VK_ESCAPE && !escShortcut) {
         if (IsFormFieldEditActive()) {
             CommitFormFieldEdit(false);
@@ -2900,11 +3173,18 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
             // the page box gave the focus back
         } else if (DialogsOnEscape(win)) {
             // the topmost dialog is gone now
+        } else if (win->IsCurrentTabAbout() && HomePageClearSelection(win)) {
+            // Home's selected file group is cleared
         } else if (ReadingAutoScrollIsOn(win)) {
             // orig's PreTranslate: these two take Esc before the frame does
             ReadingAutoScrollStop(win);
         } else if (ReadingBarIsOn(win)) {
             ReadingBarHide(win);
+        } else if (win->measurementToolbar) {
+            // the first Esc drops the measurement being clicked, the next closes the tool
+            if (!MeasurementCancel(win)) {
+                CloseMeasurement(win);
+            }
         } else if (IsFindEditFocused(win)) {
             // orig's FindBarWnd::OnKeyDown: Esc goes to the focused window
             HideFindBar(win);
@@ -3062,7 +3342,7 @@ void ShellView::OnKeyDown(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) 
     // key event of its own, without a virtual key
     if (ev->vk == 0 && ev->ch != 0) {
         // orig's TranslateAccelerator on WM_CHAR: '.', the palette prefixes
-        int cmd = frameKeys && !IsTextFieldFocused(cx) ? AsciiAcceleratorCmd(ev->ch) : 0;
+        int cmd = frameKeys && !IsTextFieldFocused(cx) ? AsciiAcceleratorCmd(ev->ch, GetMarkupSelection(win)) : 0;
         if (cmd != 0) {
             ExecuteCmd(win, cmd);
             mut->propagate = false;
@@ -3142,23 +3422,18 @@ void ShellView::OnKeyUp(ShellView* self, gp::Ctx* cx, const gp::KeyEvent* ev) {
     }
 }
 
-// drains the ui task queue, runs middle-button auto-scroll and repaints while
-// a page is still rendering
-#if OS_DARWIN || OS_WASM
-// The framebuffer is a scaled copy of the logical canvas. Tiles have to be
-// rendered at that scale or the page is stretched.
+// Document geometry is in DIPs. Rasterize tiles at the framebuffer scale.
 static void ApplyRenderScale(MainWindow* win) {
     DisplayModel* dm = win->AsFixed();
     if (!dm) {
         return;
     }
-    float scale = AppShellRenderScale(win->gpuiWin);
+    float scale = gp::WindowScaleFactor(win->gpuiWin);
     if (!(scale > 0)) {
         scale = 1;
     }
     dm->renderScale = scale;
 }
-#endif
 
 // A page that is still painting, a wheel animation, a drag-scroll and a
 // running reading auto-scroll need a frame cadence. Everything else the
@@ -3194,8 +3469,48 @@ static void ShellApplyTickPace(ShellView* self, gp::Window* gw, int ms) {
     self->tickTimer = gp::WindowSetInterval(gw, ms, gp::ListenTo(ShellViewOf(self->win), &ShellView::OnTick));
 }
 
+// how long commands must pause before the menu is rebuilt
+constexpr int kMenuRebuildDelayMs = 150;
+
+// (re)starts the countdown: a burst of commands rebuilds once, after it ends
+void AppShellScheduleMenuRebuild(MainWindow* win) {
+    ShellView* self = nullptr;
+    if (win && win->gpuiWin && win->shell) {
+        self = (ShellView*)gp::EntityGet(win->gpuiWin->app, win->shell->view.id);
+    }
+    if (!self) {
+        RebuildMenuIfDirty(win);
+        return;
+    }
+    if (self->menuRebuildTimer) {
+        gp::WindowCancelTimer(win->gpuiWin, self->menuRebuildTimer);
+    }
+    gp::Listener l = gp::ListenTo(ShellViewOf(win), &ShellView::OnMenuRebuildDue);
+    self->menuRebuildTimer = gp::WindowSetTimeout(win->gpuiWin, kMenuRebuildDelayMs, l);
+}
+
+void ShellView::OnMenuRebuildDue(ShellView* self, gp::Ctx*, const gp::TickEvent*) {
+    self->menuRebuildTimer = 0;
+    MainWindow* win = self->win;
+    if (!IsMainWindowValidAndNotClosing(win) || !win->menuDirty) {
+        return;
+    }
+    RebuildMenuBar(win);
+    AppShellInvalidate(win);
+}
+
+void ShellView::OnRevealCheck(ShellView* self, gp::Ctx*, const gp::TickEvent*) {
+    if (IsMainWindowValidAndNotClosing(self->win)) {
+        MaybeRevealStartupWindow(self->win);
+    }
+}
+
 void ShellView::OnRearmTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent*) {
     self->tickRearmPosted = false;
+    // gp::AppFree() runs a re-arm posted before GpuiMain deleted the windows
+    if (!IsMainWindowValidAndNotClosing(self->win)) {
+        return;
+    }
     ShellApplyTickPace(self, cx->win, self->tickWanted);
 }
 
@@ -3211,6 +3526,52 @@ void AppShellRequestFastTick(MainWindow* win) {
     ShellApplyTickPace(self, win->gpuiWin, kShellTickFastMs);
 }
 
+// orig's LoadingMessageTimerProc: repaint as the loading message's seconds change
+static void LoadingMessageTick(ShellView* self) {
+    WindowTab* tab = self->win->CurrentTab();
+    if (!tab || tab->loadState != WindowTab::LoadState::Loading || tab->loadStartedAt == 0) {
+        self->loadingSecsShown = 0;
+        return;
+    }
+    u64 secs = (GetTickCount64() - tab->loadStartedAt) / 1000;
+    if (secs == self->loadingSecsShown) {
+        return;
+    }
+    self->loadingSecsShown = secs;
+    AppShellInvalidate(self->win);
+}
+
+// orig pauses auto-scroll from WM_SIZE. The tick watches for a minimize where
+// gpui reports none; macOS reports it (OnWindowBounds), as a minimized
+// window's timers run a second or more late
+static void CheckMinimized(MainWindow* win) {
+    bool minimized = gp::AppIsMinimized(win->gpuiWin);
+    if (minimized != win->wasMinimized) {
+        win->wasMinimized = minimized;
+        ReadingAutoScrollOnMinimize(win, minimized);
+    }
+}
+
+// orig's HomePageOnWindowActivate: a stale SumatraPDF Web list is fetched again
+void AppShellNoteActivation(MainWindow* win, bool active) {
+    if (active && IsMainWindowValidAndNotClosing(win) && win->IsCurrentTabAbout()) {
+        ServerFilesEnsureListed();
+    }
+}
+
+static void OnWindowActivation(void* data, gp::Window*, bool active) {
+    AppShellNoteActivation((MainWindow*)data, active);
+}
+
+static void OnWindowBounds(void* data, gp::Window*, gp::WindowBoundsEvent ev) {
+    auto* win = (MainWindow*)data;
+    if (ev == gp::WindowBoundsEvent::MinimizedChanged && IsMainWindowValidAndNotClosing(win)) {
+        CheckMinimized(win);
+    }
+}
+
+// drains the ui task queue, runs middle-button auto-scroll and repaints while
+// a page is still rendering
 void ShellView::OnTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent* ev) {
     uitask::DrainQueue();
     AppShellReapClosedWindows();
@@ -3219,9 +3580,8 @@ void ShellView::OnTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent* ev) {
     if (!IsMainWindowValidAndNotClosing(win)) {
         return;
     }
-#if OS_DARWIN || OS_WASM
+    MaybeRevealStartupWindow(win);
     ApplyRenderScale(win);
-#endif
     // ng: gpui reports the interval asked for, not the time that passed; a
     // WM_TIMER comes about every 27 ms for a 16 ms interval and slower still
     // in a background window, so timeouts are counted in real time
@@ -3261,13 +3621,9 @@ void ShellView::OnTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent* ev) {
             gp::Notify(cx);
         }
     }
-    // orig pauses auto-scroll from WM_SIZE; ng has no minimize event, so watch for one
-    bool minimized = gp::AppIsMinimized(win->gpuiWin);
-    if (minimized != win->wasMinimized) {
-        win->wasMinimized = minimized;
-        ReadingAutoScrollOnMinimize(win, minimized);
-    }
+    CheckMinimized(win);
     ToolbarTick(win, ms);
+    LoadingMessageTick(self);
     AutoReloadTick(win, ms);
     DocCanvasAutoScrollTick(win, ms);
     CanvasTickPresentation(win, ms);
@@ -3282,6 +3638,7 @@ void ShellView::OnTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent* ev) {
     AnnotationResizeRerenderTick(win, ms);
     RefHoverTick(win, ms);
     ForwardSearchMarkTick(win, ms);
+    FindFlashTick(win, ms);
     ExpireNotifications(win, ms);
     // ng: orig's stress test re-arms a WM_TIMER after every step
     OnStressTestTimer(win);
@@ -3300,7 +3657,6 @@ void ShellView::OnTick(ShellView* self, gp::Ctx* cx, const gp::TickEvent* ev) {
     }
 }
 
-// Document area under the caption, menu, tabs and toolbar.
 // At most one drain queued: every uitask::Post wakes, and a second drain in
 // the same batch runs what the first one posted. A job that runs in slices
 // (see kUiSliceMs) then runs slice after slice without the browser getting a
@@ -3358,6 +3714,19 @@ TempStr PageInfoBarGeometryTemp(MainWindow* win) {
     return fmt("%s bar=%d,%d,%d,%d", canvas, b.x, b.y, b.dx, b.dy);
 }
 
+// the reading progress bar (#6572), in viewport px; above the page info bar
+// when that is over the canvas
+bool ProgressBarCanvasRects(MainWindow* win, Rect* doneOut, Rect* restOut) {
+    if (!IsMainWindowValid(win) || !win->AsFixed()) {
+        return false;
+    }
+    Size vp = win->AsFixed()->GetViewPort().Size();
+    float k = CanvasScale(win);
+    int dpi = (int)lroundf(96.f / k);
+    int inset = PageInfoBarOverlays(win) ? (int)lroundf((float)kPageInfoBarDy / k) : 0;
+    return ProgressBarRects(win, vp, dpi, inset, doneOut, restOut);
+}
+
 static Rect CanvasRcForFrame(MainWindow* win, int frameDx, int frameDy, bool menuBarShown, bool tabsVisible) {
     int chromeDy;
     if (ShowCaption(win)) {
@@ -3371,6 +3740,8 @@ static Rect CanvasRcForFrame(MainWindow* win, int frameDx, int frameDy, bool men
     if (!tbAtBottom) {
         chromeDy += toolbarDy;
     }
+    // orig's sigBarSlot: under the top toolbar, over the sidebar and the canvas
+    chromeDy += SigBarDy(win);
     int sidebarDx = 0;
     if ((win->uiState.tocVisible || win->uiState.favVisible) && !AppShellSidebarFloats(win)) {
         sidebarDx = win->sidebarDx + kSplitterDx;
@@ -3458,6 +3829,19 @@ Rect AppShellPredictCanvasRc(MainWindow* win, CanvasPredict predict) {
 gp::El* ShellView::Render(ShellView* self, gp::Ctx* cx) {
     // everything drawn this frame is allocated after this point
     ResetTempArena();
+    if (self->win && self->win->shell) {
+        self->win->shell->framesBuilt++;
+        // a window shown at once is on screen with its first frame
+        if (gStartupShownMs < 0 && !self->win->shell->hiddenUntilReady) {
+            gStartupShownMs = AppElapsedMs();
+            gStartupShownWhy = "first-frame";
+        }
+        // runs after this frame was painted: shown as soon as page 1 is in
+        // it, not at the next tick (a test acting on the window by then)
+        if (self->win->shell->hiddenUntilReady) {
+            gp::WindowPost(cx->win, gp::ListenTo(ShellViewOf(self->win), &ShellView::OnRevealCheck));
+        }
+    }
     DlgAccelBeginFrame(cx->win);
 
     MainWindow* win = self->win;
@@ -3509,9 +3893,7 @@ gp::El* ShellView::Render(ShellView* self, gp::Ctx* cx) {
     int border = AppShellFrameBorder(win);
     bool tbAtBottom = ToolbarAtBottom();
     win->canvasRc = CanvasRcForFrame(win, win->frameRc.dx, win->frameRc.dy, menuBarShown, TabsAreVisible(win));
-#if OS_DARWIN || OS_WASM
     ApplyRenderScale(win);
-#endif
     // only when it really changed: SetViewPortSize relayouts, which repaints,
     // which would come straight back here
     Size vps = win->GetViewPortSize();
@@ -3537,6 +3919,7 @@ gp::El* ShellView::Render(ShellView* self, gp::Ctx* cx) {
                        ->OnKeyDown(gp::Listen(cx, &ShellView::OnKeyDown))
                        ->OnKeyUp(gp::Listen(cx, &ShellView::OnKeyUp))
                        ->OnAction(ActSumatraCmd(), gp::Listen(cx, &ShellView::OnCmd))
+                       ->OnAction(ActMarkupShortcut(), gp::Listen(cx, &ShellView::OnCmd))
                        ->OnDrop(GStrL("ExternalPaths"), gp::Listen(cx, &ShellView::OnExternalDrop));
     if (border > 0) {
         root->Pad((float)border)->Bg(ToGpui(ThemeControlBackgroundColor()));
@@ -3557,8 +3940,22 @@ gp::El* ShellView::Render(ShellView* self, gp::Ctx* cx) {
         }
     }
     gp::El* toolbar = ToolbarBuild(win, cx);
+    gp::El* toolbarBelowCaption = nullptr;
     if (toolbar && !win->isToolbarOverlay && !tbAtBottom) {
-        root->Child(toolbar);
+        int captionDy = AppShellRevealedCaptionDy(win);
+        if (captionDy > 0) {
+            // the revealed caption covers the top: float the toolbar below it,
+            // over the document, and keep its row so the document stays (#6537)
+            root->Child(gp::Div(cx->a)->W(gp::kFill)->H((float)ToolbarDy(win))->Shrink0());
+            toolbarBelowCaption = gp::Div(cx->a)
+                                      ->Absolute()
+                                      ->Top((float)captionDy)
+                                      ->Left((float)border)
+                                      ->W((float)(win->frameRc.dx - 2 * border))
+                                      ->Child(toolbar);
+        } else {
+            root->Child(toolbar);
+        }
     }
     // what sits over the canvas is built first: a browser-hosted document is a
     // native child window, so the canvas has to know it must step aside
@@ -3572,6 +3969,9 @@ gp::El* ShellView::Render(ShellView* self, gp::Ctx* cx) {
     // frame, where a dialog window's goes
     if (dialogWasUp && !self->overlayUp && win->shell && IsDialogTrapFocused(cx->win)) {
         gp::FocusHandleFocus(cx->win, win->shell->frameFocus);
+    }
+    if (gp::El* sigBar = SigBarBuild(win, cx)) {
+        root->Child(sigBar);
     }
     root->Child(BuildBody(self, cx, self->overlayUp));
     // ng: orig's frame always has a focused window. A gpui window starts with
@@ -3594,6 +3994,9 @@ gp::El* ShellView::Render(ShellView* self, gp::Ctx* cx) {
     // floats over both
     if (toolbar && win->isToolbarOverlay) {
         root->Child(toolbar);
+    }
+    if (toolbarBelowCaption) {
+        root->Child(toolbarBelowCaption);
     }
     if (gp::El* strip = ToolbarOverlayBuild(win, cx)) {
         root->Child(strip);
@@ -3638,19 +4041,26 @@ static void RunWindowCloseRequest(MainWindow* win) {
     RequestCloseWindow(win, true);
 }
 
+// what the close button does (CmdCloseWindow): asks, then closes the window
+// with all its tabs. Posted: the caller may still be using the window
+void AppShellRequestCloseWindow(MainWindow* win) {
+    if (!IsMainWindowValid(win) || win->isBeingClosed || win->isClosePending) {
+        return;
+    }
+    win->isClosePending = true;
+    PostForWindow(win, RunWindowCloseRequest, "WindowCloseRequest");
+}
+
 static bool OnWindowShouldClose(void* data, gp::Window*) {
     auto* win = (MainWindow*)data;
     if (!IsMainWindowValid(win) || win->isBeingClosed) {
         return true;
     }
-    if (!win->isClosePending) {
-        win->isClosePending = true;
-        PostForWindow(win, RunWindowCloseRequest, "WindowCloseRequest");
-    }
+    AppShellRequestCloseWindow(win);
     return false;
 }
 
-MainWindow* AppShellCreateWindow(gp::App* app, int dipW, int dipH) {
+MainWindow* AppShellCreateWindow(gp::App* app, int dipW, int dipH, bool hiddenUntilReady) {
     bool isFirst = (len(gWindows) == 0);
     gApp = app;
     auto* ui = new ShellUI();
@@ -3661,10 +4071,15 @@ MainWindow* AppShellCreateWindow(gp::App* app, int dipW, int dipH) {
     // orig sets tabsInTitlebar from UseTabs when it creates the frame
     gp::WinOpts opts;
     opts.clientTitleBar = CanHaveTabsInTitlebar() && (SettingsUseTabs() || !gSettings->showCaption);
+    // drawn while hidden; MaybeRevealStartupWindow shows it
+    opts.show = !hiddenUntilReady;
+    ui->hiddenUntilReady = hiddenUntilReady;
+    ui->hiddenSince = gp::TimeNow();
     gp::Window* gw = gp::WindowOpenView(app, GStrL("SumatraPDF"), dipW, dipH, ui->view.id, opts);
     // wasm has one window: a browser tab has one canvas
     if (!gw) {
         logf("AppShellCreateWindow: gpui didn't open a window\n");
+        gp::EntityDrop(app, ui->view.id);
         delete ui;
         return nullptr;
     }
@@ -3678,6 +4093,8 @@ MainWindow* AppShellCreateWindow(gp::App* app, int dipW, int dipH) {
     win->isMenuBarVisible = SettingsUseTabs() ? gSettings->showMenubarWithTabs : gSettings->showMenubar;
     VecAppend(gWindows, win);
     gp::WindowOnShouldClose(gw, OnWindowShouldClose, win);
+    gp::WindowOnBoundsChanged(gw, OnWindowBounds, win);
+    gp::WindowOnActivationChanged(gw, OnWindowActivation, win);
     view->win = win;
     view->menuBarState = gp::EntityNewState<gpc::AppMenuBarState>(app);
 

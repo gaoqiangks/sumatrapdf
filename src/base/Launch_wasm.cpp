@@ -24,7 +24,44 @@ static bool IsWebUrl(Str s) {
            str::StartsWithI(s, StrL("mailto:"));
 }
 
+bool gBlockExternalLaunch = false;
+int gExternalLaunchesBlocked = 0;
+static Str gExternalLaunchAllowDir;
+
+void SetExternalLaunchAllowDir(Str dir) {
+    str::ReplaceWithCopy(&gExternalLaunchAllowDir, dir);
+    int n = len(gExternalLaunchAllowDir);
+    if (n > 1) {
+        char c = gExternalLaunchAllowDir.s[n - 1];
+        if (c == '\\' || c == '/') {
+            gExternalLaunchAllowDir.len--;
+            gExternalLaunchAllowDir.s[n - 1] = 0;
+        }
+    }
+}
+
+static bool ExternalLaunchAllowed(Str what) {
+    int n = len(gExternalLaunchAllowDir);
+    if (n == 0 || len(what) <= n || !str::StartsWithI(what, gExternalLaunchAllowDir)) {
+        return false;
+    }
+    char sep = what.s[n];
+    return sep == '\\' || sep == '/';
+}
+
+bool ExternalLaunchBlocked(Str what) {
+    if (!gBlockExternalLaunch || ExternalLaunchAllowed(what)) {
+        return false;
+    }
+    logf("ExternalLaunchBlocked: not opening '%s' in test mode\n", what);
+    gExternalLaunchesBlocked++;
+    return true;
+}
+
 bool LaunchFileShell(Str path, Str, Str, bool) {
+    if (len(path) == 0 || ExternalLaunchBlocked(path)) {
+        return false;
+    }
     if (!IsWebUrl(path)) {
         logf("LaunchFileShell: '%s' cannot be launched in a browser\n", path);
         return false;
@@ -33,8 +70,13 @@ bool LaunchFileShell(Str path, Str, Str, bool) {
     return true;
 }
 
+bool LaunchProgram(Str exe, Str) {
+    logf("LaunchProgram: '%s' cannot run in a browser\n", exe);
+    return false;
+}
+
 bool LaunchBrowser(Str url) {
-    if (len(url) == 0) {
+    if (len(url) == 0 || ExternalLaunchBlocked(url)) {
         return false;
     }
     WasmOpenUrl(url.s, url.len);
@@ -45,6 +87,4 @@ void OpenPathInDefaultFileManager(Str) {
     // there is no file manager to show a path in
 }
 
-ChildProcess* StartChildProcess(Str) {
-    return nullptr;
-}
+void OpenFilesInDefaultManager(Str, const StrVec&) {}

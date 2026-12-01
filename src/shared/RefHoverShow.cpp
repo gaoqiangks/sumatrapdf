@@ -28,10 +28,15 @@ static TempWStr RegionTextTemp(EngineBase* engine, int pageNo, Rect** coordsOut)
     WCHAR* cleanText = AllocArrayTemp<WCHAR>(textLen);
     Rect* cleanCoords = AllocArrayTemp<Rect>(textLen);
     int cleanLen = StripWatermarkGlyphs(text, coords, cleanText, cleanCoords);
+    WCHAR* noLinenoText = AllocArrayTemp<WCHAR>(cleanLen);
+    Rect* noLinenoCoords = AllocArrayTemp<Rect>(cleanLen);
+    RectF mediabox = engine->PageMediabox(pageNo);
+    cleanLen =
+        StripMarginLineNumberGlyphs(WStr(cleanText, cleanLen), cleanCoords, mediabox, noLinenoText, noLinenoCoords);
     Rect* normCoords = AllocArrayTemp<Rect>(cleanLen);
-    NormalizeGlyphLines(cleanCoords, normCoords, cleanLen);
+    NormalizeGlyphLines(noLinenoCoords, normCoords, cleanLen);
     *coordsOut = normCoords;
-    return WStr(cleanText, cleanLen);
+    return WStr(noLinenoText, cleanLen);
 }
 
 static RectF DetectNoteRegion(EngineBase* engine, int pageNo, RectF mediabox, float destY) {
@@ -41,8 +46,20 @@ static RectF DetectNoteRegion(EngineBase* engine, int pageNo, RectF mediabox, fl
     return NoteBox(mediabox, destY, text, coords);
 }
 
+// the footnote text at the bottom of the marker's own page (see FindFootnoteBox)
+static RectF DetectFootnoteOnSourcePage(EngineBase* engine, int srcPage, RectF srcRect) {
+    if (srcPage < 1 || srcPage > engine->PageCount() || srcRect.dx <= 0.f) {
+        return RectF{};
+    }
+    AutoArenaSavepoint tempScope;
+    Rect* coords = nullptr;
+    TempWStr text = RegionTextTemp(engine, srcPage, &coords);
+    return FindFootnoteBox(text, coords, engine->PageMediabox(srcPage), srcRect);
+}
+
 static RectF DetectRegion(EngineBase* engine, int pageNo, RectF mediabox, float destX, float destY, RectF* continuation,
-                          MissingEntry missingEntry) {
+                          MissingEntry missingEntry, EntryPageWrap* pageWrap) {
+    *pageWrap = {};
     AutoArenaSavepoint tempScope;
 
     Rect* normCoords = nullptr;
@@ -50,7 +67,7 @@ static RectF DetectRegion(EngineBase* engine, int pageNo, RectF mediabox, float 
 
     RectF region = DetectEquationBox(text, normCoords, mediabox, destX, destY);
     if (region.dx <= 0.f || region.dy <= 0.f) {
-        region = DetectEntryBox(text, normCoords, mediabox, destX, destY, continuation);
+        region = DetectEntryBox(text, normCoords, mediabox, destX, destY, continuation, pageWrap);
     }
     if ((region.dx <= 0.f || region.dy <= 0.f) && missingEntry == MissingEntry::Landscape) {
         region = LandscapeBox(mediabox, destX, destY, text, normCoords);
@@ -79,12 +96,21 @@ void RefHoverOnTimer(RefHoverState* s, EngineBase* engine, float pageZoom) {
     if (mediabox.dx <= 0.f || mediabox.dy <= 0.f) {
         return;
     }
+    // the footnote text on the marker's own page, when the link's destination
+    // is unusable (e.g. hyperref's broken page-1 /Fit "Hfootnote.n" dests)
+    RectF srcNoteRegion{};
     if (destY <= 0.f || destY >= mediabox.dy - 1.f) {
         destY = 0.f;
         float resolved = RefHoverResolveDestYFromSourceText(engine, s->pending.srcPage, s->pending.srcRect, destPage);
         if (resolved >= 0.f) {
             destY = resolved;
             destX = std::max(destX, 0.f);
+        } else if (s->pending.brokenPdfFootnote && destPage != s->pending.srcPage) {
+            srcNoteRegion = DetectFootnoteOnSourcePage(engine, s->pending.srcPage, s->pending.srcRect);
+            if (srcNoteRegion.dx > 0.f && srcNoteRegion.dy > 0.f) {
+                destPage = s->pending.srcPage;
+                mediabox = engine->PageMediabox(destPage);
+            }
         }
     }
 
@@ -99,13 +125,16 @@ void RefHoverOnTimer(RefHoverState* s, EngineBase* engine, float pageZoom) {
     // "[63]"): a second crop, stitched below `region` in the delivered
     // bitmap. Empty (dx/dy <= 0) otherwise.
     RectF continuation{};
+    EntryPageWrap pageWrap;
     RectF noteRegion = s->pending.noteRef ? DetectNoteRegion(engine, destPage, mediabox, destY) : RectF{};
     if (noteRegion.dx > 0.f && noteRegion.dy > 0.f) {
         region = noteRegion;
+    } else if (srcNoteRegion.dx > 0.f && srcNoteRegion.dy > 0.f) {
+        region = srcNoteRegion;
     } else if (useLinkZoom) {
         region = RectF{0.f, destY, mediabox.dx, mediabox.dy - destY};
     } else {
-        region = DetectRegion(engine, destPage, mediabox, destX, destY, &continuation, MissingEntry::Empty);
+        region = DetectRegion(engine, destPage, mediabox, destX, destY, &continuation, MissingEntry::Empty, &pageWrap);
         bool regionEmpty = region.dx <= 0.f || region.dy <= 0.f;
         bool searchNext = regionEmpty || ShouldSearchNextPage(mediabox, destY);
         if (searchNext && !regionEmpty) {
@@ -126,11 +155,27 @@ void RefHoverOnTimer(RefHoverState* s, EngineBase* engine, float pageZoom) {
                 destY = nextY;
                 destX = std::max(destX, 0.f);
                 mediabox = engine->PageMediabox(destPage);
-                region = DetectRegion(engine, destPage, mediabox, destX, destY, &continuation, MissingEntry::Landscape);
+                region = DetectRegion(engine, destPage, mediabox, destX, destY, &continuation, MissingEntry::Landscape,
+                                      &pageWrap);
             }
         }
         if (regionEmpty && nextY < 0.f) {
-            region = DetectRegion(engine, destPage, mediabox, destX, destY, &continuation, MissingEntry::Landscape);
+            region = DetectRegion(engine, destPage, mediabox, destX, destY, &continuation, MissingEntry::Landscape,
+                                  &pageWrap);
+        }
+    }
+    // The entry ends its column with nothing below: look for its tail at the
+    // top of the next page's reference column and stitch it below the popup.
+    int continuationPageNo = 0;
+    if (pageWrap.mayWrap && continuation.dx <= 0.f && destPage < engine->PageCount()) {
+        AutoArenaSavepoint tempScope;
+        Rect* nextCoords = nullptr;
+        TempWStr nextText = RegionTextTemp(engine, destPage + 1, &nextCoords);
+        RectF nextMediabox = engine->PageMediabox(destPage + 1);
+        RectF tail = FindPageWrapContinuation(nextText, nextCoords, nextMediabox, pageWrap.indentDx);
+        if (tail.dx > 0.f && tail.dy > 0.f) {
+            continuation = tail;
+            continuationPageNo = destPage + 1;
         }
     }
     bool hasContinuation = continuation.dx > 0.f && continuation.dy > 0.f;
@@ -197,6 +242,7 @@ void RefHoverOnTimer(RefHoverState* s, EngineBase* engine, float pageZoom) {
     req.region = region;
     if (hasContinuation) {
         req.continuationRegion = continuation;
+        req.continuationPageNo = continuationPageNo;
     }
     req.showPopup = true;
     req.screenPt = s->pending.screenPt;

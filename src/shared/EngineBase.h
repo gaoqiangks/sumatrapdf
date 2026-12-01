@@ -123,6 +123,7 @@ struct IPageDestination : KindBase {
     Location loc;
     // an EPUB footnote reference: a click shows the note in a popup
     bool isNoteRef = false;
+    bool isBrokenPdfFootnote = false;
 
     virtual ~IPageDestination() = default;
 
@@ -396,6 +397,7 @@ struct TocItem {
 
 TocItem* AllocTocItem(Arena* arena, Str title, int pageNo);
 void FreeTocItemRec(Arena* arena, TocItem* item);
+int TocItemsFreedGeneration();
 
 struct TocTree : TreeModel {
     TocItem* root = nullptr;
@@ -614,7 +616,7 @@ class EngineBase {
 
     int LogicalPageCount();
 
-    virtual TempStr GetPageLabeTemp(int pageNo) const;
+    virtual TempStr GetPageLabelTemp(int pageNo) const;
 
     virtual int GetPageByLabel(Str label) const;
 
@@ -626,6 +628,7 @@ class EngineBase {
 
     virtual RenderedBitmap* GetImageForPageElement(IPageElement*);
     virtual Str GetImageDataForPageElement(IPageElement*);
+    virtual Str GetImagePngForPageElement(IPageElement*);
 
     virtual bool HandleLink(IPageDestination*, ILinkHandler*);
 
@@ -681,13 +684,14 @@ class EnginePdfProxy : public EngineBase {
     Vec<IPageElement*> GetElements(int pageNo) override;
     RenderedBitmap* GetImageForPageElement(IPageElement* ipel) override;
     Str GetImageDataForPageElement(IPageElement* ipel) override;
+    Str GetImagePngForPageElement(IPageElement* ipel) override;
     bool TryGetElements(int pageNo, Vec<IPageElement*>* out) override;
     bool TryExtractPageText(int pageNo, PageText* out) override;
     void ReleaseTextExtractionThreadContext() override;
     void GetPdfPageBoxes(int pageNo, Vec<PdfPageBox>& out) override;
     int GetOpenActionPageNo() override;
     Location ResolveDest(IPageDestination* dest) override;
-    TempStr GetPageLabeTemp(int pageNo) const override;
+    TempStr GetPageLabelTemp(int pageNo) const override;
     int GetPageByLabel(Str label) const override;
     void GetBitmapRecolorSkipRects(int pageNo, float zoom, int rotation, const RectF& renderPageRect, Size bmpSize,
                                    Vec<Rect>& skipRects) override;

@@ -31,6 +31,8 @@ enum class DialogAccels {
     None
 };
 DialogAccels DialogsAccelTable(MainWindow* win);
+void DialogsTrackFrameDialog(bool (*isFrameVisible)(), MainWindow* (*owner)(), void (*close)());
+void DialogsCloseFrameDialogsFor(MainWindow* win);
 // Up / Down (dir -1 / 1) in a dialog whose list they drive, as orig's do
 bool DialogsOnArrowKey(MainWindow* win, int dir, bool editFocused);
 // Enter in a dialog that has no focused text field (orig's default button)
@@ -57,6 +59,7 @@ constexpr int MbRetYes = 6;
 constexpr int MbRetNo = 7;
 
 void MsgBox(MainWindow* win, Str text, Str caption, uint flags, Func1<int> onResult = {});
+void NativeMsgBoxSetEnabled(bool enabled);
 // ng: a message box raised while a tool window of `win` is the active window
 // is drawn in that window (gui/ToolWindow.cpp asks for it and gives it keys)
 struct ToolWindow;
@@ -77,8 +80,8 @@ void MessageBoxWarning(MainWindow* win, Str msg, Str title = {});
 
 // --- the dialogs ------------------------------------------------------------
 
-// ng: gpui has no save-file prompt. On Windows this is orig's GetSaveFileNameW
-// (gui/NativeFileDlg_win.cpp); elsewhere the port's own dialog
+// ng: on Windows gpui's save prompt with orig's GetSaveFileNameW fields
+// (gui/NativeFileDlg.cpp); elsewhere the port's own dialog
 struct SavePathArgs {
     MainWindow* win = nullptr;
     Str title;       // owned
@@ -94,6 +97,8 @@ struct SavePathArgs {
     Str nativeDir;            // owned; lpstrInitialDir
     bool noDefExt = false;    // no lpstrDefExt
     bool nativeTitle = false; // lpstrTitle is title; otherwise the system's "Save As"
+    // onDone only picks the path; the caller writes (and on wasm downloads) later
+    bool pickOnly = false;
     // out: the path the user picked, empty if cancelled. Only valid during
     // onDone; the args are deleted afterwards
     Str path;
@@ -105,21 +110,32 @@ void CloseSavePathDialog();
 void CloseSavePathDialogFor(MainWindow* win);
 bool IsSavePathDialogVisible();
 // -dbg-control's stand-in for picking a name in the dialog ({} is Cancel)
+void SetTestSavePath(Str path);
+void SetTestOpenFileNames(Str paths);
+bool TakeTestOpenFileNames(StrVec& out);
 gpui::El* SavePathDialogBuild(MainWindow* win, gpui::Ctx* cx);
 
 void ShowGoToPageDialog(MainWindow* win);
 void CloseGoToPageDialog();
 bool IsGoToPageDialogVisible();
 gpui::El* GoToPageDialogBuild(MainWindow* win, gpui::Ctx* cx);
+void CloseRenameStripGroupDialog();
+bool IsRenameStripGroupDialogVisible();
+gpui::El* RenameStripGroupDialogBuild(MainWindow* win, gpui::Ctx* cx);
 
 void ShowAddFavoriteDialog(MainWindow* win, Str filePath, int pageNo, Str pageLabel, Str name);
 void ShowEditFavoritesDialog(MainWindow* win);
 void CloseAddFavoriteDialog();
+void AddFavoriteOnSettingsReloaded();
 bool IsAddFavoriteDialogVisible();
 gpui::El* AddFavoriteDialogBuild(MainWindow* win, gpui::Ctx* cx);
 void CloseOpenFromUrlDialog();
 bool IsOpenFromUrlDialogVisible();
 gpui::El* OpenFromUrlDialogBuild(MainWindow* win, gpui::Ctx* cx);
+void ShowSumatraPDFWebDialog(MainWindow* win);
+void CloseSumatraPDFWebDialog();
+bool IsSumatraPDFWebDialogVisible();
+gpui::El* SumatraPDFWebDialogBuild(MainWindow* win, gpui::Ctx* cx);
 
 // what the user typed in the password dialog; only valid during the callback
 struct PasswordDialogResult {
@@ -272,8 +288,8 @@ int PageGridMarkPixels(MainWindow* win);
 // --- print options ----------------------------------------------------------
 
 // ng: the Advanced page of the print dialog is a win32 property sheet page
-// (the print dialog itself is the OS one), so it stays win32; it lives in
-// Print.cpp because there is no .rc here and the template is built in memory.
+// (the print dialog itself is the OS one), so it stays win32. There is no .rc
+// here: SumatraDialogs.cpp builds the template in memory.
 
 enum class PrintRangeAdv {
     All = 0,

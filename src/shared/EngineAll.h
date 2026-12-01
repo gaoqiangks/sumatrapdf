@@ -9,6 +9,9 @@ struct FileArgs;
 struct AnnotCreateArgs;
 struct PropValue;
 struct djvu_text_zone;
+namespace file {
+struct CopyProgress;
+}
 
 bool IsEngineDjVuSupportedFileType(FileType kind);
 EngineBase* CreateEngineDjvuDecFromFile(Str path);
@@ -31,6 +34,16 @@ EngineBase* CreateEngineHtmlFromFile(Str fileName);
 
 void SetDefaultEbookFont(Str name, float size);
 void SetDefaultChmFont(Str name);
+struct WebDocStyle {
+    Str fontName;
+    float fontSize = 0;
+    float lineSpacing = 0;
+    int maxContentWidth = 0;
+    bool preserveLineBreaks = false;
+};
+void SetWebDocStyles(WebDocStyle markdown, WebDocStyle html);
+WebDocStyle GetWebDocStyle(FileType kind);
+TempStr WebDocMetricsCssTemp(const WebDocStyle&, float fontSizePt);
 // Reject characters that would break out of a quoted CSS font-family value.
 inline bool IsSafeEbookFontName(Str name) {
     if (len(name) == 0) {
@@ -86,6 +99,7 @@ EngineBase* CreateEngineCbxFromFile(Str path, PasswordUI* pwdUI = nullptr, FileT
                                     Str realPath = {});
 EngineBase* CreateEngineCbxFromData(Str data);
 bool EngineCbxHasComicInfoToc(EngineBase*);
+void WaitForCbxPrefetches();
 
 bool IsEngineImages(EngineBase*);
 void EngineImagesGetImageProperties(EngineBase*, int pageNo, Vec<PropValue>& propsOut);
@@ -139,6 +153,7 @@ enum class EngineWait {
 bool EngineCanUndoRedo(EngineBase*, UndoDir, EngineWait);
 bool EngineUndoRedo(EngineBase*, UndoDir, Vec<Annotation*>& removedOut);
 void EngineMupdfRefreshModifiedState(EngineBase*);
+void EngineMupdfSetEditedAnnot(EngineBase*, Annotation*);
 // a PDF EngineMupdfMergePdfs() reads pages from
 struct PdfMergeSource {
     Str path;
@@ -154,6 +169,61 @@ struct PdfMergePage {
 bool EngineMupdfMergePdfs(const Vec<PdfMergeSource>& srcs, const Vec<PdfMergePage>& pages, Str destPath);
 
 bool EngineMupdfIsPdf(EngineBase* engine);
+
+// text drawn on a page of a PDF over its content: a watermark (Diagonal: across
+// the middle, rising from the bottom left) or a page number (the others)
+enum class PdfStampPos : u8 {
+    Diagonal,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+};
+struct PdfStamp {
+    int pageNo = 0;
+    Str text; // UTF-8; beyond WinAnsi it is drawn in system fonts
+    PdfStampPos pos = PdfStampPos::Diagonal;
+    // points; 0: Diagonal across 60% of the page's diagonal, else 10
+    float size = 0;
+    u8 r = 0, g = 0, b = 0;
+    float opacity = 1;
+    // from the page's edges, points
+    float margin = 36;
+};
+// stamps the engine's document in memory (save it with EngineMupdfSaveCopy);
+// false with *errOut set if one can't be made
+bool EngineMupdfStampText(EngineBase* engine, const Vec<PdfStamp>& stamps, Str* errOut);
+
+// a page's text with its styles and its pictures, in mupdf's reading order,
+// for an export (cli markdown). The text is a span per run of one style;
+// spans of one line have the same `line`, lines of one block the same `block`.
+struct StyledSpan {
+    Str text; // owned
+    float size = 0;
+    bool bold = false;
+    bool italic = false;
+    bool mono = false;
+    int block = 0;
+    int line = 0;
+    RectF lineBox;
+    // the span's characters, spaces aside
+    RectF box;
+};
+struct StyledImage {
+    int block = 0;
+    RectF box;
+    Str png; // owned
+};
+struct StyledPage {
+    RectF mediabox;
+    Vec<StyledSpan> spans;
+    Vec<StyledImage> images;
+    ~StyledPage();
+};
+// false if the page has no structured text (not a mupdf document, an error)
+bool EngineMupdfGetStyledPage(EngineBase* engine, int pageNo, StyledPage& out);
 bool EngineMupdfIsEncrypted(EngineBase* engine);
 bool EngineMupdfHeadingTocPending(EngineBase* engine);
 // IfEnabled: only when the AutoGenerateTOC setting is on; Always: on demand
@@ -212,6 +282,23 @@ bool EngineMupdfSaveAsPdf(EngineBase*, Str destPath);
 bool EngineMupdfExtractPagesToPdf(EngineBase*, const Vec<int>& pages, Str destPath);
 bool IsUnsignedSignatureWidget(Annotation*, TempStr* fieldNameOut);
 bool EngineMupdfSignDocument(EngineBase*, const PdfSignArgs&, Str* errOut);
+// a signature field's check, for `cli verify`
+struct PdfSigCheck {
+    int pageNo = 0; // 0: not on a page
+    bool isSigned = false;
+    bool isTimestamp = false;
+    Str signer; // owned
+    // the signed bytes are as they were signed
+    bool digestOk = false;
+    // the signer's certificate chains to a trusted root
+    bool certOk = false;
+    Str certError; // owned, why not
+    // the file was changed (an incremental update) after this signature
+    bool changedAfter = false;
+    ~PdfSigCheck();
+};
+// false if the signatures can't be checked (not a PDF, no verifier)
+bool EngineMupdfVerifySignatures(EngineBase*, Vec<PdfSigCheck*>& out);
 void ListWindowsSigningCertificates(StrVec& thumbprints, StrVec& labels);
 
 enum class SigVerdict {
@@ -310,11 +397,12 @@ Str EngineMupdfLoadEmbedded(EngineBase*, PageDestination*);
 TempStr EngineMupdfGetPdfInfo(Str path, Str password);
 TempStr EngineMupdfGetPdfOutline(Str path);
 int EngineMupdfEbookToPdf(Str srcPath, Str dstPath, float pageDx, float pageDy, float fontSize);
-#if !OS_WIN
 struct Pixmap;
 struct IPageElement;
+#if !OS_WIN
 Pixmap* EngineMupdfPageImagePixmap(EngineBase*, IPageElement*);
 #endif
+Pixmap* PageElementImagePixmap(EngineBase*, IPageElement*);
 
 bool IsEnginePsAvailable();
 bool IsEnginePsSupportedFileType(FileType);
@@ -345,7 +433,8 @@ void DeleteStaleCajCache();
 
 bool IsSupportedFileType(FileType kind, bool enableEngineEbooks);
 
-EngineBase* CreateEngineFromFile(Str filePath, PasswordUI* pwdUI, bool enableChmEngine);
+EngineBase* CreateEngineFromFile(Str filePath, PasswordUI* pwdUI, bool enableChmEngine,
+                                 Func1<file::CopyProgress*> copyProgress = {});
 EngineBase* CreateEngineFromData(Str data, Str nameHint, PasswordUI* pwdUI);
 
 bool IsOpenCachePath(Str path);

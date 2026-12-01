@@ -525,12 +525,17 @@ const fixedPageUI: Field[] = [
   field("Grayscale", Bool, false, "if true, render document pages in grayscale. Toggle with CmdToggleGrayscale").ver(
     "3.7",
   ),
-  field("TextColor", Color, rgb(0x00, 0x00, 0x00), "color used instead of black for the document's text"),
+  field(
+    "TextColor",
+    Color,
+    rgb(0x00, 0x00, 0x00),
+    "color used instead of black for the document's text, also in ebooks",
+  ),
   field(
     "BackgroundColor",
     Color,
     rgb(0xff, 0xff, 0xff),
-    "color used instead of white for the document's page background",
+    "color used instead of white for the document's page background, also in ebooks",
   ),
   field(
     "SelectionColor",
@@ -559,11 +564,11 @@ const fixedPageUI: Field[] = [
       "background is meant to give a subconscious sense of reading progress. " +
       "Suggested values: #2828aa #28aa28 #aa2828",
   ),
-  field("WindowBgCol", Color, "", "if given, sets the canvas background color for PDF files").ver("3.7"),
+  field("WindowBgCol", Color, "", "if given, sets the canvas background color for PDF, DjVu and XPS files").ver("3.7"),
   struct(
     "PageGrid",
     pageGrid,
-    "measurement grid overlay (View > Page Grid). Spacing, slant and style are saved; showing the grid is session-only. Drag a grid line while Configure Page Grid is open, or Alt+drag, to resize cells with equal width and height",
+    "measurement grid overlay (View > Show > Page Grid). Spacing, slant and style are saved; showing the grid is session-only. Drag a grid line while Configure Page Grid is open, or Alt+drag, to resize cells with equal width and height",
   ).ver("3.7"),
 ];
 
@@ -672,6 +677,15 @@ const chmUI: Field[] = [
 ];
 
 const markdownUI: Field[] = [
+  field("MaxContentWidth", Int, 0, "maximum browser reading width in CSS pixels; 0 uses the default (980)").ver("3.7"),
+  field("FontName", Str, "", "font family for Markdown prose").emptyMeans("the viewer default").ver("3.7"),
+  field("FontSize", Float, 0, "base text size in points; 0 keeps the viewer or document default").ver("3.7"),
+  field(
+    "LineSpacing",
+    Float,
+    0,
+    "prose line-height multiplier from 0.5 to 5; 0 keeps the viewer or document default",
+  ).ver("3.7"),
   field(
     "UseFixedPageUI",
     Bool,
@@ -682,11 +696,19 @@ const markdownUI: Field[] = [
     "PreserveLineBreaks",
     Bool,
     false,
-    "if true, preserve source line breaks in the Markdown browser view; false uses standard Markdown paragraph wrapping",
+    "if true, preserve source line breaks in Markdown; false uses standard Markdown paragraph wrapping",
   ).ver("3.7"),
 ];
 
 const htmlUI: Field[] = [
+  field("FontName", Str, "", "font family for HTML prose").emptyMeans("the viewer default").ver("3.7"),
+  field("FontSize", Float, 0, "base text size in points; 0 keeps the viewer or document default").ver("3.7"),
+  field(
+    "LineSpacing",
+    Float,
+    0,
+    "prose line-height multiplier from 0.5 to 5; 0 keeps the viewer or document default",
+  ).ver("3.7"),
   field(
     "UseFixedPageUI",
     Bool,
@@ -1209,7 +1231,9 @@ const fileState: Field[] = [
     null,
     "hex encoded MD5 fingerprint of the file content (32 chars) followed by the " +
       "crypt key (64 chars); only applies to PDF documents",
-  ).doc("data required to open a password protected document without having to " + "ask for the password again"),
+  )
+    .secret()
+    .doc("data required to open a password protected document without having to " + "ask for the password again"),
   structPtr(
     "EBookUI",
     "FileEBookUI",
@@ -1250,6 +1274,7 @@ const fileState: Field[] = [
     0,
     "number of pages in the document when it was last open; 0 if unknown. Used to show reading progress on the home page",
   ).ver("3.7"),
+  field("FlatPageNo", Int, 0, "last whole-book page for a chapter bookmark, or 0 if pagination was incomplete"),
   field(
     "Zoom",
     Str,
@@ -1339,6 +1364,15 @@ const fileState: Field[] = [
   ).ver("3.7"),
   field("MeasurementScale", Float, 0, "calibrated measurement units per document coordinate; 0 uses points"),
   field("MeasurementUnit", Str, null, "unit name for calibrated measurements"),
+  field(
+    "ContentSha1",
+    Str,
+    null,
+    "sha1 of the file's content, then its size and modification time when hashed, to match SumatraPDF Web files",
+  )
+    .ver("3.7")
+    .internal()
+    .omitFromDocs(),
   compactArray(
     "TocState",
     Int,
@@ -1377,12 +1411,14 @@ const fileStateLayout = [
   "TabCol",
   "LayerStates",
   "MeasurementUnit",
+  "ContentSha1",
   "MeasurementScale",
   "OpenCount",
   "LastOpenedTime",
   "LastClosedTime",
   "PageNo",
   "PageCount",
+  "FlatPageNo",
   "Rotation",
   "Brightness",
   "Contrast",
@@ -1438,6 +1474,10 @@ const tabState: Field[] = [
     .emptyMeans("bookmarks")
     .ver("3.7"),
   compactArray("TocState", Int, null, "which table of contents items were expanded (see FileStates -> TocState)"),
+  field("Group", Int, 0, "tabs with the same number form a group in the tab strip; 0 if the tab is in none").ver("3.7"),
+  field("GroupName", Str, null, "name of the tab's group").ver("3.7"),
+  field("GroupColor", Color, "", "color of the tab's group").ver("3.7"),
+  field("GroupCollapsed", Bool, false, "if true, the tab's group was collapsed").ver("3.7"),
 ];
 
 const sessionData: Field[] = [
@@ -1500,7 +1540,7 @@ const globalPrefs: Field[] = [
     "EnableTeXEnhancements",
     Bool,
     false,
-    "if true, show the SyncTeX inverse search command line in Settings -> Options, so a " +
+    "if true, show the SyncTeX inverse search command line in Settings -> Settings..., so a " +
       "double-click in the document can jump to the matching line in a LaTeX editor",
   ),
   field(
@@ -1515,7 +1555,7 @@ const globalPrefs: Field[] = [
     "LazyLoading",
     Bool,
     false,
-    "if true, restoring a session delays loading each document until its tab is selected",
+    "if true, restoring a session delays loading each document, and any access to its file, until its tab is selected",
   ).ver("3.6"),
   field(
     "MainWindowBackground",
@@ -1678,7 +1718,8 @@ const globalPrefs: Field[] = [
     Bool,
     true,
     "if true, a document of the restored session that no longer exists keeps its tab, which shows " +
-      "that the file is missing; if false, its tab is dropped at startup",
+      "that the file is missing; if false, its tab is dropped at startup. A file in a temporary folder " +
+      "(e.g. an Outlook attachment, deleted when Outlook closes) loses its tab either way",
   ).ver("3.7"),
   field(
     "ReuseInstance",
@@ -1686,6 +1727,17 @@ const globalPrefs: Field[] = [
     true,
     "if true, open documents in the already running SumatraPDF instead of starting a new one",
   ),
+  field(
+    "OpenOnOtherDesktop",
+    Str,
+    "switch",
+    "what happens when opening a document already open, or reusing a window, on another virtual " +
+      "desktop: switch switches to that desktop, move pulls the window onto the current desktop, " +
+      "copy opens the document again on the current desktop. a new window always opens on the " +
+      "current desktop (Windows 10+)",
+  )
+    .enum(["switch", "move", "copy"])
+    .ver("3.7"),
   field(
     "ShowMenubar",
     Bool,
@@ -1700,7 +1752,8 @@ const globalPrefs: Field[] = [
     "ShowHomePageReadingProgress",
     Bool,
     true,
-    "if true, show reading progress (n/N, or chapter:page for ebooks) on home page thumbnails and list rows",
+    "if true, show reading progress on home page thumbnails and list rows. Ebooks show chapter and page " +
+      "when ShowChaptersInEbooks is enabled or whole-book pagination is unavailable",
   ).ver("3.7"),
   field(
     "ShowChaptersInEbooks",
@@ -1755,6 +1808,13 @@ const globalPrefs: Field[] = [
   )
     .enum(["notification", "legacy", "bottom", "bottom-overlay"])
     .ver("3.7"),
+  field(
+    "ReadingProgressBarDy",
+    Float,
+    0,
+    "height in points of a thin bar along the bottom of the document that shows how far into it the " +
+      "current page is; 0 or less means no bar",
+  ).ver("3.7"),
   field(
     "SearchUIFloating",
     Bool,
@@ -1840,6 +1900,13 @@ const globalPrefs: Field[] = [
     .ver("3.7"),
   field("ShowLinks", Bool, false, "if true, draw a blue border around links in the document").ver("3.6"),
   field(
+    "ShowDocumentErrors",
+    Bool,
+    true,
+    "if false, opening a document with errors doesn't show the Errors in document notification. " +
+      "Show Errors stays in the context menu",
+  ).ver("3.7"),
+  field(
     "HighlightFormFields",
     Bool,
     true,
@@ -1924,7 +1991,7 @@ const globalPrefs: Field[] = [
     "ShowFileNavigateHint",
     Bool,
     true,
-    "if true, at the end of a document show a hint to open the next file in the folder. Closing the hint sets it to false",
+    "if true, going on at the end of a document (next page, Page Down, Space) offers the next file in the folder, and going on again opens it. Closing the hint sets it to false",
   ).ver("3.7"),
   field(
     "ShowAnnotationAuthorInTooltip",
@@ -1957,6 +2024,9 @@ const globalPrefs: Field[] = [
     "if true, a PDF without an outline gets a table of contents built from numbered headings in its text (Generate Table Of Contents command does it on demand)",
   ).ver("3.7"),
   field("ShowStartPage", Bool, true, "if true, show a list of frequently read documents when no document is loaded"),
+  field("DisableCrashReports", Bool, false, "keep crash reports local and disable automatic diagnostic uploads").ver(
+    "3.7",
+  ),
   field(
     "SidebarDx",
     Int,
@@ -2021,6 +2091,13 @@ const globalPrefs: Field[] = [
       "destination is only a page with no position",
   ).ver("3.7"),
   field(
+    "FlashFindMatch",
+    Int,
+    1,
+    "how many times Find Next / Find Previous blinks a ring around the found text, " +
+      "so it's easy to spot on a busy page; 0 turns it off. The color matches ForwardSearch",
+  ).ver("3.7"),
+  field(
     "CitationHoverDelay",
     Int,
     -1,
@@ -2039,6 +2116,18 @@ const globalPrefs: Field[] = [
     Float,
     1,
     "playback speed multiplier for Read Aloud text-to-speech (0.5 .. 3.0), 1 is normal speed; can also be changed from the Read Aloud playback bar",
+  ).ver("3.7"),
+  field(
+    "ReadAloudSentenceColor",
+    Color,
+    "#3b82f6",
+    "color of the line Read Aloud draws under the sentence being read (beside it in vertical text)",
+  ).ver("3.7"),
+  field(
+    "ReadAloudWordColor",
+    Color,
+    "#f59e0b",
+    "color of the line Read Aloud draws under the word being read (beside it in vertical text)",
   ).ver("3.7"),
   field(
     "ReadingAutoScrollSpeed",
@@ -2201,6 +2290,13 @@ const globalPrefs: Field[] = [
     .enum(["off", "auto", "on"])
     .ver("3.7"),
   field(
+    "ShowLineWeights",
+    Bool,
+    true,
+    "if false, lines in documents are drawn one pixel wide, whatever their width, like Acrobat's " +
+      "Line Weights turned off. Only on screen. Toggle with CmdToggleLineWeights",
+  ).ver("3.7"),
+  field(
     "DisableAutoLinks",
     Bool,
     false,
@@ -2278,7 +2374,12 @@ const globalPrefs: Field[] = [
 
   struct("FixedPageUI", fixedPageUI, "customization options for PDF, XPS, DjVu and PostScript UI"),
   emptyLine(),
-  struct("EBookUI", ebookUI, "customization options for the ebook UI (EPUB, MOBI, FB2, PDB and plain text)"),
+  struct(
+    "EBookUI",
+    ebookUI,
+    "customization options for the ebook UI (EPUB, MOBI, FB2, PDB and plain text). " +
+      "text and page colors are FixedPageUI.TextColor and BackgroundColor",
+  ),
   emptyLine(),
   struct("ComicBookUI", comicBookUI, "customization options for Comic Book UI"),
   emptyLine(),
@@ -2394,6 +2495,7 @@ const globalPrefs: Field[] = [
 
   comment("You're not expected to change those manually"),
   compactArray("DefaultPasswords", Str, null, "passwords to try when opening a password protected document")
+    .secret()
     .ver("2.4")
     .doc(
       "a whitespace separated list of passwords to try when opening a password protected document " +
@@ -2474,6 +2576,7 @@ const globalPrefs: Field[] = [
     null,
     "API key for SumatraPDF Web. Set from File / Link SumatraPDF Web. Do not share the settings file.",
   )
+    .secret()
     .internal()
     .ver("3.7")
     .omitFromDocs(),
@@ -2546,6 +2649,8 @@ const globalPrefsLayout = [
   "SaveMemory",
   "CitationHoverDelay",
   "ReadAloudSpeed",
+  "ReadAloudSentenceColor",
+  "ReadAloudWordColor",
   "ReadingAutoScrollSpeed",
   "ReadingAutoScrollMinutes",
   "ReadingBar",
@@ -2591,6 +2696,7 @@ const globalPrefsLayout = [
   "RestoreSession",
   "KeepMissingSessionTabs",
   "ReuseInstance",
+  "OpenOnOtherDesktop",
   "ShowMenubar",
   "ShowMenubarWithTabs",
   "ShowTips",
@@ -2627,12 +2733,14 @@ const globalPrefsLayout = [
   "TocWrapText",
   "ShowTocPageMatches",
   "ShowStartPage",
+  "DisableCrashReports",
   "ScrollbarInSinglePage",
   "SmoothScroll",
   "PaddingAfterLastPage",
   "ContinuousScrollFollowsRotation",
   "IgnoreDestinationZoom",
   "HighlightLinkDestination",
+  "FlashFindMatch",
   "FastScrollOverScrollbar",
   "PreventSleepInFullscreen",
   "ShowToolbarTooltips",

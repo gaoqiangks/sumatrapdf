@@ -38,6 +38,7 @@ constexpr const char* kReportScrollJs = R"JS((function(){
       wv.postMessage(JSON.stringify({__sumatraNotify:1,method:"scroll",params:JSON.stringify([x,y])}));
     } catch (e) {}
   };
+  window.__sumatraReportScroll = post;
   if (!window.__sumatraScrollHooked) {
     window.__sumatraScrollHooked = true;
     window.addEventListener("scroll", post, true);
@@ -176,6 +177,11 @@ void BrowserDocView::NavigationCompleted(void* ctx, Str url, bool success) {
     if (view->wv) {
         view->wv->Eval(Str(kReportScrollJs));
     }
+    view->docLoaded = true;
+    if (view->printPending) {
+        view->printPending = false;
+        view->PrintCurrentPage(true);
+    }
 }
 
 void BrowserDocView::HistoryChanged(void* ctx, bool canGoBack, bool canGoForward) {
@@ -209,7 +215,6 @@ void BrowserDocView::SubclassParent() {
         subclassId = 0;
         return;
     }
-    SetWindowLongPtr(hwndParent, GWLP_USERDATA, (LONG_PTR)this);
 }
 
 void BrowserDocView::UnsubclassParent() {
@@ -217,10 +222,6 @@ void BrowserDocView::UnsubclassParent() {
         return;
     }
     RemoveWindowSubclass(hwndParent, ParentWndProc, subclassId);
-    auto* curr = (BrowserDocView*)GetWindowLongPtr(hwndParent, GWLP_USERDATA);
-    if (curr == this) {
-        SetWindowLongPtr(hwndParent, GWLP_USERDATA, 0);
-    }
     subclassId = 0;
 }
 
@@ -379,7 +380,7 @@ void SetHtmlBackend(HtmlBackend backend) {
     gHtmlBackend = backend;
 }
 
-BrowserDocView* BrowserDocView::Create(HWND hwndParent, HtmlWindowCallback* cb, Str virtualHostPrefix) {
+BrowserDocView* BrowserDocView::Create(HWND hwndParent, BrowserViewCallback* cb, Str virtualHostPrefix) {
     if (!hwndParent || !cb) {
         return nullptr;
     }
@@ -512,6 +513,12 @@ void BrowserDocView::SetScrollPos(Point pos) {
 
 void BrowserDocView::PrintCurrentPage(bool showUI) {
     if (backend == Backend::WebView2 && wv) {
+        // WebView2 starts asynchronously; before the page is there, ShowPrintUI()
+        // fails and window.print() shows the browser preview (#6323)
+        if (!docLoaded) {
+            printPending = true;
+            return;
+        }
         if (!wv->ShowPrintUI()) {
             wv->Eval(StrL("window.print()"));
         }
@@ -662,6 +669,12 @@ static Str ScrollJsForKey(WPARAM key) {
     return {};
 }
 
+// Scrolls and reports the new position at once: the 'scroll' event waits for a
+// rendering frame, which Chromium skips when the view is occluded or busy.
+void BrowserDocView::EvalScroll(Str js) {
+    wv->Eval(fmt("%s;if(window.__sumatraReportScroll)window.__sumatraReportScroll();", js));
+}
+
 LRESULT BrowserDocView::SendMsg(UINT msg, WPARAM wp, LPARAM lp) {
     if (backend == Backend::WebView2 && wv && wv->hwnd) {
         if (msg == WM_KEYDOWN) {
@@ -669,7 +682,7 @@ LRESULT BrowserDocView::SendMsg(UINT msg, WPARAM wp, LPARAM lp) {
             // the focused frame, e.g. after a tab switch (#6419)
             Str js = ScrollJsForKey(wp);
             if (len(js) > 0) {
-                wv->Eval(js);
+                EvalScroll(js);
                 return 0;
             }
         }
@@ -682,7 +695,7 @@ LRESULT BrowserDocView::SendMsg(UINT msg, WPARAM wp, LPARAM lp) {
             short delta = GET_WHEEL_DELTA_WPARAM(wp);
             bool horiz = (msg == WM_MOUSEHWHEEL) || (LOWORD(wp) & MK_SHIFT) || IsShiftPressed();
             int d = -(int)delta;
-            wv->Eval(horiz ? fmt("window.scrollBy(%d, 0)", d) : fmt("window.scrollBy(0, %d)", d));
+            EvalScroll(horiz ? fmt("window.scrollBy(%d, 0)", d) : fmt("window.scrollBy(0, %d)", d));
             return 0;
         }
         return SendMessageW(wv->hwnd, msg, wp, lp);
@@ -693,22 +706,9 @@ LRESULT BrowserDocView::SendMsg(UINT msg, WPARAM wp, LPARAM lp) {
     return 0;
 }
 
-struct BrowserViewCallbackAdapter : HtmlWindowCallback {
-    BrowserViewCallback* cb = nullptr;
-
-    bool OnBeforeNavigate(Str url, bool newWindow) override { return cb->OnBeforeNavigate(url, newWindow); }
-    void OnDocumentComplete(Str url) override { cb->OnDocumentComplete(url); }
-    Str GetDataForUrl(Str url) override { return cb->GetDataForUrl(url); }
-    void OnLButtonDown() override { cb->OnLButtonDown(); }
-    void DownloadData(Str url, Str data) override { cb->DownloadData(url, data); }
-    void OnFindResult(int gen, int current, int total) override { cb->OnFindResult(gen, current, total); }
-    void OnFindAllResult(Str payload) override { cb->OnFindAllResult(payload); }
-};
-
 struct BrowserView {
     MainWindow* win = nullptr;
     BrowserDocView* view = nullptr;
-    BrowserViewCallbackAdapter adapter;
 };
 
 bool BrowserViewAvailable() {
@@ -722,8 +722,7 @@ BrowserView* BrowserViewCreate(MainWindow* win, HWND hwndParent, BrowserViewCall
 
     auto* res = new BrowserView();
     res->win = win;
-    res->adapter.cb = cb;
-    res->view = BrowserDocView::Create(hwndParent, &res->adapter, virtualHost);
+    res->view = BrowserDocView::Create(hwndParent, cb, virtualHost);
     if (!res->view) {
         delete res;
         return nullptr;
@@ -773,12 +772,26 @@ void BrowserViewGoForward(BrowserView* bv) {
     }
 }
 
+bool BrowserDocView::CanGoBack() const {
+    if (backend == Backend::IE && ie) {
+        return ie->canGoBack;
+    }
+    return canGoBack;
+}
+
+bool BrowserDocView::CanGoForward() const {
+    if (backend == Backend::IE && ie) {
+        return ie->canGoForward;
+    }
+    return canGoForward;
+}
+
 bool BrowserViewCanGoBack(BrowserView* bv) {
-    return bv && bv->view->canGoBack;
+    return bv && bv->view->CanGoBack();
 }
 
 bool BrowserViewCanGoForward(BrowserView* bv) {
-    return bv && bv->view->canGoForward;
+    return bv && bv->view->CanGoForward();
 }
 
 void BrowserViewSetZoomPercent(BrowserView* bv, int zoom) {

@@ -73,6 +73,30 @@ void BuildUpdateURL(str::Builder& url, Str baseURL, UpdateCheck updateCheckType)
     }
 }
 
+// each [Name, URL, Info] node of the Promo list as a home page promo line:
+// "Try [Edna](https://edna.arslexis.io): Note taking web app"
+static TempStr PromoMarkupTemp(SquareTreeNode* promo) {
+    if (!promo) {
+        return {};
+    }
+    str::Builder s;
+    for (SquareTreeNode::DataItem* item : promo->data) {
+        SquareTreeNode* n = item->child;
+        Str name = n ? n->GetValue(StrL("Name")) : Str{};
+        Str url = n ? n->GetValue(StrL("URL")) : Str{};
+        if (len(name) == 0 || len(url) == 0) {
+            continue;
+        }
+        s.Append(fmt("Try [%s](%s)", name, url));
+        Str info = n->GetValue(StrL("Info"));
+        if (len(info) > 0) {
+            s.Append(fmt(": %s", info));
+        }
+        s.AppendChar('\n');
+    }
+    return ToStrTemp(s);
+}
+
 UpdateInfo* ParseUpdateInfo(Str d) {
     // if a user configures os-wide proxy that is not a regular ie proxy
     // (which we pick up) we might get garbage http response
@@ -91,7 +115,7 @@ UpdateInfo* ParseUpdateInfo(Str d) {
     }
     AutoDelete delRoot(root);
 
-    SetPromoString(SerializeSquareTreeNodeTemp(root->GetChild(StrL("Promo"))));
+    SetPromoString(PromoMarkupTemp(root->GetChild(StrL("Promo"))));
 
     SquareTreeNode* node = root->GetChild(StrL("SumatraPDF"));
     if (!node) {
@@ -119,6 +143,19 @@ UpdateInfo* ParseUpdateInfo(Str d) {
     res->portable32 = str::Dup(node->GetValue(StrL("PortableExe32")));
     res->downloadPage = str::Dup(node->GetValue(StrL("DownloadPage")));
 
+#if OS_DARWIN
+    // ng: a mac build replaces itself with the .zip of its architecture:
+    // ZipArm64 / ZipX64, ZipArm64Sha256 / ZipX64Sha256; DmgArm64 / DmgX64 is
+    // what the browser gets when we can't
+    Str arch = IsArmBuild() ? StrL("Arm64") : StrL("X64");
+    res->dlURL = str::Dup(node->GetValue(fmt("Zip%s", arch)));
+    res->dlSha256 = str::Dup(node->GetValue(fmt("Zip%sSha256", arch)));
+    Str dmg = node->GetValue(fmt("Dmg%s", arch));
+    if (len(dmg) > 0) {
+        str::ReplaceWithCopy(&res->downloadPage, dmg);
+    }
+#else
+
     // figure out which executable to download
     Str dlURL;
     bool isDll = IsDllBuild();
@@ -130,6 +167,7 @@ UpdateInfo* ParseUpdateInfo(Str d) {
         dlURL = isDll ? res->installer32 : res->portable32;
     }
     res->dlURL = str::Dup(dlURL);
+#endif
     return res;
 }
 

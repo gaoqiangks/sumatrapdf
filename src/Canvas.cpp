@@ -14,6 +14,11 @@
 #include "base/GdiPlusUtil.h"
 #include "base/GuessFileType.h"
 
+#pragma push_macro("NTDDI_VERSION")
+#undef NTDDI_VERSION
+#define NTDDI_VERSION NTDDI_WIN8
+#include <directmanipulation.h>
+#pragma pop_macro("NTDDI_VERSION")
 #include <mmsystem.h> // timeBeginPeriod / timeEndPeriod for smooth-scroll timer
 #include <shlobj.h>   // IDragSourceHelper for image drag thumbnails
 #pragma comment(lib, "winmm.lib")
@@ -53,6 +58,8 @@
 #include "Menu.h"
 #include "uia/Provider.h"
 #include "SearchAndDDE.h"
+#include "SearchAndDDECommon.h"
+#include "SignatureUICommon.h"
 #include "SignatureUI.h"
 #include "Selection.h"
 #include "LinkFollow.h"
@@ -61,11 +68,13 @@
 #include "AnnotEditToolbar.h"
 #include "AnnotTextPopup.h"
 #include "OleDragDropCommon.h"
+#include "DropUrlCommon.h"
 #include "CanvasCommon.h"
 #include "LaserPointerCursor.h"
 #include "ReadAloud.h"
 #include "ReadingAutoScroll.h"
 #include "ReadingBar.h"
+#include "PageInfoBar.h"
 #include "HomePage.h"
 #include "Commands.h"
 #include "Toolbar.h"
@@ -320,6 +329,8 @@ static void StartOrUpdateSmoothScrollY(MainWindow* win, int targetY) {
     }
 
     win->scrollTargetY = targetY;
+    win->scrollAnimDm = dm;
+    win->scrollAnimViewChanges = dm->viewChanges;
     if (!win->scrollAnimActive) {
         win->scrollAnimY = (double)current;
         win->scrollAnimLastTime = TimeGet();
@@ -353,24 +364,6 @@ void UpdateDeltaPerLine() {
 }
 
 ///// methods needed for FixedPageUI canvases with document loaded /////
-
-__unused static Str scrollMsgStr(USHORT msg) {
-    switch (msg) {
-        case SB_LINEDOWN:
-            return StrL("SB_LINEDOWN");
-        case SB_LINEUP:
-            return StrL("SB_LINEUP");
-        case kSbHalfPageDown:
-            return StrL("kSbHalfPageDown");
-        case kSbHalfPageUp:
-            return StrL("kSbHalfPageUp");
-        case SB_PAGEDOWN:
-            return StrL("SB_PAGEDOWN");
-        case SB_PAGEUP:
-            return StrL("SB_PAGEUP");
-    }
-    return fmt("%d", (int)msg);
-}
 
 static void OnVScroll(MainWindow* win, WPARAM wp) {
     if (ReportIf(!win->AsFixed())) {
@@ -407,9 +400,6 @@ static void OnVScroll(MainWindow* win, WPARAM wp) {
     if (!IsContinuous(ctrl->GetDisplayMode()) && isFitPage) {
         lineHeight = 1;
     }
-    // logf("OnVscroll: msg=%s, min: %d, max: %d, nPage: %d, pos: %d, fit page: %d, lineHeight: %d,
-    // singlePageWithScrollbar: %d\n", scrollMsgStr(msg), si.nMin,
-    //      si.nMax, si.nPage, si.nPos, isFitPage ? 1 : 0, lineHeight, singlePageWithScrollbar);
 
     if (singlePageWithScrollbar) {
         // In SinglePage mode, scrollbar position directly corresponds to page number
@@ -935,9 +925,6 @@ bool IsDragDistance(int x1, int x2, int y1, int y2) {
 // rather than from touch-down.
 constexpr DWORD kTouchLongPressMs = 500;
 
-// How far from the word the press may land and still count as meaning it.
-constexpr int kTouchLongPressMaxDistDip = 40;
-
 // How long after a finger leaves the glass mouse moves are still assumed to be
 // echoes of that touch rather than someone reaching for the mouse.
 constexpr DWORD kTouchMouseTakeoverMs = 1000;
@@ -976,43 +963,6 @@ static void ResetTouchLongPress(MainWindow* win) {
     win->touchLongPressDone = false;
 }
 
-// Dragging a touch selection handle: the other end stays put and the selection
-// is extended from it to wherever the finger is now.
-static void DragTouchSelHandle(MainWindow* win, int x, int y) {
-    DisplayModel* dm = win->AsFixed();
-    if (!dm || !dm->textSelection) {
-        return;
-    }
-    // aim at the text the handle belongs to, not at the fingertip below it
-    int handleDy = DpiScale(8);
-    Point pt(x, y - handleDy);
-    int pageNo = dm->GetPageNoByPoint(pt);
-    if (!win->ctrl->ValidPageNo(pageNo)) {
-        logf("touch: DragTouchSelHandle at %d,%d: no page there\n", x, y);
-        return;
-    }
-    int fromPage, fromGlyph, toPage, toGlyph;
-    dm->textSelection->GetGlyphRange(&fromPage, &fromGlyph, &toPage, &toGlyph);
-    // anchor on the end that isn't moving
-    if (win->touchSelDragging == TouchSelHandle::Start) {
-        dm->textSelection->StartAt(toPage, toGlyph);
-    } else {
-        dm->textSelection->StartAt(fromPage, fromGlyph);
-    }
-    PointF ptf = dm->CvtFromScreen(pt, pageNo);
-    dm->textSelection->SelectUpTo(pageNo, ptf.x, ptf.y);
-
-    // the selection is rebuilt under the handles: they and the drag stay
-    TouchSelHandle dragging = win->touchSelDragging;
-    DeleteOldSelectionInfo(win, false);
-    win->touchSelHandles = true;
-    win->touchSelDragging = dragging;
-    WindowTab* tab = win->CurrentTab();
-    tab->selectionOnPage = SelectionOnPage::FromTextSelect(&dm->textSelection->result);
-    win->showSelection = tab->selectionOnPage != nullptr;
-    ScheduleRepaint(win, 0);
-}
-
 // A long press over a word selects it and puts a drag handle under each end.
 // Returns true when it handled the press, i.e. the context menu should not
 // open. x, y are canvas coordinates.
@@ -1022,10 +972,7 @@ static bool OnTouchLongPress(MainWindow* win, int x, int y) {
     if (!dm || !dm->textSelection) {
         return false;
     }
-    Point pt(x, y);
-    int pageNo = dm->GetPageNoByPoint(pt);
-    logf("touch: long press overText=%d pageNo=%d\n", (int)dm->IsOverText(pt), pageNo);
-    if (!win->ctrl->ValidPageNo(pageNo)) {
+    if (!win->ctrl->ValidPageNo(dm->GetPageNoByPoint(Point(x, y)))) {
         return false;
     }
     // a long press replaces whatever a stray drag may have started
@@ -1038,39 +985,7 @@ static bool OnTouchLongPress(MainWindow* win, int x, int y) {
         KillTimer(win->hwndCanvas, kSelectSmoothScrollTimerID);
     }
 
-    PointF ptf = dm->CvtFromScreen(pt, pageNo);
-    dm->textSelection->SelectWordAt(pageNo, ptf.x, ptf.y);
-
-    DeleteOldSelectionInfo(win, false);
-    WindowTab* tab = win->CurrentTab();
-    tab->selectionOnPage = SelectionOnPage::FromTextSelect(&dm->textSelection->result);
-    int nRects = tab->selectionOnPage ? len(*tab->selectionOnPage) : 0;
-    logf("touch: long press selected %d rect(s)\n", nRects);
-    if (nRects == 0) {
-        return false;
-    }
-    // SelectWordAt() snaps to the nearest glyph, which is what a fingertip
-    // needs -- it is far bigger than a letter and IsOverText() rejects most
-    // presses that plainly meant a word. The nearest word can be anywhere on
-    // the page though, so it only counts if the press landed near it.
-    Rect wordRc = (*tab->selectionOnPage)[0].GetRect(dm);
-    for (SelectionOnPage& s : *tab->selectionOnPage) {
-        wordRc = wordRc.Union(s.GetRect(dm));
-    }
-    int maxDist = DpiScale(kTouchLongPressMaxDistDip);
-    Rect nearRc = wordRc;
-    nearRc.Inflate(maxDist, maxDist);
-    if (!nearRc.Contains(pt)) {
-        logf("touch: nearest word at %d,%d %dx%d is too far from %d,%d, ignoring\n", wordRc.x, wordRc.y, wordRc.dx,
-             wordRc.dy, x, y);
-        DeleteOldSelectionInfo(win, true);
-        return false;
-    }
-    win->showSelection = true;
-    win->touchSelHandles = true;
-    win->touchSelDragging = TouchSelHandle::None;
-    ScheduleRepaint(win, 0);
-    return true;
+    return TouchSelectWordAt(win, x, y);
 }
 
 // the last left press only deselected an annotation, so a double-click it
@@ -1444,6 +1359,14 @@ static bool StopAnnotationResize(MainWindow* win, bool aborted) {
     CanvasSetCapture(win, false);
     SetCanvasCursor(win, IDC_ARROW);
 
+    // a rectangle resize writes the annotation on every mouse move: put it back
+    bool wroteRect = !outlineOnly && !IsLineEndpointHandle(handle) && !IsVertexHandle(handle);
+    if (aborted && wroteRect && AnnotationIsLive(annot) && GetRect(annot) != win->annotationOriginalRect) {
+        SetRect(annot, win->annotationOriginalRect);
+        EndPdfEditOperation(win);
+        MainWindowRerender(win);
+        return true;
+    }
     if (aborted || !annot) {
         EndPdfEditOperation(win);
         ScheduleRepaint(win, 0);
@@ -1650,8 +1573,13 @@ static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key) {
     // the highlighter only selects text: a click never picks an annotation
     Annotation* annot =
         IsPlacingHighlighterAnnotation(win) ? nullptr : dm->GetAnnotationAtPos(pt, tab->selectedAnnotation);
-    if (MouseHasCtrl(key) && annot && tab) {
+    if (MouseHasCtrl(key) && annot && tab && !win->pdfAnnotationsToolbarEnabled) {
         EnablePdfAnnotationsToolbar(win);
+        // showing the Edit PDF toolbar re-lays out the page, so pt no longer
+        // points where it did: select only, the next press drags (#6550)
+        OpenOrSelectEditAnnotation(tab, annot, pt);
+        win->textDragPending = false;
+        return;
     }
     bool editPdf = win->pdfAnnotationsToolbarEnabled;
     if (editPdf && annot && !AnnotationCanBeMoved(annot->type)) {
@@ -2932,33 +2860,16 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
     // draw comic books and single images on a black background
     // (without frame and shadow)
     bool paintOnBlackWithoutShadow = win->InPresentation() || isImage;
-    bool isEbook = engine->kind == kindEngineMupdf && !str::EqI(engine->defaultExt, StrL(".pdf"));
-    bool isPdf = engine->kind == kindEngineMupdf && str::EqI(engine->defaultExt, StrL(".pdf"));
     Color colDocBg;
     Color colDocTxt = ThemeDocumentColors(colDocBg);
     if (isImage) {
+        // images default to black
         colDocBg = 0x0;
         colDocTxt = 0xffffff;
-        // allow ComicBookUI/ImageUI WindowBgCol to override the default black
-        ParsedColor* bgOverride = nullptr;
-        if (engine->kind == kindEngineComicBooks) {
-            bgOverride = GetPrefsColor(gSettings->comicBookUI.windowBgCol);
-        } else {
-            bgOverride = GetPrefsColor(gSettings->imageUI.windowBgCol);
-        }
-        if (bgOverride->parsedOk) {
-            colDocBg = bgOverride->col;
-        }
-    } else if (isEbook) {
-        ParsedColor* bgOverride = GetPrefsColor(gSettings->eBookUI.windowBgCol);
-        if (bgOverride->parsedOk) {
-            colDocBg = bgOverride->col;
-        }
-    } else if (isPdf) {
-        ParsedColor* bgOverride = GetPrefsColor(gSettings->fixedPageUI.windowBgCol);
-        if (bgOverride->parsedOk) {
-            colDocBg = bgOverride->col;
-        }
+    }
+    ParsedColor* bgOverride = GetPrefsColor(CanvasBgColSetting(engine));
+    if (bgOverride->parsedOk) {
+        colDocBg = bgOverride->col;
     }
 
     // per-document background color from FileState overrides everything
@@ -3224,9 +3135,11 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
     if (win->fwdSearchMark.show) {
         PaintForwardSearchMark(win, &gfx);
     }
+    PaintFindFlash(win, &gfx);
 
     PaintKeyboardLinkTargets(win, &gfx);
     PaintKeyboardTextCaret(win, &gfx);
+    ProgressBarPaint(win, &gfx);
 
     if (!rendering) {
         DebugShowLinks(dm, hdc);
@@ -3234,6 +3147,20 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
         if (win->showPageBoxes) {
             PaintPdfPageBoxes(dm, hdc);
         }
+    }
+    if (TempStr msg = FolderLoadingMessageTemp(curTab)) {
+        PlatformFont* font = GetUserGuiFont(StrL("MS Shell Dlg"), DpiScale(14));
+        Size text = PlatformFontMeasureText(font, msg);
+        int pad = DpiScale(8);
+        int dx = std::min(screen.dx, text.dx + 2 * pad);
+        int dy = std::min(screen.dy, text.dy + 2 * pad);
+        Rect box((screen.dx - dx) / 2, (screen.dy - dy) / 2, dx, dy);
+        gfx.FillRect(box, ThemeMainWindowBackgroundColor());
+        Rect label = box;
+        label.Inflate(-std::min(pad, dx / 2), 0);
+        u32 flags = gfxTextCenter | gfxTextVCenter | gfxTextEllipsis | (isRtl ? gfxTextRtl : 0);
+        gfx.DrawText(msg, label, flags, font, ThemeWindowTextColor());
+        shouldPaint = true;
     }
     // Empty viewport (narrow page on a canvas sized by a wider one): the last
     // frame is stale after a reload or jump. Flush the background. Issue #6136.
@@ -3301,6 +3228,8 @@ static void OnPaintDocument(MainWindow* win) {
         HdcFillRect(hdc, ToRect(ps.rcPaint), GetStockBrush(WHITE_BRUSH));
     } else {
         bool shouldPaint = DrawDocument(win, win->buffer->GetDC(), ToRect(ps.rcPaint));
+        // the in-place free text box shows the page under it
+        FreeTextInPlaceEditCanvasPainted(win);
         // Flush when the focus ring is needed so DrawFocusRect is not XOR'd
         // on top of a stale frame that already had a ring.
         bool showFocus = CanvasShouldShowKeyboardFocus(win);
@@ -3614,14 +3543,17 @@ static int WheelPageTurnDelta(MainWindow* win, int delta) {
 }
 
 static void WheelTurnPage(MainWindow* win, int dir) {
+    if (dir == 0) {
+        return;
+    }
     if (dir > 0) {
         win->ctrl->GoToPrevPage();
-    } else if (dir < 0) {
+    } else {
         win->ctrl->GoToNextPage();
     }
-    if (dir != 0) {
-        ReadAloudOnUserViewChanged(win);
-    }
+    StopSmoothScroll(win);
+    win->wheelAccumDelta = 0;
+    ReadAloudOnUserViewChanged(win);
 }
 
 // Fit Content used to turn the mouse wheel into page flipping in every view mode.
@@ -3644,12 +3576,11 @@ static bool FitContentWheelFlipsPage(DisplayModel* dm) {
     return true;
 }
 
-// Comics decode slowly. Queued wheel notches after a page turn skip unread
-// pages (#6144). Allow another turn only after the current page is on screen
-// and a short gap has passed.
+// When scrolling off the edge of a zoomed-in comic, queued notches can skip
+// unread pages (#6144). Wait for the new page to render and for a short gap.
 constexpr double kWheelPageTurnGapMs = 250;
 
-static bool WheelMayTurnPage(MainWindow* win) {
+static bool WheelMayTurnAtEdge(MainWindow* win) {
     DisplayModel* dm = win->AsFixed();
     if (!dm || !dm->GetEngine() || !dm->GetEngine()->isImageCollection) {
         return true;
@@ -3661,12 +3592,6 @@ static bool WheelMayTurnPage(MainWindow* win) {
         return false;
     }
     return true;
-}
-
-static void OnWheelPageTurn(MainWindow* win) {
-    StopSmoothScroll(win);
-    win->wheelAccumDelta = 0;
-    win->wheelPageTurnTime = TimeGet();
 }
 
 // Mouse-wheel on the citation-hover popup (cursor still on the citation
@@ -3760,7 +3685,7 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
 
     bool hScroll = (LOWORD(wp) & MK_SHIFT) || IsShiftPressed();
     bool vScroll = !hScroll;
-    bool isCont = !IsContinuous(win->ctrl->GetDisplayMode());
+    bool isCont = IsContinuous(win->ctrl->GetDisplayMode());
 
     // logf("delta: %d, accumDelta: %d, hscroll: %d, continuous: %d, gDeltaPerLine: %d\n", (int)delta,
     // win->wheelAccumDelta,
@@ -3801,8 +3726,9 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
 
-    // fit content: flip page on wheel, regardless of scrollbar state
-    if (vScroll && dm && FitContentWheelFlipsPage(dm) && IsSingle(dm->GetDisplayMode())) {
+    // fit content: flip page on wheel, regardless of scrollbar state (in the
+    // continuous views only if gFitContentWheelFlipsPageInContinuous)
+    if (vScroll && dm && FitContentWheelFlipsPage(dm)) {
         WheelTurnPage(win, WheelPageTurnDir(win, delta, WheelPageTurnDelta(win, delta)));
         return 0;
     }
@@ -3982,7 +3908,7 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
     }
     // in non-continuous mode flip page if necessary (ScrollEdgeTurnsPage off:
     // stay on this page, it is changed by keyboard / toolbar / scrollbar only)
-    if (!vScroll || !isCont || !gSettings->scrollEdgeTurnsPage) {
+    if (!vScroll || isCont || !gSettings->scrollEdgeTurnsPage) {
         return 0;
     }
     bool didScroll = WheelScrollPosOrTarget(win) != prevScrollPos;
@@ -4003,7 +3929,7 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
         return 0;
     }
     win->wheelEdgeAccumDelta = 0;
-    if (!WheelMayTurnPage(win)) {
+    if (!WheelMayTurnAtEdge(win)) {
         win->wheelAccumDelta = 0;
         return 0;
     }
@@ -4018,7 +3944,9 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
     } else {
         win->ctrl->GoToNextPage();
     }
-    OnWheelPageTurn(win);
+    StopSmoothScroll(win);
+    win->wheelAccumDelta = 0;
+    win->wheelPageTurnTime = TimeGet();
     ReadAloudOnUserViewChanged(win);
 
     return 0;
@@ -4060,22 +3988,6 @@ static LRESULT CanvasOnMouseHWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM 
 static u32 LowerU64(ULONGLONG v) {
     u32 res = (u32)v;
     return res;
-}
-
-__unused static Str GiFlagsToStr(DWORD flags) {
-    switch (flags) {
-        case 0:
-            return StrL("");
-        case GF_BEGIN:
-            return StrL("GF_BEGIN");
-        case GF_INERTIA:
-            return StrL("GF_INERTIA");
-        case GF_END:
-            return StrL("GF_END");
-        case GF_INERTIA | GF_END:
-            return StrL("GF_INERTIA  | GF_END");
-    }
-    return StrL("unknown");
 }
 
 static LRESULT OnGesture(MainWindow* win, UINT msg, WPARAM wp, LPARAM lp) {
@@ -4191,8 +4103,6 @@ static LRESULT OnGesture(MainWindow* win, UINT msg, WPARAM wp, LPARAM lp) {
                 // on left / right flick, go to next / prev page
                 // unless we can pan/scroll the document
                 bool isFlickX = (gi.dwFlags & GF_INERTIA) && (abs(deltaX) > abs(deltaY)) && (abs(deltaX) > 26);
-                // logf("OnGesture: GID_PAN, flags: %d (%s), dx: %d, dy: %d, isFlick: %d\n", gi.dwFlags,
-                // GiFlagsToStr(gi.dwFlags), deltaX, deltaY, (int)isFlickX);
                 bool flipPage = false;
                 if (!dm->NeedHScroll()) {
                     // if the page is fully visible
@@ -4301,14 +4211,17 @@ constexpr UINT WM_POINTERDOWN = 0x0246;
 constexpr UINT WM_POINTERUP = 0x0247;
 constexpr UINT WM_POINTERUPDATE = 0x0245;
 #endif
+#ifndef DM_POINTERHITTEST
+constexpr UINT DM_POINTERHITTEST = 0x0250;
+#endif
 
 // POINTER_INPUT_TYPE values
 constexpr int kSumatraPtTouch = 2;
 constexpr int kSumatraPtPen = 3;
+constexpr int kSumatraPtTouchpad = 5;
 
 // pointer message flags (in HIWORD of wParam)
 constexpr int kSumatraPointerMessageFlagInContact = 0x0004;
-constexpr int kSumatraPointerMessageFlagFirstButton = 0x0010;
 
 // dynamically loaded pointer API (Windows 8+)
 // Local ABI declarations keep the Windows 7 build target while using Win8 APIs.
@@ -4477,6 +4390,246 @@ static bool OnPointerMessage(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, LP
         return true;
     }
     return false;
+}
+
+static constexpr UINT_PTR kTouchpadTimerId = 20;
+// Request the shortest interval rather than rounding past a system timer tick.
+static constexpr UINT kTouchpadFrameMs = USER_TIMER_MINIMUM;
+static constexpr u64 kTouchpadIdleTimeoutMs = 500;
+static constexpr WCHAR kTouchpadProp[] = L"SumatraPDF.CanvasTouchpad";
+
+static DisplayModel* TouchpadModel(MainWindow* win) {
+    DisplayModel* dm = win && !win->isBeingClosed ? win->AsFixed() : nullptr;
+    if (!dm || win->InPresentation() || gSettings->mouseWheelTurnsPage || !IsContinuous(dm->GetDisplayMode())) {
+        return nullptr;
+    }
+    return dm;
+}
+
+void ScrollCanvasFromTouchpad(MainWindow* win, Point delta) {
+    DisplayModel* dm = TouchpadModel(win);
+    if (!dm || (delta.x == 0 && delta.y == 0)) {
+        return;
+    }
+    StopSmoothScroll(win);
+    ReadingAutoScrollStop(win);
+    if (delta.x != 0 && dm->NeedHScroll()) {
+        dm->ScrollXBy(delta.x);
+    }
+    if (delta.y != 0) {
+        if (dm->NeedVScroll()) {
+            dm->ScrollYBy(delta.y, false);
+        }
+        OnDocumentVerticalScrollIntent(win, delta.y > 0);
+    }
+    win->scrollTargetY = dm->yOffset();
+    ReadAloudOnUserViewChanged(win);
+}
+
+struct TouchpadGesture {
+    bool manipulating = false;
+    u64 lastContactMs = 0;
+
+    bool ShouldEnd(DIRECTMANIPULATION_STATUS status, u64 now) {
+        if (status == DIRECTMANIPULATION_RUNNING || status == DIRECTMANIPULATION_INERTIA) {
+            manipulating = true;
+            return false;
+        }
+        if (status == DIRECTMANIPULATION_DISABLED) {
+            return true;
+        }
+        if (manipulating) {
+            return status == DIRECTMANIPULATION_READY;
+        }
+        // An unrecognized contact, such as a tap, may leave the viewport idle.
+        bool idle = status == DIRECTMANIPULATION_ENABLED || status == DIRECTMANIPULATION_READY;
+        return idle && now - lastContactMs >= kTouchpadIdleTimeoutMs;
+    }
+};
+
+#if IS_DEBUG
+bool TouchpadGesture_UnitTest() {
+    TouchpadGesture gesture;
+    if (gesture.ShouldEnd(DIRECTMANIPULATION_ENABLED, 490)) {
+        return false;
+    }
+    gesture.lastContactMs = 490;
+    if (gesture.ShouldEnd(DIRECTMANIPULATION_READY, 510) || !gesture.ShouldEnd(DIRECTMANIPULATION_READY, 990)) {
+        return false;
+    }
+    return !gesture.ShouldEnd(DIRECTMANIPULATION_RUNNING, 995) &&
+           !gesture.ShouldEnd(DIRECTMANIPULATION_SUSPENDED, 1000) &&
+           !gesture.ShouldEnd(DIRECTMANIPULATION_INERTIA, 1010) && gesture.ShouldEnd(DIRECTMANIPULATION_READY, 1020);
+}
+#endif
+
+struct CanvasTouchpad {
+    HWND hwnd;
+    AutoReleaseComPtr<IDirectManipulationManager> manager;
+    AutoReleaseComPtr<IDirectManipulationUpdateManager> updater;
+    AutoReleaseComPtr<IDirectManipulationViewport> viewport;
+    AutoReleaseComPtr<IDirectManipulationContent> content;
+    bool activated = false;
+    bool ticking = false;
+    RECT bounds{};
+    u64 tabId = 0;
+    DisplayModel* model = nullptr;
+    PointF appliedOffset;
+    float lastScale = 1.f;
+    bool pinching = false;
+    TouchpadGesture gesture;
+
+    explicit CanvasTouchpad(HWND hwnd) : hwnd(hwnd) {}
+    ~CanvasTouchpad();
+    bool Open();
+    bool Begin(DisplayModel* dm, u64 currentTabId, UINT32 id);
+    void Tick(MainWindow* win);
+    void End();
+};
+
+CanvasTouchpad::~CanvasTouchpad() {
+    KillTimer(hwnd, kTouchpadTimerId);
+    if (viewport) {
+        viewport->Abandon();
+    }
+    if (activated) {
+        manager->Deactivate(hwnd);
+    }
+}
+
+bool CanvasTouchpad::Open() {
+    auto config = (DIRECTMANIPULATION_CONFIGURATION)(DIRECTMANIPULATION_CONFIGURATION_INTERACTION |
+                                                     DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_X |
+                                                     DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_Y |
+                                                     DIRECTMANIPULATION_CONFIGURATION_TRANSLATION_INERTIA |
+                                                     DIRECTMANIPULATION_CONFIGURATION_RAILS_X |
+                                                     DIRECTMANIPULATION_CONFIGURATION_RAILS_Y |
+                                                     DIRECTMANIPULATION_CONFIGURATION_SCALING);
+    auto options = (DIRECTMANIPULATION_VIEWPORT_OPTIONS)(DIRECTMANIPULATION_VIEWPORT_OPTIONS_MANUALUPDATE |
+                                                         DIRECTMANIPULATION_VIEWPORT_OPTIONS_DISABLEPIXELSNAPPING);
+    if (!manager.Create(__uuidof(DirectManipulationManager)) ||
+        FAILED(manager->GetUpdateManager(IID_PPV_ARGS(&updater))) ||
+        FAILED(manager->CreateViewport(nullptr, hwnd, IID_PPV_ARGS(&viewport))) ||
+        FAILED(viewport->GetPrimaryContent(IID_PPV_ARGS(&content))) ||
+        FAILED(viewport->ActivateConfiguration(config)) || FAILED(viewport->SetViewportOptions(options)) ||
+        FAILED(manager->Activate(hwnd))) {
+        return false;
+    }
+    activated = true;
+    return true;
+}
+
+bool CanvasTouchpad::Begin(DisplayModel* dm, u64 currentTabId, UINT32 id) {
+    if (ticking && (model != dm || tabId != currentTabId)) {
+        End();
+    }
+    if (!ticking &&
+        (!GetClientRect(hwnd, &bounds) || IsRectEmpty(&bounds) || FAILED(viewport->SetViewportRect(&bounds)) ||
+         FAILED(viewport->Enable()) || FAILED(updater->Update(nullptr)) ||
+         !SetTimer(hwnd, kTouchpadTimerId, kTouchpadFrameMs, nullptr))) {
+        return false;
+    }
+    if (FAILED(viewport->SetContact(id))) {
+        if (!ticking) {
+            KillTimer(hwnd, kTouchpadTimerId);
+        }
+        return false;
+    }
+    gesture.lastContactMs = GetTickCount64();
+    ticking = true;
+    model = dm;
+    tabId = currentTabId;
+    return true;
+}
+
+void CanvasTouchpad::End() {
+    KillTimer(hwnd, kTouchpadTimerId);
+    ticking = false;
+    model = nullptr;
+    gesture = {};
+    viewport->ReleaseAllContacts();
+    viewport->Stop();
+    viewport->ZoomToRect(0.f, 0.f, (float)bounds.right, (float)bounds.bottom, FALSE);
+    appliedOffset = {};
+    lastScale = 1.f;
+    pinching = false;
+}
+
+void CanvasTouchpad::Tick(MainWindow* win) {
+    if (!ticking) {
+        return;
+    }
+    DisplayModel* dm = TouchpadModel(win);
+    DIRECTMANIPULATION_STATUS status;
+    float transform[6];
+    WindowTab* tab = dm ? win->CurrentTab() : nullptr;
+    if (!tab || dm != model || tab->lifetimeId != tabId || FAILED(updater->Update(nullptr)) ||
+        FAILED(viewport->GetStatus(&status)) || FAILED(content->GetContentTransform(transform, dimofi(transform)))) {
+        End();
+        return;
+    }
+
+    float scale = transform[0];
+    PointF offset = {transform[4], transform[5]};
+    Point delta{};
+    float zoom = 0.f;
+    if (scale > 0.f && fabsf(scale - lastScale) > 0.00001f) {
+        pinching = true;
+        zoom = limitValue(dm->GetZoomVirtual(true) * scale / lastScale, kZoomMin, kZoomMax);
+        lastScale = scale;
+    } else if (!pinching) {
+        // Keep fractional movement until enough has accumulated for a pixel.
+        delta = Point((int)(appliedOffset.x - offset.x), (int)(appliedOffset.y - offset.y));
+        appliedOffset.x -= (float)delta.x;
+        appliedOffset.y -= (float)delta.y;
+    }
+
+    // The viewport reports when a gesture and its inertia have finished.
+    if (gesture.ShouldEnd(status, GetTickCount64())) {
+        End();
+    }
+    if (zoom > 0.f && zoom != dm->GetZoomVirtual(true)) {
+        StopSmoothScroll(win);
+        Point anchor = HwndGetCursorPos(hwnd);
+        SmartZoom(win, zoom, &anchor, false);
+        return;
+    }
+    ScrollCanvasFromTouchpad(win, delta);
+}
+
+// Direct Manipulation only sends DM_POINTERHITTEST to a window it has been activated for, so it's
+// created and activated together with the canvas window (WM_CREATE), not on the first contact
+static CanvasTouchpad* GetOrCreateCanvasTouchpad(HWND hwnd) {
+    auto* touchpad = (CanvasTouchpad*)GetPropW(hwnd, kTouchpadProp);
+    if (!touchpad) {
+        touchpad = new CanvasTouchpad(hwnd);
+        if (!touchpad->Open() || !SetPropW(hwnd, kTouchpadProp, touchpad)) {
+            delete touchpad;
+            return nullptr;
+        }
+    }
+    return touchpad;
+}
+
+static bool HandleTouchpadContact(MainWindow* win, HWND hwnd, WPARAM wp) {
+    DisplayModel* dm = TouchpadModel(win);
+    WindowTab* tab = dm ? win->CurrentTab() : nullptr;
+    if (!tab) {
+        return false;
+    }
+    EnsurePointerApiLoaded();
+    UINT32 id = LOWORD(wp);
+    DWORD type = 0;
+    if (!DynGetPointerType || !DynGetPointerType(id, &type) || type != kSumatraPtTouchpad) {
+        return false;
+    }
+
+    u64 tabId = tab->lifetimeId;
+    auto* touchpad = GetOrCreateCanvasTouchpad(hwnd);
+    if (!touchpad) {
+        return false;
+    }
+    return touchpad->Begin(dm, tabId, id);
 }
 
 static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -4750,38 +4903,8 @@ static void OnPaintDocumentStatus(MainWindow* win) {
     if (filePath) {
         TempStr msg;
         if (tab->loadState == WindowTab::LoadState::Loading || tab->loadState == WindowTab::LoadState::LoadedPending) {
-            TempStr basename = path::GetBaseNameTemp(filePath);
-            // prefer network-drive copy progress when available (set by
-            // OnFileCopyProgress); the 1s loading timer only invalidates and
-            // re-reads these fields so it does not replace the copy message
-            if (tab->loadCopyBytesCopied >= 0) {
-                TempStr copied = str::FormatSizeShortTemp(tab->loadCopyBytesCopied, nullptr);
-                if (tab->loadCopyBytesTotal > 0) {
-                    TempStr total = str::FormatSizeShortTemp(tab->loadCopyBytesTotal, nullptr);
-                    msg = fmt(Tr("Copying %s: %s / %s").s, basename, copied, total);
-                } else {
-                    msg = fmt(Tr("Copying %s: %s").s, basename, copied);
-                }
-            } else {
-                msg = fmt(Tr("Loading %s ...").s, basename);
-            }
-            if (tab->loadStartedAt != 0) {
-                u64 elapsedSecs = (GetTickCount64() - tab->loadStartedAt) / 1000;
-                if (elapsedSecs > 0) {
-                    TempStr elapsed;
-                    u64 hours = elapsedSecs / 3600;
-                    u64 minutes = (elapsedSecs % 3600) / 60;
-                    u64 seconds = elapsedSecs % 60;
-                    if (hours > 0) {
-                        elapsed = fmt("%dh %dm %ds", hours, minutes, seconds);
-                    } else if (minutes > 0) {
-                        elapsed = fmt("%dm %ds", minutes, seconds);
-                    } else {
-                        elapsed = fmt("%ds", seconds);
-                    }
-                    msg = fmt("%s %s", msg, elapsed);
-                }
-            }
+            // the 1s loading timer re-reads the copy progress and elapsed time
+            msg = LoadingMessageTemp(tab);
             u32 flags = gfxTextCenter | gfxTextVCenter | (IsUIRtl() ? gfxTextRtl : 0);
             gfx->DrawText(msg, HwndClientRect(win->hwndCanvas), flags, fontRightTxt, ThemeWindowTextColor());
         } else {
@@ -5015,6 +5138,13 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
             }
             break;
 
+        case kFindFlashTimerID:
+            if (!FindFlashStep(win)) {
+                KillTimer(hwnd, kFindFlashTimerID);
+            }
+            ScheduleRepaint(win, 0);
+            break;
+
         case kReadAloudHighlightTimerID:
             if (GetReadAloudSourceTab()) {
                 TtsProcessEvents();
@@ -5035,34 +5165,23 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
 
         case kAutoReloadTimerID: {
             KillTimer(hwnd, kAutoReloadTimerID);
-            auto* tab = win->CurrentTab();
-            if (tab && tab->reloadOnFocus) {
-                if (tab->ignoreNextAutoReload) {
-                    // consume the save-triggered watcher event; do not leave
-                    // reloadOnFocus set or a later tab focus would reload
-                    tab->ignoreNextAutoReload = false;
-                    tab->reloadOnFocus = false;
-                } else if (IsThreadInMenuMode() || AutoReloadFileStillChanging(tab)) {
-                    // an open menu's nested loop dispatches this timer while
-                    // OnWindowContextMenu still holds the controller, engine and
-                    // page element it cached: reload once the menu is gone.
-                    // a writer (LaTeX etc.) is still producing the file: reloading
-                    // now shows a half-written document ("cannot find startxref",
-                    // "document has no pages") and costs a second reload once the
-                    // write finishes. Wait for it to go quiet instead.
-                    SetTimer(hwnd, kAutoReloadTimerID, kAutoReloadDelayInMs, nullptr);
-                } else {
-                    // timer-driven: never ask for a password here (#3493)
-                    ReloadDocument(win, true, false);
-                }
+            auto trigger = IsThreadInMenuMode() ? AutoReloadTrigger::TimerInMenu : AutoReloadTrigger::Timer;
+            auto action = DecideAutoReload(win->CurrentTab(), trigger);
+            if (action == AutoReloadAction::Retry) {
+                SetTimer(hwnd, kAutoReloadTimerID, kAutoReloadDelayInMs, nullptr);
+            } else if (action == AutoReloadAction::Reload) {
+                // A timer must never ask for a password (#3493).
+                AutoReloadDocument(win, false);
             }
             break;
         }
 
         case kSmoothScrollTimerID: {
             DisplayModel* dm = win->AsFixed();
-            // Window/tab may have changed while the timer was running.
-            if (!dm || !win->scrollAnimActive) {
+            // Window/tab may have changed while the timer was running, or the
+            // layout (display mode, zoom, rotation): the target is stale then.
+            bool sameView = dm && dm == win->scrollAnimDm && dm->viewChanges == win->scrollAnimViewChanges;
+            if (!win->scrollAnimActive || !sameView) {
                 StopSmoothScroll(win);
                 break;
             }
@@ -5236,7 +5355,6 @@ class CanvasDropTarget : public IDropTarget {
         if (url) {
             auto* data = new DownloadAndOpenUrlData();
             data->url = str::Dup(url);
-            data->hwndCanvas = hwnd;
             auto fn = MkFunc0<DownloadAndOpenUrlData>(DownloadAndOpenUrl, data);
             RunAsync(fn, StrL("DownloadAndOpenUrl"));
         }
@@ -5255,9 +5373,32 @@ void RevokeCanvasDropTarget(HWND hwndCanvas) {
     RevokeDragDrop(hwndCanvas);
 }
 
+// The vertical bar marks where the search matches are. Everything that moves
+// them (a search, the current match, zoom, a page change, another tab) repaints
+// the canvas, so each paint brings them up to date (they're cached).
+static void SyncFindScrollMarkers(MainWindow* win) {
+    if (!win->overlayScrollV) {
+        return;
+    }
+    Vec<float> markers;
+    float current = -1;
+    FindScrollMarkers(win, markers, &current);
+    OverlayScrollbarSetFindMarkers(win->overlayScrollV, markers, current, kFindOtherMatchColor,
+                                   FindCurrentMatchColor());
+}
+
 LRESULT CALLBACK WndProcCanvas(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     DpiScope dpiScope(hwnd);
     // messages that don't require win
+
+    if (msg == WM_CREATE) {
+        GetOrCreateCanvasTouchpad(hwnd);
+    }
+    if (msg == WM_NCDESTROY) {
+        delete (CanvasTouchpad*)RemovePropW(hwnd, kTouchpadProp);
+        // the child windows are gone already, and so may be the frame's WM_DESTROY
+        return DefWindowProc(hwnd, msg, wp, lp);
+    }
 
     if (msg == WM_NCCALCSIZE && wp == TRUE) {
         // When overlay/hidden scrollbars are active, SetScrollInfo still adds
@@ -5341,15 +5482,33 @@ LRESULT CALLBACK WndProcCanvas(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return isWheel ? 0 : DefWindowProc(hwnd, msg, wp, lp);
     }
 
-    // reveal/hide the floating overlay toolbar as the mouse approaches the top;
-    // don't consume the message, just observe it
-    if (msg == WM_MOUSEMOVE && win->isToolbarOverlay) {
+    // The caption can take over the pointer before the canvas gets another move.
+    if (win->isToolbarOverlay && (msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE)) {
+        if (msg == WM_MOUSEMOVE) {
+            TrackMouseLeave(hwnd);
+        }
         UpdateOverlayToolbarForMouse(win);
+    }
+    if (msg == WM_PAINT) {
+        SyncFindScrollMarkers(win);
     }
 
     // messages that require win
     switch (msg) {
+        case DM_POINTERHITTEST:
+            if (HandleTouchpadContact(win, hwnd, wp)) {
+                return 0;
+            }
+            return DefWindowProc(hwnd, msg, wp, lp);
+
         case WM_TIMER:
+            if (wp == kTouchpadTimerId) {
+                auto* touchpad = (CanvasTouchpad*)GetPropW(hwnd, kTouchpadProp);
+                if (touchpad) {
+                    touchpad->Tick(win);
+                }
+                return 0;
+            }
             OnTimer(win, hwnd, wp);
             return 0;
 

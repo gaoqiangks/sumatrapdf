@@ -72,6 +72,7 @@ static const i32 gNoDocWhitelist[] = {
     CmdToggleWindowsSearchFilter,
     CmdInvertColors,
     CmdToggleGrayscale,
+    CmdToggleLineWeights,
     CmdFavoriteToggle,
     CmdFavoriteShowInTab,
     CmdEditFavorites,
@@ -93,6 +94,10 @@ static const i32 gNoDocWhitelist[] = {
     CmdSetScreenshotHotkey,
     CmdStopReadAloud,
     CmdSumatraPDFWeb,
+    CmdUploadToServer,
+    CmdDeleteFromServer,
+    CmdImagesToPdf,
+    CmdLocateFile,
     0,
 };
 
@@ -101,6 +106,8 @@ static const i32 gNoDocWhitelist[] = {
 // showing "not supported" (docs/wasm-browser-plan.md).
 static const i32 gHiddenOnWasm[] = {
     CmdRunPDFScript,
+    CmdLocateFile,
+    CmdImagesToPdf,
     // a browser tab can't be minimized
     CmdMinimizeWindow,
     // a browser tab has one canvas, so one window
@@ -214,6 +221,8 @@ static const i32 removeIfNoInternetPerms[] = {
     CmdSumatraPDFWeb,
     CmdOpenFromURL,
     CmdDebugShowDownloadedFonts,
+    CmdUploadToServer,
+    CmdDeleteFromServer,
     0,
 };
 
@@ -271,6 +280,8 @@ static const i32 removeIfNoCopyPerms[] = {
 
 static const i32 removeIfNoDiskAccessPerm[] = {
     CmdRunPDFScript,
+    CmdLocateFile,
+    CmdImagesToPdf,
     CmdNewWindow,
     CmdOpenFile,
     CmdOpenFileNoHistory,
@@ -322,6 +333,7 @@ static const i32 removeIfAnnotsNotSupported[] = {
     // "this engine can be edited and re-saved" support annotations do
     CmdSignDocument,
     CmdDeleteAnnotation,
+    CmdEditAnnotationText,
     CmdShowAnnotations,
     CmdHideAnnotations,
     CmdToggleShowAnnotations,
@@ -402,6 +414,8 @@ static const i32 gBlacklistCommandsFromPalette[] = {
     CmdSetDocumentColorsFollowTheme,
     CmdFileHistory,
     CmdFavorite,
+    CmdUploadToServer,
+    CmdDeleteFromServer,
     0,
 };
 
@@ -459,6 +473,34 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     }
 #endif
     if (cmdId <= CmdFirst) {
+        return CommandVisibility::Hide;
+    }
+
+    // sumatrapdfrestrict.ini wins over every rule below (e.g. the no-document whitelist)
+    if (!HasPermission(Perm::InternetAccess) && CmdIdInList(cmdId, removeIfNoInternetPerms)) {
+        return CommandVisibility::Hide;
+    }
+    if (!HasPermission(Perm::FullscreenAccess) && CmdIdInList(cmdId, removeIfNoFullscreenPerms)) {
+        return CommandVisibility::Hide;
+    }
+    if (!HasPermission(Perm::SavePreferences) && CmdIdInList(cmdId, removeIfNoPrefsPerms)) {
+        return CommandVisibility::Hide;
+    }
+    if (!HasPermission(Perm::PrinterAccess) && (cmdId == CmdPrint || cmdId == CmdPrintSelection)) {
+        return CommandVisibility::Hide;
+    }
+    if (!CanAccessDisk()) {
+        if (CmdIdInList(cmdId, removeIfNoDiskAccessPerm)) {
+            return CommandVisibility::Hide;
+        }
+        if (CmdIdInList(cmdId, removeIfAnnotsNotSupported)) {
+            return CommandVisibility::Hide;
+        }
+        if (IsOpenWithKnownExternalViewerCmd(cmdId)) {
+            return CommandVisibility::Hide;
+        }
+    }
+    if (!HasPermission(Perm::CopySelection) && CmdIdInList(cmdId, removeIfNoCopyPerms)) {
         return CommandVisibility::Hide;
     }
     if (cmdId == CmdDebugToggleDpiOverride && !ctx.debugDpiOverrideAvailable) {
@@ -568,8 +610,22 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (CmdCloseTabsToTheLeft == cmdId) {
         return ctx.canCloseTabsToLeft ? CommandVisibility::Show : CommandVisibility::Hide;
     }
+    int groupCmdId = origCmdId ? origCmdId : cmdId;
+    if (groupCmdId == CmdStripGroupNew) {
+        return ctx.tabCanGroup ? CommandVisibility::Show : CommandVisibility::Hide;
+    }
+    if (groupCmdId == CmdStripGroupAddTab) {
+        // the bare command has no group to add to: menus make one per group
+        bool ok = origCmdId && ctx.tabCanGroup && ctx.nOtherStripGroups > 0;
+        return ok ? CommandVisibility::Show : CommandVisibility::Hide;
+    }
+    if (groupCmdId == CmdStripGroupRemoveTab || groupCmdId == CmdStripGroupToggle ||
+        groupCmdId == CmdStripGroupRename || groupCmdId == CmdStripGroupColor || groupCmdId == CmdStripGroupUngroup ||
+        groupCmdId == CmdStripGroupClose) {
+        return ctx.tabInGroup ? CommandVisibility::Show : CommandVisibility::Hide;
+    }
     if (CmdReopenLastClosedFile == cmdId) {
-        return RecentlyCloseDocumentsCount() > 0 ? CommandVisibility::Show : CommandVisibility::Hide;
+        return RecentlyClosedDocumentsCount() > 0 ? CommandVisibility::Show : CommandVisibility::Hide;
     }
     if (cmdId == CmdTabGroupSave || origCmdId == CmdTabGroupSave) {
         if (surface == CommandSurface::Palette) {
@@ -605,9 +661,8 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         return MapForSurface(CommandVisibility::Disable, surface);
     }
 
-    // The whitelist returns before the permission lists. This command is on
-    // that list, so the internet and prefs checks have to happen here.
-    if (cmdId == CmdSumatraPDFWeb && (!HasPermission(Perm::InternetAccess) || !HasPermission(Perm::SavePreferences))) {
+    // on the whitelist too, so checked before it
+    if ((cmdId == CmdCheckUpdate) && gIsStoreBuild) {
         return CommandVisibility::Hide;
     }
 
@@ -736,7 +791,8 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         if (cmdId == CmdPdfShowInfo || cmdId == CmdPdfBake || cmdId == CmdPdfCompress || cmdId == CmdPdfDecompress ||
             cmdId == CmdPdfEncrypt || cmdId == CmdPdfDecrypt || cmdId == CmdPdfDeletePages ||
             cmdId == CmdTogglePageBoxes || cmdId == CmdToggleEditPDF || cmdId == CmdMergePDF ||
-            cmdId == CmdRunPDFScript || cmdId == CmdSaveTrimmedPagesAs) {
+            cmdId == CmdRunPDFScript || cmdId == CmdSaveTrimmedPagesAs || cmdId == CmdPdfWatermark ||
+            cmdId == CmdPdfAddPageNumbers) {
             return CommandVisibility::Hide;
         }
         // XPS, EPUB, ... (anything MuPDF opened) extract to a new PDF (#6509)
@@ -780,9 +836,26 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         }
     }
 
-    bool isTextSelectCmd = cmdId == CmdSelectTextViaKeyboard || cmdId == CmdExtendSelectionCharLeft ||
-                           cmdId == CmdExtendSelectionCharRight || cmdId == CmdExtendSelectionWordLeft ||
-                           cmdId == CmdExtendSelectionWordRight;
+    // a PDF's annotations as Markdown or CSV; wasm has no files to write them to
+    if (cmdId == CmdExportAnnotations && (OS_WASM || !ctx.isPdf || !ctx.supportsAnnots)) {
+        return CommandVisibility::Hide;
+    }
+
+    // the Markdown export of `cli markdown`; wasm has no files to write it to
+    if (cmdId == CmdExportMarkdown) {
+#if OS_WASM
+        return CommandVisibility::Hide;
+#else
+        bool canExtract = ctx.engineKind == kindEngineMupdf || ctx.engineKind == kindEngineDjVu;
+        if (!canExtract || ctx.isImageCollection) {
+            return CommandVisibility::Hide;
+        }
+#endif
+    }
+
+    bool isTextSelectCmd = cmdId == CmdSelectTextViaKeyboard || cmdId == CmdToggleTextSelecting ||
+                           cmdId == CmdExtendSelectionCharLeft || cmdId == CmdExtendSelectionCharRight ||
+                           cmdId == CmdExtendSelectionWordLeft || cmdId == CmdExtendSelectionWordRight;
     if (isTextSelectCmd) {
         // needs a fixed-page engine with extractable text: image collections
         // have none and CHM / markdown do their own selection (#4684, #4116)
@@ -850,13 +923,13 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     }
 
     if (cmdId == CmdReplaceImage || cmdId == CmdEditImageExternally) {
-#if defined(SUMATRA_NG)
+#if defined(SUMATRA_NG) && OS_WASM
+        // a browser has no other app to edit in, and no file path to replace from
         return CommandVisibility::Hide;
-#else
+#endif
         if (surface == CommandSurface::Palette || !ctx.isPdf) {
             return CommandVisibility::Hide;
         }
-#endif
     }
 
     if (surface == CommandSurface::Palette && ctx.engineKind != kindEngineImage) {
@@ -871,6 +944,12 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
 
     if (cmdId == CmdDeleteAnnotation && !ctx.annotationUnderCursor && !ctx.selectedAnnotation) {
         return MapForSurface(CommandVisibility::Disable, surface);
+    }
+    if (cmdId == CmdEditAnnotationText) {
+        // a form field's value is typed into the field itself
+        Annotation* annot = ctx.annotationUnderCursor ? ctx.annotationUnderCursor : ctx.selectedAnnotation;
+        bool can = AnnotationIsLive(annot) && annot->type != AnnotationType::Widget;
+        return can ? CommandVisibility::Show : MapForSurface(CommandVisibility::Disable, surface);
     }
 
     if (cmdId == CmdUndo || cmdId == CmdRedo) {
@@ -926,39 +1005,9 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         return CommandVisibility::Disable;
     }
 
-    if ((cmdId == CmdCheckUpdate) && gIsStoreBuild) {
-        return CommandVisibility::Hide;
-    }
-
-    if (!HasPermission(Perm::InternetAccess) && CmdIdInList(cmdId, removeIfNoInternetPerms)) {
-        return CommandVisibility::Hide;
-    }
-    if (!HasPermission(Perm::FullscreenAccess) && CmdIdInList(cmdId, removeIfNoFullscreenPerms)) {
-        return CommandVisibility::Hide;
-    }
-    if (!HasPermission(Perm::SavePreferences) && CmdIdInList(cmdId, removeIfNoPrefsPerms)) {
-        return CommandVisibility::Hide;
-    }
-    if (!HasPermission(Perm::PrinterAccess) && (cmdId == CmdPrint || cmdId == CmdPrintSelection)) {
-        return CommandVisibility::Hide;
-    }
     // orig's MenuUpdatePrintItem also relabels the row "&Print... (denied)"
     if (!ctx.allowsPrinting && cmdId == CmdPrint) {
-        return CommandVisibility::Disable;
-    }
-    if (!CanAccessDisk()) {
-        if (CmdIdInList(cmdId, removeIfNoDiskAccessPerm)) {
-            return CommandVisibility::Hide;
-        }
-        if (CmdIdInList(cmdId, removeIfAnnotsNotSupported)) {
-            return CommandVisibility::Hide;
-        }
-        if (IsOpenWithKnownExternalViewerCmd(cmdId)) {
-            return CommandVisibility::Hide;
-        }
-    }
-    if (!HasPermission(Perm::CopySelection) && CmdIdInList(cmdId, removeIfNoCopyPerms)) {
-        return CommandVisibility::Hide;
+        return MapForSurface(CommandVisibility::Disable, surface);
     }
 
     if (!ctx.cursorOnLinkTarget && cmdId == CmdCopyLinkTarget) {
@@ -975,7 +1024,7 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         if (!isRect) {
             return CommandVisibility::Hide;
         }
-        return ctx.allowsPrinting ? CommandVisibility::Show : CommandVisibility::Disable;
+        return ctx.allowsPrinting ? CommandVisibility::Show : MapForSurface(CommandVisibility::Disable, surface);
     }
     if (cmdId == CmdCopySelectionAsImage || cmdId == CmdSaveSelectionAsImage) {
         bool isRect = ctx.hasSelection && !ctx.hasTextSelection;
@@ -1042,7 +1091,8 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     }
 
     if (cmdId == CmdMeasure) {
-#if defined(SUMATRA_NG)
+#if defined(SUMATRA_NG) && OS_WASM
+        // ng: the Measure window needs a window of its own, which wasm has not
         return CommandVisibility::Hide;
 #else
         if (!ctx.isFixedPage) {

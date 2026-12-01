@@ -40,10 +40,10 @@
 #include "SelectionTranslate.h"
 #include "SimpleBrowserWindow.h"
 #include "gui/DialogWidgets.h"
-#include "gui/NativeMsgBox.h"
 #include "resource.h"
 #include "SumatraDialogs.h"
 #include "shared/PdfToolsCommon.h"
+#include "SignatureUI.h"
 
 #include "SumatraLog.h"
 
@@ -127,6 +127,137 @@ void MsgBoxView::OnCancel(MsgBoxView*, gp::Ctx* cx, const gp::ClickEvent*) {
     gp::Notify(cx);
 }
 
+// --- orig's system dialogs as gpui prompts ----------------------------------
+
+// ng: orig asks with MessageBoxW and, for "Unsaved changes", a task dialog.
+// On Windows gpui's prompt is that task dialog. Under the automation channel
+// it is off, so a script gets the port's own dialogs, which it can answer.
+// Elsewhere the port's dialogs are closer to orig's than an NSAlert.
+static bool gNativeMsgBoxOff = false;
+
+static bool NativeMsgBoxEnabled() {
+    return OS_WIN && !gNativeMsgBoxOff && ToolWindowsAvailable();
+}
+
+void NativeMsgBoxSetEnabled(bool enabled) {
+    gNativeMsgBoxOff = !enabled;
+}
+
+// orig's box is owned by the window that asks: the main window, or its tool
+// window that was the active one
+static gp::Window* NativePromptOwner(MainWindow* win) {
+    if (ToolWindow* tw = ToolWindowActiveOf(win)) {
+        if (gp::Window* gw = ToolWindowGpui(tw)) {
+            return gw;
+        }
+    }
+    return win->gpuiWin;
+}
+
+// what each prompt button stands for in orig's return value
+constexpr int kNativePromptMaxButtons = 4;
+
+struct NativePrompt {
+    MainWindow* win = nullptr;
+    Func1<int> onResult;
+    gp::PromptButton buttons[kNativePromptMaxButtons];
+    int results[kNativePromptMaxButtons]{};
+    int n = 0;
+    // the result when the prompt goes away unanswered
+    int unanswered = 0;
+};
+
+struct NativePromptView {
+    static void OnAnswer(NativePromptView*, gp::Ctx*, const gp::PromptResponse* r, int64_t arg);
+};
+
+static gp::Entity<NativePromptView> gNativePromptView;
+
+static void NativePromptAdd(NativePrompt* p, gp::PromptButton b, int result) {
+    p->buttons[p->n] = b;
+    p->results[p->n] = result;
+    p->n++;
+}
+
+void NativePromptView::OnAnswer(NativePromptView*, gp::Ctx*, const gp::PromptResponse* r, int64_t arg) {
+    auto* p = (NativePrompt*)(intptr_t)arg;
+    int res = r->ix >= 0 && r->ix < p->n ? p->results[r->ix] : p->unanswered;
+    logf("NativePrompt: answer %d result %d\n", r->ix, res);
+    MainWindow* win = p->win;
+    Func1<int> onResult = p->onResult;
+    delete p;
+    onResult.Call(res);
+    if (IsMainWindowValid(win)) {
+        AppShellInvalidate(win);
+    }
+}
+
+static void NativePromptShow(NativePrompt* p, gp::PromptLevel level, Str message, Str detail, Str title,
+                             int defaultIx) {
+    gp::Window* owner = NativePromptOwner(p->win);
+    if (!gNativePromptView.IsValid()) {
+        gNativePromptView = gp::EntityNewState<NativePromptView>(owner->app);
+    }
+    gp::PromptOptions opts;
+    opts.title = ToGpui(title);
+    opts.defaultIx = defaultIx;
+    opts.rtl = trans::IsCurrLangRtl();
+    gp::Listener onAnswer = gp::ListenTo(gNativePromptView, &NativePromptView::OnAnswer, (int64_t)(intptr_t)p);
+    gp::WindowPrompt(owner, level, ToGpui(message), ToGpui(detail), p->buttons, p->n, onAnswer, &opts);
+}
+
+// a task dialog button's mnemonic, as MessageBoxW's &Yes / &No
+static Str PromptMnemonic(Str label) {
+    return fmt("&%s", label);
+}
+
+// MessageBoxW(owner, text, caption, flags); onResult gets its return value.
+// The text is the content, not the bigger main instruction, as in a message box.
+static void NativeMsgBox(MainWindow* win, Str text, Str caption, uint flags, Func1<int> onResult) {
+    auto* p = new NativePrompt();
+    p->win = win;
+    p->onResult = onResult;
+    p->unanswered = MbRetCancel;
+    uint kind = flags & 0xf;
+    if (kind == MbYesNo || kind == MbYesNoCancel) {
+        NativePromptAdd(p, gp::PromptButton::New(ToGpui(PromptMnemonic(Tr("Yes")))), MbRetYes);
+        NativePromptAdd(p, gp::PromptButton::New(ToGpui(PromptMnemonic(Tr("No")))), MbRetNo);
+        if (kind == MbYesNoCancel) {
+            NativePromptAdd(p, gp::PromptButton::Cancel(ToGpui(Tr("Cancel"))), MbRetCancel);
+        }
+    } else if (kind == MbOkCancel) {
+        NativePromptAdd(p, gp::PromptButton::Ok(ToGpui(Tr("OK"))), MbRetOk);
+        NativePromptAdd(p, gp::PromptButton::Cancel(ToGpui(Tr("Cancel"))), MbRetCancel);
+    } else {
+        // MB_OK: Esc closes the box, which a prompt allows for Cancel only
+        NativePromptAdd(p, gp::PromptButton::Cancel(ToGpui(Tr("OK"))), MbRetOk);
+        p->unanswered = MbRetOk;
+    }
+    gp::PromptLevel level = gp::PromptLevel::Info;
+    uint icon = flags & 0xf0;
+    if (icon == MbIconError) {
+        level = gp::PromptLevel::Critical;
+    } else if (icon == MbIconWarning) {
+        level = gp::PromptLevel::Warning;
+    }
+    NativePromptShow(p, level, {}, text, caption, 0);
+}
+
+// orig's ShouldSaveAnnotationsDialog; onChoice gets a SaveChoice
+static void NativeUnsavedDialog(MainWindow* win, Str fileName, Func1<int> onChoice) {
+    auto* p = new NativePrompt();
+    p->win = win;
+    p->onResult = onChoice;
+    // as orig: a dialog that could not be shown discards
+    p->unanswered = (int)SaveChoice::Discard;
+    NativePromptAdd(p, gp::PromptButton::New(ToGpui(Tr("&Save to existing PDF"))), (int)SaveChoice::SaveExisting);
+    NativePromptAdd(p, gp::PromptButton::New(ToGpui(Tr("Save to &new PDF"))), (int)SaveChoice::SaveNew);
+    NativePromptAdd(p, gp::PromptButton::New(ToGpui(Tr("&Discard changes"))), (int)SaveChoice::Discard);
+    NativePromptAdd(p, gp::PromptButton::Cancel(ToGpui(Tr("&Cancel"))), (int)SaveChoice::Cancel);
+    Str instr = fmt(Tr("Unsaved changes in '%s'").s, fileName);
+    NativePromptShow(p, gp::PromptLevel::Info, instr, Tr("Save changes?"), Tr("Unsaved changes"), p->n - 1);
+}
+
 void MsgBox(MainWindow* win, Str text, Str caption, uint flags, Func1<int> onResult) {
     // a second message box would drop the first one's answer on the floor
     if (gMsgBox.visible) {
@@ -140,14 +271,12 @@ void MsgBox(MainWindow* win, Str text, Str caption, uint flags, Func1<int> onRes
         onResult.Call(MbRetCancel);
         return;
     }
-#if OS_WIN
     // orig's MessageBoxW, where the system's box can be shown
     if (NativeMsgBoxEnabled()) {
         logf("MsgBox (system): '%s' / '%s' flags 0x%x\n", caption, text, flags);
         NativeMsgBox(win, text, len(caption) > 0 ? caption : Str(kAppName), flags, onResult);
         return;
     }
-#endif
     gMsgBox.win = win;
     gMsgBox.host = ToolWindowActiveOf(win);
     gMsgBox.text = str::Dup(text);
@@ -155,6 +284,7 @@ void MsgBox(MainWindow* win, Str text, Str caption, uint flags, Func1<int> onRes
     gMsgBox.flags = flags;
     gMsgBox.onResult = onResult;
     gMsgBox.visible = true;
+    DialogsTrackFrameDialog(IsMsgBoxVisible, [] { return gMsgBox.win; }, CancelMsgBox);
     logf("MsgBox: '%s' / '%s' flags 0x%x\n", caption, text, flags);
     AppShellInvalidate(win);
 }
@@ -574,12 +704,19 @@ static gp::El* DlgWindowFitTo(DlgWindowEntry* e, gp::Ctx* cx, gp::El* col, float
     return gp::Div(cx->a)->FlexCol()->SizeFull()->Child(col);
 }
 
-float DlgWinTextDx(gp::Ctx* cx, Str label) {
-    DlgWindowEntry* e = DlgWindowEntryOf(cx->win);
-    int dpi = std::max(e ? AppShellWindowDpi(e->win) : 96, 96);
+float DlgWinTextDx(gp::Ctx* cx, Str label, float fontPx) {
     TempStr noAmp = str::ReplaceTemp(label, StrL("&"), StrL(""));
+    if (cx && cx->win && cx->win->paint.pa && len(noAmp) > 0 && fontPx > 0) {
+        return gp::MeasureText(&cx->win->paint, ToGpui(noAmp), fontPx, 0).w;
+    }
+    DlgWindowEntry* e = cx ? DlgWindowEntryOf(cx->win) : nullptr;
+    int dpi = std::max(e ? AppShellWindowDpi(e->win) : 96, 96);
     int dx = PlatformFontMeasureText(GetDefaultGuiFont(), noAmp).dx;
-    return (float)dx * 96.f / (float)dpi;
+    float dips = (float)dx * 96.f / (float)dpi;
+    if (fontPx > 0 && kDlgWinFontPx > 0) {
+        dips *= fontPx / kDlgWinFontPx;
+    }
+    return dips;
 }
 
 gp::El* DlgWinContent(gp::Ctx* cx, gp::El* col) {
@@ -601,10 +738,16 @@ gp::El* DialogsBuild(MainWindow* win, gp::Ctx* cx) {
     if (gp::El* e = GoToPageDialogBuild(win, cx)) {
         return e;
     }
+    if (gp::El* e = RenameStripGroupDialogBuild(win, cx)) {
+        return e;
+    }
     if (gp::El* e = AddFavoriteDialogBuild(win, cx)) {
         return e;
     }
     if (gp::El* e = OpenFromUrlDialogBuild(win, cx)) {
+        return e;
+    }
+    if (gp::El* e = SumatraPDFWebDialogBuild(win, cx)) {
         return e;
     }
     if (gp::El* e = PropertiesDialogBuild(win, cx)) {
@@ -638,6 +781,9 @@ gp::El* DialogsBuild(MainWindow* win, gp::Ctx* cx) {
         return e;
     }
     if (gp::El* e = BrightnessContrastDialogBuild(win, cx)) {
+        return e;
+    }
+    if (gp::El* e = SignatureDialogBuild(win, cx)) {
         return e;
     }
     if (gp::El* e = PDFScriptDialogBuild(win, cx)) {
@@ -688,8 +834,13 @@ gp::El* DialogsBuild(MainWindow* win, gp::Ctx* cx) {
     return MsgBoxBuild(win, cx);
 }
 
+static bool DialogKeysElsewhere(MainWindow* win);
+
 // orig's dialogs with a list let Up / Down drive it from anywhere in the dialog
-bool DialogsOnArrowKey(MainWindow*, int dir, bool editFocused) {
+bool DialogsOnArrowKey(MainWindow* win, int dir, bool editFocused) {
+    if (DialogKeysElsewhere(win)) {
+        return false;
+    }
     if (ConfigureRestrictedUseMoveSelection(dir)) {
         return true;
     }
@@ -714,30 +865,89 @@ bool DialogsOnArrowKey(MainWindow*, int dir, bool editFocused) {
     return AdvancedSettingsMoveSelection(dir);
 }
 
+// a dialog drawn inside its main window (tool windows off: wasm, plugin mode)
+// stays "visible" after that window is gone, blocking every window's shortcuts
+struct FrameDialog {
+    bool (*isFrameVisible)();
+    MainWindow* (*owner)();
+    void (*close)();
+};
+static Vec<FrameDialog> gFrameDialogs;
+
+// called by a dialog each time it shows; remembered once
+void DialogsTrackFrameDialog(bool (*isFrameVisible)(), MainWindow* (*owner)(), void (*close)()) {
+    for (FrameDialog& d : gFrameDialogs) {
+        if (d.isFrameVisible == isFrameVisible && d.owner == owner && d.close == close) {
+            return;
+        }
+    }
+    VecAppend(gFrameDialogs, FrameDialog{isFrameVisible, owner, close});
+}
+
+// `win` is closing: close the dialogs drawn inside it while they can still use it
+void DialogsCloseFrameDialogsFor(MainWindow* win) {
+    for (int i = 0; i < len(gFrameDialogs); i++) {
+        FrameDialog d = gFrameDialogs[i];
+        if (d.isFrameVisible() && d.owner() == win) {
+            d.close();
+        }
+    }
+}
+
+// Every dialog drawn in a frame is up in another window: orig's dialogs are
+// modal only to their owner, so win keeps its keys. Dialogs that don't track
+// their owner keep every window's keys.
+static bool DialogKeysElsewhere(MainWindow* win) {
+    if (IsSimpleBrowserWindowVisible() || IsAIChatNotInstalledDialogVisible() || IsSavePathDialogVisible()) {
+        return false;
+    }
+    bool elsewhere = false;
+    for (FrameDialog& d : gFrameDialogs) {
+        if (!d.isFrameVisible()) {
+            continue;
+        }
+        if (d.owner() == win) {
+            return false;
+        }
+        elsewhere = true;
+    }
+    return elsewhere;
+}
+
+static bool MsgBoxUpIn(MainWindow* win) {
+    return IsMsgBoxVisible() && gMsgBox.win == win;
+}
+
 DialogAccels DialogsAccelTable(MainWindow* win) {
+    if (DialogKeysElsewhere(win)) {
+        return DialogAccels::All;
+    }
     // Only the properties window and its children use the edit table
     if (IsPropertiesDialogVisible()) {
         return DialogAccels::Edit;
     }
     bool any = IsMsgBoxVisible() || IsSimpleBrowserWindowVisible() || IsAIChatNotInstalledDialogVisible() ||
                IsSelectionTranslateDialogVisible() || IsAboutWindowVisible() || IsAddFavoriteDialogVisible() ||
-               IsOpenFromUrlDialogVisible() || IsGoToPageDialogVisible() || IsTabGroupsDialogVisible() ||
-               IsGetPasswordDialogVisible() || IsCustomZoomDialogVisible() || IsChangeScrollbarDialogVisible() ||
-               IsChangeLanguageDialogVisible() || IsChangeThemeDialogVisible() || IsChangeColorDialogVisible() ||
-               IsBrightnessContrastDialogVisible() || IsPDFScriptDialogVisible() || IsInverseSearchDialogVisible() ||
-               IsSignDocumentDialogVisible() || IsPdfToolDialogVisible() || IsImageEditWindowVisible() ||
-               IsSetScreenshotHotkeyDialogVisible() || IsEbookSettingsDialogVisible() || IsSettingsDialogVisible() ||
-               IsAdvancedSettingsDialogVisible() || IsConfigureRestrictedUseDialogVisible() ||
-               IsPageGridDialogVisible() || IsKeyboardHelpVisible() || IsUnsavedAnnotationsDialogVisible() ||
-               IsSavePathDialogVisible();
-    (void)win;
+               IsOpenFromUrlDialogVisible() || IsSumatraPDFWebDialogVisible() || IsGoToPageDialogVisible() ||
+               IsTabGroupsDialogVisible() || IsGetPasswordDialogVisible() || IsCustomZoomDialogVisible() ||
+               IsChangeScrollbarDialogVisible() || IsChangeLanguageDialogVisible() || IsChangeThemeDialogVisible() ||
+               IsChangeColorDialogVisible() || IsBrightnessContrastDialogVisible() || IsSignatureDialogVisible() ||
+               IsPDFScriptDialogVisible() || IsInverseSearchDialogVisible() || IsSignDocumentDialogVisible() ||
+               IsPdfToolDialogVisible() || IsImageEditWindowVisible() || IsSetScreenshotHotkeyDialogVisible() ||
+               IsEbookSettingsDialogVisible() || IsSettingsDialogVisible() || IsAdvancedSettingsDialogVisible() ||
+               IsConfigureRestrictedUseDialogVisible() || IsPageGridDialogVisible() || IsKeyboardHelpVisible() ||
+               IsUnsavedAnnotationsDialogVisible() || IsSavePathDialogVisible() || IsRenameStripGroupDialogVisible() ||
+               IsCaj2pdfDownloadDialogVisible();
     return any ? DialogAccels::None : DialogAccels::All;
 }
 
 bool DialogsOnKeyDown(MainWindow* win, int vk, bool ctrl, bool shift, bool alt) {
+    if (DialogKeysElsewhere(win)) {
+        return false;
+    }
     bool noMods = !ctrl && !shift && !alt;
     // win32's message box: &Yes / &No answer to their letters
-    if (IsMsgBoxVisible()) {
+    if (MsgBoxUpIn(win)) {
         int kind = MsgBoxButtonKind();
         bool isYesNo = kind == (int)MbYesNo || kind == (int)MbYesNoCancel;
         if (isYesNo && !ctrl && (vk == 'Y' || vk == 'N')) {
@@ -786,8 +996,11 @@ bool DialogsOnKeyDown(MainWindow* win, int vk, bool ctrl, bool shift, bool alt) 
 }
 
 // Enter outside a text field: orig's default button
-bool DialogsOnEnter(MainWindow*) {
-    if (IsMsgBoxVisible()) {
+bool DialogsOnEnter(MainWindow* win) {
+    if (DialogKeysElsewhere(win)) {
+        return false;
+    }
+    if (MsgBoxUpIn(win)) {
         AcceptMsgBox();
         return true;
     }
@@ -883,6 +1096,7 @@ void ShowCaj2pdfDownloadDialog(MainWindow* win, Func1<Caj2pdfDownloadDialogResul
     gCaj2pdf.dontAskAgain = false;
     gCaj2pdf.onDone = onDone;
     gCaj2pdf.visible = true;
+    DialogsTrackFrameDialog(IsCaj2pdfDownloadDialogVisible, [] { return gCaj2pdf.win; }, CloseCaj2pdfDownloadDialog);
     DlgWindowSpec spec;
     spec.name = "caj2pdf-download";
     spec.title = Caj2pdfDlgTitle;
@@ -1007,18 +1221,18 @@ void ShowUnsavedAnnotationsDialog(MainWindow* win, Str fileName, Func1<int> onCh
     if (gUnsaved.visible) {
         FinishUnsaved(SaveChoice::Cancel);
     }
-#if OS_WIN
     // orig's task dialog, where the system's can be shown
     if (NativeMsgBoxEnabled()) {
         logf("ShowUnsavedAnnotationsDialog (system): '%s'\n", fileName);
         NativeUnsavedDialog(win, fileName, onChoice);
         return;
     }
-#endif
     gUnsaved.win = win;
     gUnsaved.fileName = str::Dup(fileName);
     gUnsaved.onChoice = onChoice;
     gUnsaved.visible = true;
+    DialogsTrackFrameDialog(
+        IsUnsavedAnnotationsDialogVisible, [] { return gUnsaved.win; }, [] { FinishUnsaved(SaveChoice::Cancel); });
     logf("ShowUnsavedAnnotationsDialog: '%s'\n", fileName);
     AppShellInvalidate(win);
 }
@@ -1066,7 +1280,10 @@ gp::El* UnsavedAnnotationsDialogBuild(MainWindow* win, gp::Ctx* cx) {
 
 // orig gives every dialog closeOnEsc; the message box answers Cancel
 bool DialogsOnEscape(MainWindow* win) {
-    if (IsMsgBoxVisible()) {
+    if (DialogKeysElsewhere(win)) {
+        return false;
+    }
+    if (MsgBoxUpIn(win)) {
         CancelMsgBox();
         return true;
     }
@@ -1103,8 +1320,16 @@ bool DialogsOnEscape(MainWindow* win) {
         CloseOpenFromUrlDialog();
         return true;
     }
+    if (IsSumatraPDFWebDialogVisible()) {
+        CloseSumatraPDFWebDialog();
+        return true;
+    }
     if (IsGoToPageDialogVisible()) {
         CloseGoToPageDialog();
+        return true;
+    }
+    if (IsRenameStripGroupDialogVisible()) {
+        CloseRenameStripGroupDialog();
         return true;
     }
     if (IsTabGroupsDialogVisible()) {
@@ -1141,6 +1366,10 @@ bool DialogsOnEscape(MainWindow* win) {
     }
     if (IsBrightnessContrastDialogVisible()) {
         CloseBrightnessContrastDialog();
+        return true;
+    }
+    if (IsSignatureDialogVisible()) {
+        CloseSignatureDialog();
         return true;
     }
     if (IsPDFScriptDialogVisible()) {
@@ -1220,7 +1449,7 @@ gp::El* DlgFieldLabel(gp::Ctx* cx, Str s, float dx) {
 
 // the app font is the labels' family, a size smaller
 float DlgFieldLabelDx(gp::Ctx* cx, Str s) {
-    return DlgWinTextDx(cx, s) * kToolDlgTextFontPx / kDlgWinFontPx;
+    return DlgWinTextDx(cx, s, (float)kToolDlgTextFontPx);
 }
 
 gp::El* DlgSectionHeader(gp::Ctx* cx, Str s) {
@@ -1474,7 +1703,7 @@ static DLGTEMPLATE* BuildPrintAdvancedTemplate() {
     t.U16(0);
     t.U16(0);
     t.U16(292);
-    t.U16(207);
+    t.U16(223);
     t.U16(0); // no menu
     t.U16(0); // default dialog class
     t.Sz(L"Advanced");
@@ -1498,6 +1727,8 @@ static DLGTEMPLATE* BuildPrintAdvancedTemplate() {
     t.Item(check, 7, 172, 278, 10, IDC_PRINT_AUTO_ROTATE, kAtomButton);
     t.Item(SS_LEFT, 7, 188, 72, 9, IDC_PRINT_ROTATE_LABEL, kAtomStatic);
     t.Item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 82, 186, 90, 60, IDC_PRINT_ROTATE, kAtomComboBox);
+    t.Item(SS_LEFT, 7, 204, 72, 9, IDC_PRINT_ORIENTATION_LABEL, kAtomStatic);
+    t.Item(CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 82, 202, 90, 60, IDC_PRINT_ORIENTATION, kAtomComboBox);
 
     u16 cdit = (u16)t.nItems;
     memcpy(t.buf + cditPos, &cdit, sizeof(cdit));

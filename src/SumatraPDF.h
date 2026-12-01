@@ -12,6 +12,7 @@ enum class FileType : u8;
 constexpr int kFrameResizeHitTest = 5;
 
 extern bool gRedrawLog;
+extern bool gTestFailSavePrompt;
 
 constexpr const char* kWebsiteURL = "https://www.sumatrapdfreader.org/";
 constexpr const char* kManualURL = "https://www.sumatrapdfreader.org/manual";
@@ -29,7 +30,6 @@ constexpr int kHideCursorTimerID = 3;
 constexpr int kHideCursorDelayInMs = 3000;
 
 constexpr int kRepaintTimerID = 1;
-constexpr int kRepaintMessageDelayInMs = 1000;
 
 constexpr int kAutoReloadTimerID = 5;
 
@@ -52,7 +52,6 @@ constexpr u64 kAutoReloadMaxWaitMs = 5000;
 #include "Permissions.h"
 #include "SidebarMetrics.h"
 
-struct Favorites;
 struct FileHistory;
 struct MainWindow;
 extern Func1<MainWindow*> gAfterLayout;
@@ -85,9 +84,8 @@ void ApplyReuseOptions(MainWindow*, const Flags&);
 
 extern Str gPluginURL;
 extern bool gMyWindowWasEmbedded;
-extern Favorites gFavorites;
-extern WNDPROC DefWndProcCloseButton;
 extern RenderCache* gRenderCache;
+extern AtomicInt gTestLoadDelayMs;
 
 extern bool gSupressNextAltMenuTrigger;
 extern HBITMAP gBitmapReloadingCue;
@@ -105,7 +103,8 @@ DocControllerCallback* CreateControllerCallbackHandler(MainWindow* win);
 bool SettingsUseTabs();
 bool SettingsRememberOpenedFiles();
 
-void CrashHandlerSetSettings(Str settings);
+struct Settings;
+void CrashHandlerSetSettings(const Settings* settings);
 
 void InitializePolicies(bool restrict);
 bool HasPermission(Perm permission);
@@ -134,7 +133,7 @@ WindowTab* FindTabInWindow(Str path, MainWindow* win);
 // the tab that currently owns this controller, null if it is no longer shown
 WindowTab* FindTabByController(DocController*);
 bool CanCloseWindow(MainWindow* win);
-void CloseWindow(MainWindow* win, bool quitIfLast, bool forceClose);
+void CloseWindow(MainWindow* win, bool quitIfLast, bool forceClose = false);
 void PostAppExit();
 enum class SidebarResizeFrame {
     Keep,
@@ -182,7 +181,7 @@ int ToolbarPositionFromPrefs();
 bool ToolbarAtBottom();
 void UpdateTabFileDisplayStateForTab(WindowTab* tab);
 void ReloadDocument(MainWindow* win, bool autoRefresh, bool canAskForPassword = true);
-bool AutoReloadFileStillChanging(WindowTab* tab);
+void AutoReloadDocument(MainWindow* win, bool canAskForPassword);
 void DeleteControllerAsync(DocController* ctrl);
 void ToggleFullScreen(MainWindow* win, bool presentation = false);
 
@@ -208,6 +207,7 @@ void CopyFilePath(WindowTab*);
 void CopyLocationToClipboard(WindowTab*);
 
 MainWindow* FindMainWindowByFile(Str file, bool focusTab, MainWindow* limitWin = nullptr);
+MainWindow* FindMainWindowToActivate(Str file, MainWindow* limitWin = nullptr);
 MainWindow* FindMainWindowBySyncFile(Str path, bool focusTab);
 void ExecuteCmd(MainWindow* win, int cmdId);
 void OpenNextPrevFileInFolder(MainWindow* win, bool forward, Str pathToDelete = {});
@@ -222,6 +222,12 @@ struct DocController;
 struct FileArgs;
 enum class NotifCorner : int; // full definition in Notifications.h
 
+enum class LoadResult {
+    Loaded,
+    Failed,
+    Canceled
+};
+
 // LoadDocument carries a lot of state, this holds them in one place
 struct LoadArgs {
     explicit LoadArgs(Str origPath, MainWindow* win);
@@ -231,7 +237,8 @@ struct LoadArgs {
     void SetFilePath(Str path);
     Str DisplayName() const;
     void SetDisplayName(Str name);
-    LoadArgs* Clone();
+    LoadArgs* CloneForAsync();
+    void NotifyFinished(LoadResult);
 
     // we don't own those values
     EngineBase* engine = nullptr;
@@ -259,6 +266,7 @@ struct LoadArgs {
     bool lazyLoad = false;
     bool deferTabUpdate = false;
     bool async = false;
+    bool deferLoadingUi = false;
     bool activateExisting = false;
     // do not add to File History / Windows Recent (CmdOpenFileNoHistory)
     bool skipHistory = false;
@@ -281,14 +289,14 @@ struct LoadArgs {
     bool ownsTabState = false;
     WindowTab* targetTab = nullptr;
 
-    // if set, called on the UI thread when the load finishes,
-    // with true if the document was loaded successfully
-    Func1<bool> onFinished;
+    Func1<LoadResult> onFinished;
 
   private:
     Str fileName;
     Str displayName;
 };
+
+TempStr FolderLoadingMessageTemp(WindowTab* tab);
 
 struct PasswordUI;
 
@@ -321,11 +329,11 @@ struct SettingsApplyState {
     bool showMenubarWithTabs = false;
     bool disableAntiAlias = false;
     bool chmUseFixedPageUI = false;
-    bool markdownUseFixedPageUI = false;
-    bool markdownPreserveLineBreaks = false;
     bool explorerQuickLook = false;
     // owned copy of the ebook layout inputs; ApplyChangedSettingsAndRelayout frees it
     Str ebookLayout;
+    Str markdownLayout;
+    Str htmlLayout;
     // owned copy of the AI chat look (AIChat section, BgColor); freed the same way
     Str aiChatStyle;
     // owned copy of ThumbnailsType; freed the same way
@@ -338,11 +346,10 @@ void SwitchToDisplayMode(MainWindow* win, DisplayMode displayMode, bool keepCont
 void OnDocumentVerticalScrollIntent(MainWindow* win, bool down);
 void DismissNextFileScrollHint(MainWindow* win);
 void MainWindowRerender(MainWindow* win, bool includeNonClientArea = false);
-void ReplaceImageFromFile(MainWindow* win, IPageElement* imageEl);
-void EditImageExternally(MainWindow* win, IPageElement* imageEl);
-TempStr TestImageReplace(MainWindow* win, Str action, int pageNo, int imageIdx, Str path);
 void RerenderTabPage(WindowTab*, int pageNo);
 void GetFrameNcStrips(MainWindow*, Vec<Rect>& out);
+bool GetFrameTopEdge(MainWindow*, Rect& rc, Color& col);
+void ForceFrameTopEdge(MainWindow*);
 EngineBase* CreatePdfEngineForDialog(Str path, HWND hwnd);
 
 TempStr PageInfoOverlayResultTemp(Str pathTwoPages, Str pathOnePage, int* exitCodeOut = nullptr);

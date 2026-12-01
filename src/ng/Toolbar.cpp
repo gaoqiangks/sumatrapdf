@@ -38,7 +38,6 @@
 #include "WindowTab.h"
 #include "gui/AppShell.h"
 #include "gui/DocCanvas.h"
-#include "gui/ToolWindowPlat.h"
 #include "SearchAndDDE.h"
 #include "FindBar.h"
 #include "SvgIcons.h"
@@ -114,6 +113,9 @@ struct ToolbarUI {
     Vec<gp::Bounds> btnBounds;
     // the command each slot carries, so a rect can be found by command id
     Vec<int> btnCmds;
+    // the row's items in order, for ToolbarDy to wrap them: a btnBounds slot,
+    // or minus a fixed width (a separator)
+    Vec<int> rowItems;
     // the zoom levels the drop-down that is up lists
     Vec<int> stripCmds;
     // the rows/cells of the drop-down that is up, and the box around them.
@@ -276,6 +278,27 @@ void SetPdfAnnotationsToolbarEnabled(MainWindow* win, bool enabled) {
     AppShellInvalidate(win);
 }
 
+// How many rows the buttons wrap onto in a toolbar dx wide. Widths are the
+// last layout's: a narrowed window gets its rows on the next frame, and before
+// the first layout everything is one row.
+static int ToolbarRowsForWidth(MainWindow* win, int dx) {
+    ToolbarUI* ui = Ui(win);
+    int rows = 1;
+    int x = 0;
+    for (int item : ui->rowItems) {
+        int w = item < 0 ? -item : (item < len(ui->btnBounds) ? (int)ui->btnBounds[item].w : 0);
+        if (w <= 0) {
+            return 1;
+        }
+        if (x > 0 && x + w > dx) {
+            rows++;
+            x = 0;
+        }
+        x += w;
+    }
+    return rows;
+}
+
 // ng: the shell asks for this before it builds the frame, so this is also
 // where the mode is re-read (orig reacts to the commands that change it)
 int ToolbarDy(MainWindow* win) {
@@ -287,7 +310,10 @@ int ToolbarDy(MainWindow* win) {
     if (!win->isToolbarVisible || win->isToolbarOverlay) {
         return 0;
     }
-    return AnnotRowVisible(win) ? (2 * tb->rowDy) : tb->rowDy;
+    // orig's ToolbarDyForWidth: the buttons wrap in a narrow window
+    int rowDx = win->frameRc.dx - 2 * AppShellFrameBorder(win) - 2 * DpiScale(4);
+    int rows = ToolbarRowsForWidth(win, rowDx);
+    return (rows + (AnnotRowVisible(win) ? 1 : 0)) * tb->rowDy;
 }
 
 // The row a document tab gets, for sizing a document while Home is current.
@@ -537,7 +563,8 @@ static int OverlayToolbarBottomScrollbarOffset() {
 static int OverlayToolbarY(MainWindow* win) {
     Rect canvas = win->canvasRc;
     if (!ToolbarAtBottom()) {
-        return canvas.y;
+        // below a revealed hidden caption (#6537)
+        return std::max(canvas.y, AppShellRevealedCaptionDy(win));
     }
     return canvas.y + canvas.dy - Tb(win)->rowDy - OverlayToolbarBottomScrollbarOffset();
 }
@@ -637,25 +664,13 @@ static Rect HoverBoundsScreen(MainWindow* win, gp::Bounds b) {
     if (!(k > 0)) {
         k = 1;
     }
-    int ox = 0;
-    int oy = 0;
-#if OS_WIN
-    POINT o{0, 0};
-    if (HWND hwnd = AppShellNativeHwnd(win)) {
-        ClientToScreen(hwnd, &o);
-    }
-    ox = o.x;
-    oy = o.y;
-#else
+#if !OS_WIN
     // content rect and gpui bounds are both points; CanvasScale is dips per pixel
     k = 1;
-    Rect content = win && win->gpuiWin ? ToolWinNativeContentRect(win->gpuiWin) : Rect{};
-    if (content.IsEmpty()) {
-        content = AppShellWindowScreenRect(win);
-    }
-    ox = content.x;
-    oy = content.y;
 #endif
+    Point origin = AppShellContentOrigin(win);
+    int ox = origin.x;
+    int oy = origin.y;
     int x = ox + (int)(b.x / k + 0.5f);
     int y = oy + (int)(b.y / k + 0.5f);
     int x2 = ox + (int)((b.x + b.w) / k + 0.5f);
@@ -771,15 +786,15 @@ static gp::El* BuildSaveHoverMenu(MainWindow* win, gp::Ctx* cx) {
     bool dirty = ctx->hasUnsavedAnnotations;
 
     TempStr base = tab ? path::GetBaseNameTemp(tab->filePath) : TempStr{};
-    Str saveText = Tr("Save changes to existing PDF");
+    Str saveText = Tr("Save Changes to Existing PDF");
     if (len(base) > 0) {
-        saveText = fmt(Tr("Save changes to %s").s, base);
+        saveText = fmt(Tr("Save Changes to %s").s, base);
     }
 
     Vec<ToolbarHoverMenuItem> items;
     VecAppend(items, {Str(gIconSave), saveText, CmdSaveAnnotations, dirty});
-    VecAppend(items, {Str(gIconSaveToNewFile), Tr("Save changes to a new PDF"), CmdSaveAnnotationsNewFile, dirty});
-    VecAppend(items, {Str(gIconTrash), Tr("Discard changes"), CmdDiscardChanges, dirty});
+    VecAppend(items, {Str(gIconSaveToNewFile), Tr("Save Changes to a New PDF"), CmdSaveAnnotationsNewFile, dirty});
+    VecAppend(items, {Str(gIconTrash), Tr("Discard Changes"), CmdDiscardChanges, dirty});
     gp::El* box = NewToolbarHoverMenu(win, cx, items);
     // under the button, left edges aligned
     box->Left((float)anchor.x)->Top((float)anchor.Bottom());
@@ -1101,9 +1116,15 @@ static void ShowTtsVoiceMenu(MainWindow* win, gp::Ctx* cx) {
 static gp::El* ToolbarReadAloudGroup(MainWindow* win, gp::Ctx* cx, gp::El* b, gp::El* icon, Color fg, bool enabled) {
     Toolbar* tb = Tb(win);
     ToolbarUI* ui = Ui(win);
+    // the menu and its voices are built only while it is open
+    gp::PopupMenuState* ttsSt = ui->ttsPopup.Get(cx);
     DeleteMenuModel(ui->ttsMenu);
-    ui->ttsMenu = new MenuModel();
-    RebuildReadAloudMenu(win, ui->ttsMenu);
+    ui->ttsMenu = nullptr;
+    if (ttsSt && ttsSt->open) {
+        ReadAloudLoadVoices();
+        ui->ttsMenu = new MenuModel();
+        RebuildReadAloudMenu(win, ui->ttsMenu);
+    }
 
     int iconPad = DpiScale(6);
     int dropDx = DpiScale(kIconBtnDropdownDx);
@@ -1250,11 +1271,13 @@ static void AddPageInfo(MainWindow* win, gp::Ctx* cx, gp::El* row) {
         return gp::TextEl(cx->a, GpuiDup(cx->a, s))->Font(13)->Fg(ToGpui(fg))->PadL(padL)->PadR(padR);
     };
     auto edit = [&](gp::Str id, gp::InputState* st) {
-        return gpc::Input::New(cx, id, st)
-            ->WithSize(gp::UiSize::Small)
-            ->Align(gpc::InputAlign::Right)
-            ->W(editDx)
-            ->IntoEl();
+        return EditStyle(cx,
+                         gpc::Input::New(cx, id, st)
+                             ->WithSize(gp::UiSize::Small)
+                             ->Align(gpc::InputAlign::Right)
+                             ->W(editDx)
+                             ->IntoEl(),
+                         st, EditLook::Frame);
     };
 
     group->Child(text(tb->hasChapters ? Tr("Chapter:") : Tr("Page:"), smallGap, pageGap));
@@ -1315,7 +1338,7 @@ static void SyncLocationEdits(MainWindow* win) {
         return;
     }
     SetEditText(tb->chapterEdit, {});
-    SetEditText(tb->pageEdit, ctrl->GetPageLabeTemp(ctrl->CurrentPageNo()));
+    SetEditText(tb->pageEdit, ctrl->GetPageLabelTemp(ctrl->CurrentPageNo()));
 }
 
 gp::El* ToolbarBuild(MainWindow* win, gp::Ctx* cx) {
@@ -1392,8 +1415,11 @@ gp::El* ToolbarBuild(MainWindow* win, gp::Ctx* cx) {
 
     const gp::Theme& th = gp::ThemeNow(cx->app);
     // RTL packs the buttons to the right. The empty rest still drags the window.
+    // A docked toolbar wraps its buttons onto as many rows as ToolbarDy gave it;
+    // the floating one keeps its one-row width.
+    int rows = floating ? 1 : (ToolbarDy(win) / tb->rowDy) - (AnnotRowVisible(win) ? 1 : 0);
     gp::El* row = gp::Div(cx->a)
-                      ->H((float)tb->rowDy)
+                      ->H((float)(std::max(rows, 1) * tb->rowDy))
                       ->Shrink0()
                       ->ItemsCenter()
                       ->PadX((float)DpiScale(4))
@@ -1406,22 +1432,26 @@ gp::El* ToolbarBuild(MainWindow* win, gp::Ctx* cx) {
         row->FlexRow();
     }
     if (!floating) {
-        row->W(gp::kFill);
+        row->W(gp::kFill)->FlexWrap();
     }
+    VecReset(ui->rowItems);
     for (int i = 0; i < n; i++) {
         const ToolbarButtonInfo& bi = GetToolbarButtonInfoByIdx(i);
         if (hidden[i]) {
             continue;
         }
         if (bi.cmdId == PageInfoId) {
+            VecAppend(ui->rowItems, len(ui->btnCmds));
             AddPageInfo(win, cx, row);
             continue;
         }
         if (bi.cmdId == 0 || !HasToolbarButtonContent(bi)) {
+            VecAppend(ui->rowItems, -DpiScale(12));
             row->Child(ToolbarSeparator(cx, tb->rowDy));
             continue;
         }
         bool enabled = IsCmdEnabled(win, bi.cmdId, ctx);
+        VecAppend(ui->rowItems, len(ui->btnCmds));
         VecAppend(ui->btnCmds, bi.cmdId);
         row->Child(ToolbarButton(win, cx, len(ui->btnCmds) - 1, bi, enabled, IsCmdChecked(win, bi.cmdId)));
     }

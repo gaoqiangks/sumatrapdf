@@ -38,6 +38,7 @@
 #include "Favorites.h"
 #include "Translations.h"
 #include "Version.h"
+#include "VirtualDesktop.h"
 #include "SearchAndDDE.h"
 #include "SearchAndDDECommon.h"
 
@@ -162,10 +163,8 @@ void FindDebounceTimerFired(MainWindow* win) {
     }
 }
 
-// if a debounced search is pending, cancel the timer and start it now (so Enter
-// forces the search to start immediately). Returns true if one was pending.
-void FindDebounceStop(MainWindow* win) {
-    KillTimer(win->hwndFrame, kFindDebounceTimerId);
+bool FindDebouncePending(MainWindow* win) {
+    return win->findDebouncePending;
 }
 
 // the find buttons are disabled while a find runs
@@ -222,7 +221,6 @@ void UpdateFindStatus(UpdateFindStatusData* d) {
 // the term) recompute the index instantly from the cache, and a new scan only
 // runs when the search term or match-case option changes.
 
-// returns true if did abort a thread or hidden the notification
 // cancel a pending debounced find-as-you-type search
 void CancelPendingFind(MainWindow* win) {
     if (!win->findDebouncePending) {
@@ -234,19 +232,6 @@ void CancelPendingFind(MainWindow* win) {
     }
 }
 
-// TODO: for https://github.com/sumatrapdfreader/sumatrapdf/issues/2655
-__unused static TempStr ReverseTextTemp(Str s) {
-    TempWStr ws = ToWStrTemp(s);
-    int n = len(ws);
-    for (int i = 0; i < n / 2; i++) {
-        WCHAR c1 = ws.s[i];
-        WCHAR c2 = ws.s[n - 1 - i];
-        ws.s[i] = c2;
-        ws.s[n - 1 - i] = c1;
-    }
-    return ToUtf8Temp(ws);
-}
-
 // the canvas area find marks are clipped to
 Rect FindPaintClipRc(MainWindow* win, DisplayModel*) {
     return win->canvasRc;
@@ -255,6 +240,10 @@ Rect FindPaintClipRc(MainWindow* win, DisplayModel*) {
 // starts fading the forward search mark after delayMs
 void HideFwdSearchMarkAfter(MainWindow* win, int delayMs) {
     SetTimer(win->hwndCanvas, kHideFwdSearchMarkTimerID, delayMs, nullptr);
+}
+
+void ArmFindFlashTimer(MainWindow* win, int delayMs) {
+    SetTimer(win->hwndCanvas, kFindFlashTimerID, delayMs, nullptr);
 }
 
 void ShowForwardSearchResult(MainWindow* win, Str fileName, int line, int /* col */, int ret, int page,
@@ -345,6 +334,48 @@ Go to a page and select the search term, but only if it's found on that page
 [GotoPageWord("<pdffile>",<page>,"<search-term>")]
 */
 
+// An empty window is only a good reuse target when it is on the current virtual
+// desktop: a new-window request exists to avoid a desktop switch (#5630), in every
+// OpenOnOtherDesktop mode. Under move, an empty window elsewhere is pulled here.
+static MainWindow* FindEmptyWinToReuse() {
+    MainWindow* elsewhere = nullptr;
+    for (auto& w : gWindows) {
+        if (HasOpenedDocuments(w)) {
+            continue;
+        }
+        if (IsOnCurrentDesktop(w->hwndFrame)) {
+            return w;
+        }
+        elsewhere = w;
+    }
+    if (elsewhere && BringToCurrentDesktop(elsewhere->hwndFrame)) {
+        return elsewhere;
+    }
+    return nullptr;
+}
+
+// Window to load a new document into: the last active one, unless focusing it
+// would switch desktops; then another window here, the last active one pulled
+// here (move), or a new window (copy).
+static MainWindow* FindWinToLoadInto() {
+    MainWindow* last = FindMainWindowByHwnd(gLastActiveFrameHwnd);
+    if (!last && len(gWindows) > 0) {
+        last = gWindows[0];
+    }
+    if (!last || CanFocusWithoutDesktopSwitch(last->hwndFrame)) {
+        return last;
+    }
+    for (auto& w : gWindows) {
+        if (CanFocusWithoutDesktopSwitch(w->hwndFrame)) {
+            return w;
+        }
+    }
+    if (BringToCurrentDesktop(last->hwndFrame)) {
+        return last;
+    }
+    return CreateAndShowMainWindow(nullptr);
+}
+
 /*
 Open file DDE Command
 
@@ -401,14 +432,10 @@ Str HandleOpenCmd(Str cmd, bool* ack) {
 
     // intelligently pick a window or create one
     MainWindow* win = nullptr;
-    MainWindow* emptyExistingWin = nullptr;
     auto nWindows = len(gWindows);
-    for (auto& w : gWindows) {
-        if (!w->HasDocsLoaded()) {
-            emptyExistingWin = w;
-            logf("HandleOpenCmd: found empty existing window\n");
-            break;
-        }
+    MainWindow* emptyExistingWin = FindEmptyWinToReuse();
+    if (emptyExistingWin) {
+        logf("HandleOpenCmd: found empty existing window\n");
     }
     if (newWindow > 0) {
         if (emptyExistingWin) {
@@ -558,47 +585,18 @@ error: <error message>
 if file doesn't exist or no opened file
 */
 
-// returns the document position currently under the mouse cursor, in PDF points
-// -- the same unit as the "pt" cursor-position notification and .smx files
-// (issue #1411). page is 0 if the cursor isn't over a page.
-static Str HandleGetMousePosCmd(Str cmd, bool* ack, str::Builder& res) {
-    Str next = str::Parse(cmd, "[GetMousePos()]");
-    if (str::IsNull(next)) {
-        next = str::Parse(cmd, "[GetMousePos]");
-    }
-    if (str::IsNull(next)) {
-        return {};
-    }
-    *ack = true;
+// the window the last DDE command applies to and the mouse cursor in its
+// canvas, for the shared [GetMousePos] request
+DisplayModel* DdeMousePosModel(Point* posOut) {
     MainWindow* win = FindMainWindowByHwnd(gLastActiveFrameHwnd);
     if (!win && len(gWindows) > 0) {
         win = gWindows[0];
     }
     DisplayModel* dm = win ? win->AsFixed() : nullptr;
-    if (!dm) {
-        res.Append(StrL("error: no document\n"));
-        return next;
+    if (dm) {
+        *posOut = HwndGetCursorPos(win->hwndCanvas);
     }
-    Point pos = HwndGetCursorPos(win->hwndCanvas);
-    int pageNo = dm->GetPageNoByPoint(pos);
-    bool validPage = dm->ValidPageNo(pageNo);
-    PointF pt = dm->CvtFromScreen(pos);
-    // match FormatCursorPositionTemp's "pt" computation exactly
-    EngineBase* engine = dm->GetEngine();
-    float dpi = engine->fileDPI;
-    float x = pt.x < 0 ? 0 : pt.x;
-    float y = pt.y < 0 ? 0 : pt.y;
-    double xPt = (double)x / dpi * 72.0;
-    double yPt = (double)y / dpi * 72.0;
-    res.Append(fmt("page: %d\n", validPage ? pageNo : 0));
-    res.Append(fmt("x: %.2f\n", xPt));
-    res.Append(fmt("y: %.2f\n", yPt)); // MuPDF convention: origin top-left, y down
-    if (validPage) {
-        // also provide PDF/Adobe coordinates: origin bottom-left, y up (#1411)
-        double pageHeightPt = (double)engine->PageMediabox(pageNo).dy / dpi * 72.0;
-        res.Append(fmt("ypdf: %.2f\n", pageHeightPt - yPt));
-    }
-    return next;
+    return dm;
 }
 
 /*
@@ -612,21 +610,10 @@ void DdeExecuteBegin() {
     gMostRecentlyOpenedDoc = nullptr;
 }
 
-// requests only orig answers
-Str HandleAppRequestCmd(Str cmd, bool* ack, str::Builder& res) {
-    return HandleGetMousePosCmd(cmd, ack, res);
-}
-
 static void OpenManyCopyDataAsyncRun(OpenManyCopyDataAsync* d) {
     MainWindow* win = nullptr;
     if (d->newWindow) {
-        MainWindow* emptyExistingWin = nullptr;
-        for (auto& w : gWindows) {
-            if (!w->HasDocsLoaded()) {
-                emptyExistingWin = w;
-                break;
-            }
-        }
+        MainWindow* emptyExistingWin = FindEmptyWinToReuse();
         win = emptyExistingWin ? emptyExistingWin : CreateAndShowMainWindow(nullptr);
     } else {
         win = FindMainWindowByHwnd(d->hwnd);
@@ -651,16 +638,22 @@ static void OpenCopyDataAsyncRun(OpenCopyDataAsync* d) {
     // had to wait on us in the first place.
     MainWindow* win = nullptr;
     if (d->newWindow) {
-        MainWindow* emptyExistingWin = nullptr;
-        for (auto& w : gWindows) {
-            if (!w->HasDocsLoaded()) {
-                emptyExistingWin = w;
-                break;
+        // Under OpenOnOtherDesktop = move, pull the window already showing the
+        // document here instead of opening it twice (#5630 forces newWindow
+        // when every window is on another desktop).
+        if (GetOtherDesktopOpen() == OtherDesktopOpen::Move) {
+            win = FindMainWindowToActivate(d->path);
+            if (win) {
+                win->Focus();
+                str::Free(d->path);
+                delete d;
+                return;
             }
         }
+        MainWindow* emptyExistingWin = FindEmptyWinToReuse();
         win = emptyExistingWin ? emptyExistingWin : CreateAndShowMainWindow(nullptr);
     } else {
-        win = FindMainWindowByFile(d->path, true);
+        win = FindMainWindowToActivate(d->path);
         if (win) {
             // Already open: just focus (matches activateExisting).
             win->Focus();
@@ -676,10 +669,7 @@ static void OpenCopyDataAsyncRun(OpenCopyDataAsync* d) {
             delete d;
             return;
         }
-        win = FindMainWindowByHwnd(gLastActiveFrameHwnd);
-        if (!win && len(gWindows) > 0) {
-            win = gWindows[0];
-        }
+        win = FindWinToLoadInto();
     }
     LoadArgs args(d->path, win);
     args.activateExisting = d->newWindow == 0;
@@ -715,11 +705,13 @@ LRESULT OnCopyData(HWND hwnd, WPARAM wp, LPARAM lp) {
         }
         const auto* data = (const SumatraOpenCopyData*)cds->lpData;
         size_t pathMax = cds->cbData - sizeof(SumatraOpenCopyData);
-        Str pathZ = Str((char*)(const u8*)(data + 1), (int)pathMax);
-        // require null-terminator within bounds
-        if (strnlen_s(pathZ.s, pathMax) >= pathMax) {
+        // require null-terminator within bounds; the NUL is not part of the path
+        const char* pathS = (const char*)(const u8*)(data + 1);
+        size_t pathLen = strnlen_s(pathS, pathMax);
+        if (pathLen >= pathMax) {
             return FALSE;
         }
+        Str pathZ((char*)pathS, (int)pathLen);
         // During startup (cmdline load, often blocked on a password dialog) the
         // message pump can deliver COPYDATA opens. Match HandleOpenCmd: queue
         // them so they load after the current LoadDocument finishes, instead of

@@ -2338,6 +2338,30 @@ layout_variable_text(fz_context *ctx, fz_layout_block *out,
 }
 
 #if FZ_ENABLE_HTML_ENGINE
+/* SumatraPDF: how far down to draw the text so it sits in the middle or at the
+ * bottom of the box: the vertical-align of /DS, which SumatraPDF writes for a
+ * text box's Vertical Alignment (the HTML layout doesn't apply it to a block).
+ * `filled` is the story's used area, `bottom` the box's bottom edge */
+static float
+rich_valign_offset(const char *ds, fz_rect filled, float bottom)
+{
+	const char *v = ds ? strstr(ds, "vertical-align") : NULL;
+	float room;
+	if (!v || fz_is_empty_rect(filled))
+		return 0;
+	v += strlen("vertical-align");
+	while (*v == ' ' || *v == ':')
+		v++;
+	room = bottom - filled.y1;
+	if (room <= 0)
+		return 0;
+	if (!strncmp(v, "middle", 6))
+		return room / 2;
+	if (!strncmp(v, "bottom", 6))
+		return room;
+	return 0;
+}
+
 static void
 write_rich_content(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, pdf_obj **res, const char *rc, const char *ds, float size, float w, float h, float b, int multiline)
 {
@@ -2355,6 +2379,7 @@ write_rich_content(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, pdf_obj **
 	fz_story *story = NULL;
 	fz_device *dev = NULL;
 	fz_buffer *buf2 = NULL;
+	fz_rect filled = fz_empty_rect;
 	const char *default_css = "@page{margin:0} body{margin:0;line-height:1.2;white-space:pre-wrap;} p{margin:0}";
 	char *css = NULL;
 
@@ -2378,8 +2403,8 @@ write_rich_content(fz_context *ctx, pdf_annot *annot, fz_buffer *buf, pdf_obj **
 			css = fz_asprintf(ctx, "%s body{%s}", default_css, ds);
 		story = fz_new_story(ctx, inbuf, css ? css : default_css, size, NULL);
 		dev = pdf_page_write(ctx, annot->page->doc, border_box, res, &buf2);
-		fz_place_story(ctx, story, content_box, NULL);
-		fz_draw_story(ctx, story, dev, fz_identity);
+		fz_place_story(ctx, story, content_box, &filled);
+		fz_draw_story(ctx, story, dev, fz_translate(0, rich_valign_offset(ds, filled, h - b)));
 		fz_close_device(ctx, dev);
 
 		fz_append_buffer(ctx, buf, buf2);
@@ -2463,46 +2488,124 @@ escape_text(fz_context *ctx, const char *s)
 	return d2;
 }
 
-static int text_needs_rich_layout(fz_context *ctx, const char *s)
+/* SumatraPDF: the width of rich text laid out on one line, by advance widths,
+ * so an auto-size single-line field can shrink it to fit */
+static float
+measure_rich_line(fz_context *ctx, const char *rc, const char *ds, float size)
 {
-	int c, script;
-	while (*s)
+	fz_rect frame = { 0, 0, 100000, 1000 };
+	fz_buffer *inbuf = fz_new_buffer_from_copied_data(ctx, (const unsigned char *)rc, strlen(rc)+1);
+	fz_story *story = NULL;
+	fz_display_list *list = NULL;
+	fz_device *dev = NULL;
+	fz_stext_page *stext = NULL;
+	char *css = NULL;
+	float x0 = 1e9f, x1 = -1e9f;
+	fz_stext_options opts = { 0 };
+	fz_stext_block *blk;
+	fz_stext_line *line;
+	fz_stext_char *ch;
+
+	fz_var(story);
+	fz_var(list);
+	fz_var(dev);
+	fz_var(stext);
+	fz_var(css);
+
+	fz_try(ctx)
 	{
-		s += fz_chartorune(&c, s);
+		css = fz_asprintf(ctx, "@page{margin:0} body{margin:0} p{margin:0} body{%s} body{white-space:pre}", ds);
+		story = fz_new_story(ctx, inbuf, css, size, NULL);
+		fz_place_story(ctx, story, frame, NULL);
+		list = fz_new_display_list(ctx, frame);
+		dev = fz_new_list_device(ctx, list);
+		fz_draw_story(ctx, story, dev, fz_identity);
+		fz_close_device(ctx, dev);
+		stext = fz_new_stext_page_from_display_list(ctx, list, &opts);
+		for (blk = stext->first_block; blk; blk = blk->next)
+		{
+			if (blk->type != FZ_STEXT_BLOCK_TEXT)
+				continue;
+			for (line = blk->u.t.first_line; line; line = line->next)
+				for (ch = line->first_char; ch; ch = ch->next)
+				{
+					x0 = fz_min(x0, fz_min(ch->quad.ll.x, ch->quad.ul.x));
+					x1 = fz_max(x1, fz_max(ch->quad.lr.x, ch->quad.ur.x));
+				}
+		}
+	}
+	fz_always(ctx)
+	{
+		fz_drop_stext_page(ctx, stext);
+		fz_drop_device(ctx, dev);
+		fz_drop_display_list(ctx, list);
+		fz_drop_story(ctx, story);
+		fz_drop_buffer(ctx, inbuf);
+		fz_free(ctx, css);
+	}
+	fz_catch(ctx)
+		fz_rethrow(ctx);
+	return x1 > x0 ? x1 - x0 : 0;
+}
 
-		// base 14 fonts
-		if (fz_windows_1252_from_unicode(c) > 0)
-			continue;
-		/* SumatraPDF: Central European Latin (Č, Ň, ...) is handled by the
-		 * base appearance path via ENC_LATIN2, so it does not need (and must
-		 * not take) the rich/HTML layout path which renders it blank (#5404) */
-		if (fz_windows_1250_from_unicode(c) > 0)
-			continue;
-		if (fz_iso8859_7_from_unicode(c) > 0)
-			continue;
-		if (fz_koi8u_from_unicode(c) > 0)
-			continue;
+/* SumatraPDF: whether the simple writer can't draw text, so it needs the rich
+ * (HTML) layout. It accepted a character any 8-bit encoding had, but the
+ * writer picks the encoding by script, and a neutral character takes the
+ * script before it: "x ≈ 5" ('≈' only in KOI8) and "Привет ™" ('™' only in
+ * cp1252) came out with replacement characters. Now each character is checked
+ * against the encoding next_text_walk() picks for it. (Idea from Vira
+ * Reader's mupdf-appearance-cjk.patch.) */
+static int text_needs_rich_layout(fz_context *ctx, const char *s, fz_text_language lang)
+{
+	struct text_walk_state state;
+	init_text_walk(ctx, &state, lang, NULL, s, NULL);
+	while (next_text_walk(ctx, &state))
+	{
+		int c = state.u, encoded;
+		const char *cmap_name;
 
-		// cjk fonts
-		script = ucdn_get_script(c);
-		if (
-			script == UCDN_SCRIPT_HANGUL ||
-			script == UCDN_SCRIPT_HIRAGANA ||
-			script == UCDN_SCRIPT_KATAKANA ||
-			script == UCDN_SCRIPT_BOPOMOFO ||
-			script == UCDN_SCRIPT_HAN
-		)
-			continue;
+		/* the simple writer writes BMP code points, not surrogate pairs */
+		if (c > 0xffff)
+			return 1;
 
-		// halfwidth and fullwidth forms
-		if (c >= 0xff01 && c <= 0xffee)
+		if (state.enc < ENC_KOREAN)
+		{
+			switch (state.enc)
+			{
+			case ENC_LATIN: encoded = fz_windows_1252_from_unicode(c); break;
+			/* Central European Latin (Č, Ň, ...) (#5404) */
+			case ENC_LATIN2: encoded = fz_windows_1250_from_unicode(c); break;
+			case ENC_GREEK: encoded = fz_iso8859_7_from_unicode(c); break;
+			case ENC_CYRILLIC: encoded = fz_koi8u_from_unicode(c); break;
+			default: return 1;
+			}
+			/* next_text_walk() swaps an unencodable character for REPLACEMENT */
+			if (encoded < 0 || state.c != encoded)
+				return 1;
 			continue;
+		}
 
-		// cjk symbols and punctuation
-		if (c >= 0x3000 && c <= 0x303f)
-			continue;
+		/* a neutral character after CJK text takes the CJK font: one that
+		 * isn't CJK punctuation or in any 8-bit encoding needs the rich path */
+		if (ucdn_get_script(c) == UCDN_SCRIPT_COMMON || ucdn_get_script(c) == UCDN_SCRIPT_INHERITED)
+		{
+			if (!(c >= 0xff01 && c <= 0xffee) && !(c >= 0x3000 && c <= 0x303f) &&
+				fz_windows_1252_from_unicode(c) < 0 && fz_iso8859_7_from_unicode(c) < 0 &&
+				fz_koi8u_from_unicode(c) < 0)
+				return 1;
+		}
 
-		return 1;
+		/* the CJK font of the writer's encoding must have the character */
+		switch (state.enc)
+		{
+		case ENC_KOREAN: cmap_name = "UniKS-UTF16-H"; break;
+		case ENC_JAPANESE: cmap_name = "UniJIS-UTF16-H"; break;
+		case ENC_HANT: cmap_name = "UniCNS-UTF16-H"; break;
+		case ENC_HANS: cmap_name = "UniGB-UTF16-H"; break;
+		default: return 1;
+		}
+		if (pdf_lookup_cmap(pdf_load_system_cmap(ctx, cmap_name), c) < 0)
+			return 1;
 	}
 	return 0;
 }
@@ -2759,7 +2862,7 @@ pdf_write_free_text_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf
 #if FZ_ENABLE_HTML_ENGINE
 	ds = pdf_dict_get_text_string_opt(ctx, annot->obj, PDF_NAME(DS));
 	rc = pdf_dict_get_text_string_opt(ctx, annot->obj, PDF_NAME(RC));
-	if (!rc && (ds || text_needs_rich_layout(ctx, text)))
+	if (!rc && (ds || text_needs_rich_layout(ctx, text, lang)))
 	{
 		rc = free_rc = escape_text(ctx, text);
 		if (!ds)
@@ -2846,12 +2949,14 @@ pdf_write_tx_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf
 #if FZ_ENABLE_HTML_ENGINE
 	ds = pdf_dict_get_text_string_opt(ctx, annot->obj, PDF_NAME(DS));
 	rc = pdf_dict_get_text_string_opt(ctx, annot->obj, PDF_NAME(RV));
-	if (!rc && (ds || text_needs_rich_layout(ctx, text)))
+	if (!rc && (ds || text_needs_rich_layout(ctx, text, lang)))
 	{
 		rc = free_rc = escape_text(ctx, text);
 		if (!ds)
 		{
-			// TODO: measure accurate width to fit box if single-line!
+			/* SumatraPDF: an auto-size single-line field shrinks the text to fit,
+			 * as write_variable_text does; it wrapped and the rest was cut off */
+			int fit = size <= 0 && !(ff & PDF_TX_FIELD_IS_MULTILINE);
 			if (size <= 0)
 				size = (ff & PDF_TX_FIELD_IS_MULTILINE) ? 12 : h - b*2;
 			fz_snprintf(ds_buf, sizeof ds_buf,
@@ -2861,6 +2966,24 @@ pdf_write_tx_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf
 				hex_from_color(ctx, n, color),
 				(q == 0 ? "left" : q == 1 ? "center" : "right")
 			);
+			if (fit)
+			{
+				/* write_rich_content pads by b*2 on each side; a little to
+				 * spare, or the layout's own sums can wrap a line that fits */
+				float room = (w - b * 4) * 0.98f;
+				float tw = measure_rich_line(ctx, rc, ds_buf, size);
+				if (tw > room && room > 0)
+				{
+					size = size * room / tw;
+					fz_snprintf(ds_buf, sizeof ds_buf,
+						"font-family:%s;font-size:%gpt;color:#%06x;text-align:%s",
+						full_font_name(&font),
+						size,
+						hex_from_color(ctx, n, color),
+						(q == 0 ? "left" : q == 1 ? "center" : "right")
+					);
+				}
+			}
 			ds = ds_buf;
 		}
 	}
@@ -2975,9 +3098,23 @@ pdf_write_ch_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf
 	int ff = pdf_field_flags(ctx, annot->obj);
 	if (ff & PDF_CH_FIELD_IS_COMBO)
 	{
+		/* SumatraPDF: /V is the export value; show its option's display text
+		 * (an [export, display] pair), or /V itself for a typed-in value
+		 * (idea from Vira Reader). */
+		const char *value = pdf_field_value(ctx, annot->obj);
+		const char *display = value;
+		int i, n = pdf_choice_field_option_count(ctx, annot->obj);
+		for (i = 0; value && i < n; ++i)
+		{
+			const char *exportval = pdf_choice_field_option(ctx, annot->obj, 1, i);
+			if (exportval && !strcmp(value, exportval))
+			{
+				display = pdf_choice_field_option(ctx, annot->obj, 0, i);
+				break;
+			}
+		}
 		/* TODO: Pop-down arrow */
-		pdf_write_tx_widget_appearance(ctx, annot, buf, rect, bbox, matrix, res,
-			pdf_field_value(ctx, annot->obj), 0);
+		pdf_write_tx_widget_appearance(ctx, annot, buf, rect, bbox, matrix, res, display, 0);
 	}
 	else
 	{
@@ -3052,7 +3189,26 @@ pdf_write_widget_appearance(fz_context *ctx, pdf_annot *annot, fz_buffer *buf,
 			text = pdf_field_value(ctx, annot->obj);
 		}
 		fz_try(ctx)
+		{
+			/* SumatraPDF: a password field's appearance stream is saved in
+			 * the file; write one '*' per character, never the text (idea
+			 * from Vira Reader). */
+			if ((ff & PDF_TX_FIELD_IS_PASSWORD) && text)
+			{
+				char *mask = fz_malloc(ctx, strlen(text) + 1);
+				const char *p = text;
+				int n = 0, c;
+				while (*p)
+				{
+					p += fz_chartorune(&c, p);
+					mask[n++] = '*';
+				}
+				mask[n] = 0;
+				fz_free(ctx, format);
+				text = format = mask;
+			}
 			pdf_write_tx_widget_appearance(ctx, annot, buf, rect, bbox, matrix, res, text, ff);
+		}
 		fz_always(ctx)
 			fz_free(ctx, format);
 		fz_catch(ctx)

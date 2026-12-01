@@ -10,24 +10,19 @@ struct MainWindow;
 struct Gfx;
 struct VirtCtrl;
 
-bool TabHasSignatures(WindowTab*);
 void CreateSignaturesCtrl(MainWindow*);
 VirtCtrl* SignaturesView(MainWindow*);
 void DeleteSignaturesCtrl(MainWindow*);
 void UpdateSignaturesCtrl(MainWindow*);
 void SignaturesCtrlColorsAndDpi(MainWindow*, int dpi);
 
-bool SigBarWanted(MainWindow*);
 int SigBarDy(MainWindow*);
 HWND SigBarEnsure(MainWindow*);
 void SigBarSetVisible(MainWindow*, bool);
 void SigBarUpdate(MainWindow*);
 void DeleteSigBar(MainWindow*);
 
-void ShowSignatureDialog(MainWindow*, int entryIdx);
-
 void PaintSignatureMarks(MainWindow*, Gfx*);
-bool SigMarksOnLeftDown(MainWindow*, int x, int y);
 bool SigMarksOnSetCursor(MainWindow*);
 
 TempStr SignatureUiStateTemp(MainWindow*, Str action);

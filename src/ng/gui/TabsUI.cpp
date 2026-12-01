@@ -33,12 +33,13 @@
 #include "AIChatTypes.h"
 #include "WindowTab.h"
 #include "Tabs.h"
+#include "StripGroups.h"
 #include "gui/AppShell.h"
 #include "gui/DocCanvas.h"
 #include "gui/TabSwitcher.h"
 #include "gui/DialogWidgets.h"
+#include "gui/TabColors.h"
 #include "gui/TabsUI.h"
-#include "AppHelpersCommon.h"
 #include "SvgIcons.h"
 
 #include "SumatraLog.h"
@@ -55,10 +56,14 @@ struct TabsUI {
     // the next tab's ✕ lands under the cursor
     bool widthFrozen = false;
     int frozenDx = 0;
-    // the tab the context menu was opened on, and the model built for it
+    // the tab the context menu was opened on, and the model built for it. A
+    // strip group's chip opens the group's menu: menuGroupId, and menuTab is
+    // the group's first tab
     WindowTab* menuTab = nullptr;
+    int menuGroupId = 0;
     MenuModel* menu = nullptr;
     WindowTab* menuFor = nullptr;
+    int menuForGroupId = 0;
     bool menuValid = false;
     // bounds of every tab as gpui laid it out last frame (for the tooltip)
     Vec<gpui::Bounds> tabBounds;
@@ -88,6 +93,9 @@ struct TabsView {
     static void OnBarLeave(TabsView* self, gp::Ctx* cx, const gp::HoverEvent* ev);
     static void OnBarUpOut(TabsView* self, gp::Ctx* cx, const gp::MouseUpEvent* ev);
     static void OnMenuAction(TabsView* self, gp::Ctx* cx, const gp::ActionEvent* ev);
+    static void OnChipClick(TabsView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t groupId);
+    static void OnChipUp(TabsView* self, gp::Ctx* cx, const gp::MouseUpEvent* ev, int64_t groupId);
+    static void OnChipDrop(TabsView* self, gp::Ctx* cx, const gp::DropEvent* ev, int64_t groupId);
 };
 
 static uint32_t ActTabMenu() {
@@ -116,6 +124,7 @@ void TabsUIOnTabsChanged(MainWindow* win) {
     TabsUI* ui = Ui(win);
     ui->highlighted = -1;
     ui->menuTab = nullptr;
+    ui->menuGroupId = 0;
     ui->menuValid = false;
     AppShellInvalidate(win);
 }
@@ -152,15 +161,58 @@ static Color TabBgColor(WindowTab* tab, bool isSelected, bool isUnderMouse) {
 // the tab label's size; Home's margins are 1rem of it
 constexpr float kTabFontSize = 12;
 
+struct TabTextDx {
+    Str text;
+    Str family;
+    int fontPx;
+    int dx;
+};
+
+static Vec<TabTextDx> gTabTextDx;
+// titles, page suffixes and chip labels; cleared when full
+constexpr int kTabTextDxMax = 128;
+int gTabTextMeasureCount = 0;
+
+static void FreeTabTextDx() {
+    for (TabTextDx& e : gTabTextDx) {
+        str::Free(e.text);
+        str::Free(e.family);
+    }
+    VecReset(gTabTextDx);
+}
+
+// the tab bar is laid out every frame, so widths are remembered by text, font
+// and size. gpui's MeasureText is what the labels are painted with.
+static int MeasureTabTextDx(gp::PaintCtx* paint, Str family, float fontPx, Str s) {
+    int key = (int)fontPx;
+    for (const TabTextDx& e : gTabTextDx) {
+        if (e.fontPx == key && str::Eq(e.text, s) && str::Eq(e.family, family)) {
+            return e.dx;
+        }
+    }
+    if (len(gTabTextDx) >= kTabTextDxMax) {
+        FreeTabTextDx();
+    }
+    int dx = 0;
+    if (paint && paint->pa && len(s) > 0) {
+        dx = (int)(gp::MeasureText(paint, ToGpui(s), fontPx, 0).w + 0.5f);
+    }
+    if (dx <= 0 && len(s) > 0) {
+        float dpi = paint && paint->dpi > 0 ? paint->dpi : 96.f;
+        PlatformFont* font = GetUserGuiFont(family, (int)(fontPx * dpi / 96.f + 0.5f));
+        dx = (int)((float)PlatformFontMeasureText(font, s).dx * 96.f / dpi + 0.5f);
+    }
+    VecAppend(gTabTextDx, TabTextDx{str::Dup(s), str::Dup(family), key, dx});
+    gTabTextMeasureCount++;
+    return dx;
+}
+
 // TabsEqualWidth = false: what a tab sized to its name needs, in dips, as
 // BuildTab lays it out: margins, page suffix, dirty dot and room for the ✕
 static int FitToNameDx(MainWindow* win, WindowTab* tab) {
-    int dpi = std::max(AppShellWindowDpi(win), 96);
+    gp::PaintCtx* paint = win->gpuiWin ? &win->gpuiWin->paint : nullptr;
     Str family = FromGpui(gp::PaintSystemUIFontMappedFamily());
-    auto measure = [&](Str s, float fontSize) {
-        PlatformFont* font = GetUserGuiFont(family, MulDiv((int)fontSize, dpi, 96));
-        return MulDiv(PlatformFontMeasureText(font, s).dx, 96, dpi);
-    };
+    auto measure = [&](Str s, float fontSize) { return MeasureTabTextDx(paint, family, fontSize, s); };
     int dx = 8 + measure(tab->GetTabTitle(), kTabFontSize);
     TempStr pageText = TabPageSuffixTemp(tab);
     if (len(pageText) > 0) {
@@ -172,12 +224,29 @@ static int FitToNameDx(MainWindow* win, WindowTab* tab) {
     return dx + 2 + (int)kTabCloseDx + 2 + 1;
 }
 
+// a strip group's chip: as wide as its label, within limits; without one a dot
+static int ChipDx(MainWindow* win, StripGroup* g) {
+    constexpr int kMinDx = 20;
+    constexpr int kMaxDx = 160;
+    TempStr label = StripGroupLabelTemp(win, g);
+    if (len(label) == 0) {
+        return kMinDx;
+    }
+    gp::PaintCtx* paint = win->gpuiWin ? &win->gpuiWin->paint : nullptr;
+    Str family = FromGpui(gp::PaintSystemUIFontMappedFamily());
+    int dx = MeasureTabTextDx(paint, family, kTabFontSize, label) + 18;
+    return limitValue(dx, kMinDx, kMaxDx);
+}
+
 // for -dbg-control: each tab's laid-out width, one "dx=<n> text=<title>" line per tab
 TempStr TabsUIWidthsTemp(MainWindow* win) {
     TabsUI* ui = Ui(win);
     str::Builder out;
     for (int i = 0; i < win->TabCount() && i < len(ui->tabBounds); i++) {
-        out.Append(fmt("dx=%d text=%s\n", (int)ui->tabBounds[i].w, win->GetTab(i)->GetTabTitle()));
+        const gpui::Bounds& b = ui->tabBounds[i];
+        out.Append(fmt("dx=%d text=%s\n", (int)b.w, win->GetTab(i)->GetTabTitle()));
+        // where to click it, in frame coordinates
+        out.Append(fmt("  at x=%d y=%d dy=%d\n", (int)b.x, (int)b.y, (int)b.h));
     }
     return ToStrTemp(out);
 }
@@ -194,10 +263,18 @@ static int TabWidth(MainWindow* win, int barDx) {
     if (ui->widthFrozen && ui->frozenDx > 0) {
         return ui->frozenDx;
     }
-    // the "+" is square and always there
+    // the "+" is square and always there; strip group chips and the tabs of
+    // collapsed groups aren't tabs
     int restDx = barDx - 5 - ui->barDy;
+    for (StripGroup* g : win->stripGroups) {
+        restDx -= ChipDx(win, g);
+    }
     int nRest = nTabs;
     for (int i = 0; i < nTabs; i++) {
+        if (StripGroupIsHidden(win, win->GetTab(i))) {
+            nRest--;
+            continue;
+        }
         if (!IsLabelSizedTab(win->GetTab(i))) {
             continue;
         }
@@ -214,7 +291,7 @@ static int TabWidth(MainWindow* win, int barDx) {
     Vec<int> nameDx;
     for (int i = 0; i < nTabs; i++) {
         WindowTab* tab = win->GetTab(i);
-        if (!IsLabelSizedTab(tab)) {
+        if (!IsLabelSizedTab(tab) && !StripGroupIsHidden(win, tab)) {
             VecAppend(nameDx, std::min(FitToNameDx(win, tab), gSettings->tabWidth));
         }
     }
@@ -259,6 +336,7 @@ void TabsView::OnTabUp(TabsView* self, gp::Ctx* cx, const gp::MouseUpEvent* ev, 
     }
     TabsUI* ui = Ui(win);
     ui->menuTab = tab;
+    ui->menuGroupId = 0;
     ui->menuValid = false;
     OpenPopupMenuAt(cx, ui->menuPopup, ev->x - ui->barBounds.x, ev->y - ui->barBounds.y);
     AppShellInvalidate(win);
@@ -267,6 +345,8 @@ void TabsView::OnTabUp(TabsView* self, gp::Ctx* cx, const gp::MouseUpEvent* ev, 
 
 // ng: keeps a right press from gpui's ContextMenu, which would open from it
 void TabsView::OnBarDown(TabsView*, gp::Ctx* cx, const gp::MouseDownEvent* ev) {
+    // a press hides a tab's tooltip, as a Win32 tooltip does
+    HoverTooltipHide(cx);
     if (IsContextClick(ev->button, ev->modifiers)) {
         gp::WindowStopPropagation(cx);
     }
@@ -300,7 +380,7 @@ void TabsView::OnTabHover(TabsView* self, gp::Ctx* cx, const gp::HoverEvent* ev,
     ui->highlighted = want;
     WindowTab* tab = win->GetTab((int)idx);
     if (ev->hovered && tab && idx < ui->tabBounds.len) {
-        TempStr tip = MakeTabTooltipTemp(tab->filePath, TabIsDirty(tab));
+        TempStr tip = MakeTabTooltipTemp(tab, TabIsDirty(tab));
         if (len(tip) > 0) {
             HoverTooltipShow(cx, tip, ui->tabBounds[(int)idx]);
         }
@@ -334,15 +414,15 @@ void TabsView::OnTabDrop(TabsView* self, gp::Ctx* cx, const gp::DropEvent* ev, i
     if (inRightHalf) {
         dstIdx++;
     }
-    if (dstIdx == from) {
-        return;
-    }
     WindowTab* dst = win->GetTab(dstIdx);
     if (dst && IsPinnedTab(dst)) {
         return;
     }
-    logf("TabsUI: drag tab %d -> %d\n", from, dstIdx);
-    TabsMoveTab(win, from, dstIdx);
+    // it joins the strip group of the tab it was dropped on
+    WindowTab* on = win->GetTab((int)idx);
+    int groupId = on ? on->stripGroupId : 0;
+    logf("TabsUI: drag tab %d -> %d (group %d)\n", from, dstIdx, groupId);
+    StripGroupDropTab(win, from, dstIdx, groupId);
     gp::Notify(cx);
 }
 
@@ -391,32 +471,20 @@ static gp::El* BuildTabDragImage(MainWindow* win, gp::Ctx* cx, int tabDx) {
     return el->Fixed()->Left(cx->win->mouseX - off.x)->Top(cx->win->mouseY - off.y)->Deferred();
 }
 
-// orig's MainWindowTabMigration: the window the tab was released over
-static MainWindow* MainWindowUnderCursor() {
-#if OS_WIN
-    POINT pt{};
-    if (!GetCursorPos(&pt)) {
-        return nullptr;
-    }
-    HWND hwnd = WindowFromPoint(pt);
-    if (hwnd) {
-        hwnd = GetAncestor(hwnd, GA_ROOT);
-    }
+// orig's MainWindowTabMigration: the main window the tab was released over.
+// The release arrives at the window the drag started in, in its coordinates.
+static MainWindow* MainWindowAtRelease(gp::Window* from, const gp::MouseUpEvent* ev) {
+    gp::Window* at = gp::WindowAtPoint(from, gp::Point{ev->x, ev->y}, nullptr);
     for (MainWindow* w : gWindows) {
-        if (hwnd && AppShellNativeHwnd(w) == hwnd) {
+        if (at && w->gpuiWin == at) {
             return w;
         }
     }
-#endif
-    // ng: gpui does not say which window is under the pointer
     return nullptr;
 }
 
-// ng: orig's TabsCtrl::MigrationEvent - a tab released outside the strip.
-// gpui's drag is confined to the window the press started in, so the window
-// under the cursor is asked of the OS (Windows only; elsewhere the tab always
-// gets a window of its own).
-void TabsView::OnBarUpOut(TabsView* self, gp::Ctx* cx, const gp::MouseUpEvent*) {
+// ng: orig's TabsCtrl::MigrationEvent - a tab released outside the strip
+void TabsView::OnBarUpOut(TabsView* self, gp::Ctx* cx, const gp::MouseUpEvent* ev) {
     MainWindow* win = self->win;
     const gp::DragPayload* drag = gp::WindowActiveDrag(cx);
     if (!drag || !str::Eq(FromGpui(drag->kind), StrL("sumatra-tab"))) {
@@ -426,12 +494,57 @@ void TabsView::OnBarUpOut(TabsView* self, gp::Ctx* cx, const gp::MouseUpEvent*) 
     if (!tab) {
         return;
     }
-    MainWindow* releaseWnd = MainWindowUnderCursor();
+    MainWindow* releaseWnd = MainWindowAtRelease(cx->win, ev);
     if (releaseWnd == win) {
         // don't re-add to the same window
         releaseWnd = nullptr;
     }
     MaybeMigrateTab(tab, releaseWnd);
+    gp::Notify(cx);
+}
+
+// a click on a strip group's chip collapses or expands the group
+void TabsView::OnChipClick(TabsView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t groupId) {
+    MainWindow* win = self->win;
+    StripGroup* g = StripGroupFind(win, (int)groupId);
+    if (g) {
+        StripGroupSetCollapsed(win, g->id, !g->collapsed);
+    }
+    gp::Notify(cx);
+}
+
+void TabsView::OnChipUp(TabsView* self, gp::Ctx* cx, const gp::MouseUpEvent* ev, int64_t groupId) {
+    if (!IsContextClick(ev->button, ev->modifiers)) {
+        return;
+    }
+    MainWindow* win = self->win;
+    WindowTab* tab = StripGroupFirstTab(win, (int)groupId);
+    if (!tab) {
+        return;
+    }
+    TabsUI* ui = Ui(win);
+    ui->menuTab = tab;
+    ui->menuGroupId = (int)groupId;
+    ui->menuValid = false;
+    OpenPopupMenuAt(cx, ui->menuPopup, ev->x - ui->barBounds.x, ev->y - ui->barBounds.y);
+    AppShellInvalidate(win);
+    gp::Notify(cx);
+}
+
+// dropped on a chip: the tab joins the group, at its front (the end of a
+// collapsed one)
+void TabsView::OnChipDrop(TabsView* self, gp::Ctx* cx, const gp::DropEvent* ev, int64_t groupId) {
+    MainWindow* win = self->win;
+    StripGroup* g = StripGroupFind(win, (int)groupId);
+    WindowTab* first = StripGroupFirstTab(win, (int)groupId);
+    if (!g || !first) {
+        return;
+    }
+    int dstIdx = win->GetTabIdx(first);
+    if (g->collapsed) {
+        dstIdx += StripGroupTabCount(win, g->id);
+    }
+    StripGroupDropTab(win, ev->drag.ix, dstIdx, g->id);
     gp::Notify(cx);
 }
 
@@ -517,9 +630,16 @@ static gpc::PopupMenu* PopupFromModel(gp::Ctx* cx, MenuModel* model, Str id) {
     if (!model) {
         return menu;
     }
+    int i = -1;
     for (const MenuItemModel& it : model->items) {
+        i++;
         if (it.separator) {
             menu->Separator();
+            continue;
+        }
+        if (it.submenu) {
+            TempStr subId = fmt("%s-%d", id, i);
+            menu->Submenu(GpuiDup(cx->a, it.title), PopupFromModel(cx, it.submenu, subId));
             continue;
         }
         menu->MenuWithAction(GpuiDup(cx->a, it.title), ActTabMenu(), (intptr_t)it.cmdId);
@@ -542,9 +662,35 @@ static gp::El* CloseButton(MainWindow* win, gp::Ctx* cx, int idx) {
         ->Shrink0();
 }
 
+// the colored chip in front of a strip group's tabs, with its name (and the
+// count of hidden tabs when collapsed)
+static gp::El* BuildChip(MainWindow* win, gp::Ctx* cx, StripGroup* g) {
+    TempStr label = StripGroupLabelTemp(win, g);
+    Color fg = IsLightColor(g->color) ? MkRgb(0x20, 0x20, 0x20) : MkRgb(0xff, 0xff, 0xff);
+    gp::El* inner =
+        gp::Div(cx->a)->FlexRow()->ItemsCenter()->JustifyCenter()->H(gp::kFill)->W(gp::kFill)->PadX(6)->Radius(3)->Bg(
+            ToGpui(g->color));
+    if (len(label) > 0) {
+        inner->Child(gp::TextEl(cx->a, GpuiDup(cx->a, label))->Font(kTabFontSize)->Fg(ToGpui(fg))->Truncate());
+    }
+    TabsUI* ui = Ui(win);
+    return gp::Div(cx->a)
+        ->H(gp::kFill)
+        ->W((float)ChipDx(win, g))
+        ->Shrink0()
+        ->PadX(2)
+        ->PadY(4)
+        ->Role(gp::AccessibilityRole::Button)
+        ->AriaLabel(GpuiDup(cx->a, label))
+        ->PathClick(GpuiDup(cx->a, fmt("sumatra-tab-group-%d", g->id)))
+        ->OnClick(gp::ListenTo(ui->view, &TabsView::OnChipClick, (intptr_t)g->id))
+        ->OnMouseUp(gp::ListenTo(ui->view, &TabsView::OnChipUp, (intptr_t)g->id))
+        ->OnDrop(GStrL("sumatra-tab"), gp::ListenTo(ui->view, &TabsView::OnChipDrop, (intptr_t)g->id))
+        ->Child(inner);
+}
+
 static gp::El* BuildTab(MainWindow* win, gp::Ctx* cx, int idx, int tabDx) {
     TabsUI* ui = Ui(win);
-    const gp::Theme& th = gp::ThemeNow(cx->app);
     WindowTab* tab = win->GetTab(idx);
     // while the Ctrl+Tab list is open it previews the tab it points at, as
     // orig's TabsCtrl::SetHighlighted does
@@ -587,6 +733,9 @@ static gp::El* BuildTab(MainWindow* win, gp::Ctx* cx, int idx, int tabDx) {
                      ->OnMouseDown(gp::ListenTo(Ui(win)->view, &TabsView::OnTabDown, (intptr_t)idx))
                      ->OnMouseUp(gp::ListenTo(Ui(win)->view, &TabsView::OnTabUp, (intptr_t)idx))
                      ->OnHover(gp::ListenTo(Ui(win)->view, &TabsView::OnTabHover, (intptr_t)idx));
+    if (StripGroup* g = StripGroupOf(win, tab)) {
+        el->BorderB(3, ToGpui(g->color));
+    }
     if (!IsPinnedTab(tab)) {
         el->OnDrag(GStrL("sumatra-tab"), idx);
         el->OnDragMove(gp::ListenTo(Ui(win)->view, &TabsView::OnTabDragMove));
@@ -624,60 +773,6 @@ static gp::El* BuildTab(MainWindow* win, gp::Ctx* cx, int idx, int tabDx) {
     return el;
 }
 
-// the same action the menu bar rows use, so a pick runs through the shell
-static uint32_t ActMenuCmd() {
-    static uint32_t id = gp::ActionOf(GStrL("sumatra::Cmd"));
-    return id;
-}
-
-static void SetMenuCue(gp::Ctx* cx, gpc::PopupMenu* menu, gp::Str label, const MenuAccelText& at, bool disabled) {
-    if (at.underlineOff < 0 || menu->items.len == 0) {
-        return;
-    }
-    const gp::Theme& th = gp::ThemeNow(cx->app);
-    gp::Rgba fg = disabled ? th.mutedFg : th.foreground;
-    auto* span = gp::ArenaNew<gp::TextSpan>(cx->a);
-    span->lo = at.underlineOff;
-    span->hi = at.underlineOff + at.underlineLen;
-    span->color = fg;
-    menu->items[menu->items.len - 1].element = gp::TextEl(cx->a, label)->Font(14)->Fg(fg)->Underlines(span, 1);
-}
-
-// one MenuModel level as a popup. A menu-bar entry is itself a submenu, so the
-// button's menu is File, View, ... each opening the menu it names.
-static gpc::PopupMenu* MenuPopupFromModel(gp::Ctx* cx, MenuModel* model, Str id, bool cues) {
-    gpc::PopupMenu* menu = gpc::PopupMenu::New(cx, GpuiDup(cx->a, id))->MinW(220);
-    if (!model) {
-        return menu;
-    }
-    int i = -1;
-    for (const MenuItemModel& it : model->items) {
-        i++;
-        if (it.separator) {
-            menu->Separator();
-            continue;
-        }
-        MenuAccelText at = ParseMenuAccelTextTemp(it.title);
-        gp::Str label = GpuiDup(cx->a, at.display);
-        if (it.submenu) {
-            TempStr subId = fmt("%s-%d", id, i);
-            menu->Submenu(label, MenuPopupFromModel(cx, it.submenu, subId, cues));
-            menu->Disabled(it.disabled);
-        } else {
-            menu->MenuWithAction(label, ActMenuCmd(), (intptr_t)it.cmdId);
-            // a row without a hint asks the keymap, which answers with some
-            // other command's shortcut (every command is one action)
-            menu->Kbd(len(it.accel) > 0 ? GpuiDup(cx->a, it.accel) : GStrL(""));
-            menu->Disabled(it.disabled);
-            menu->Checked(it.checked);
-        }
-        if (cues) {
-            SetMenuCue(cx, menu, label, at, it.disabled);
-        }
-    }
-    return menu;
-}
-
 // orig's CB_MENU caption button. The strip puts it before its tabs; a window
 // without tabs has no strip, so the caption asks for it alone. Null while the
 // menu bar is showing. A click opens the bar's menus as one drop-down.
@@ -685,7 +780,13 @@ gp::El* TabsUIMenuButton(MainWindow* win, gp::Ctx* cx) {
     if (win->isMenuBarVisible || AppShellNativeMenu() || !win->menu) {
         return nullptr;
     }
-    gpc::PopupMenu* popup = MenuPopupFromModel(cx, win->menu, StrL("sumatra-menu-btn"), MenuCuesAlways());
+    gpc::PopupMenu* popup = AppShellMenuPopup(cx, win->menu, StrL("sumatra-menu-btn"), MenuCuesAlways());
+    // an open menu shows what the last command changed, even mid-burst
+    gp::PopupMenuState* popupState = popup->state.Get(cx);
+    if (win->menuDirty && popupState && popupState->open) {
+        RebuildMenuBar(win);
+        popup = AppShellMenuPopup(cx, win->menu, StrL("sumatra-menu-btn"), MenuCuesAlways());
+    }
     popup->MinW(160);
     TrackPopup(cx, popup);
 
@@ -751,7 +852,15 @@ gp::El* TabsUIBuild(MainWindow* win, gp::Ctx* cx, int barDy) {
         bar->Child(menuBtn);
     }
     for (int i = 0; i < nTabs; i++) {
-        bar->Child(BuildTab(win, cx, i, tabDx));
+        WindowTab* tab = win->GetTab(i);
+        StripGroup* g = StripGroupOf(win, tab);
+        bool startsGroup = g && (i == 0 || win->GetTab(i - 1)->stripGroupId != g->id);
+        if (startsGroup) {
+            bar->Child(BuildChip(win, cx, g));
+        }
+        if (!StripGroupIsHidden(win, tab)) {
+            bar->Child(BuildTab(win, cx, i, tabDx));
+        }
     }
     bar->Child(gpc::Button::New(cx, GStrL("sumatra-tabs-plus"))
                    ->Icon(gp::IconName::Plus)
@@ -776,10 +885,15 @@ gp::El* TabsUIBuild(MainWindow* win, gp::Ctx* cx, int barDy) {
         bar->Child(dragImage);
     }
 
-    if (!ui->menuValid || ui->menuFor != ui->menuTab) {
+    if (!ui->menuValid || ui->menuFor != ui->menuTab || ui->menuForGroupId != ui->menuGroupId) {
         DeleteMenuModel(ui->menu);
-        ui->menu = BuildTabContextMenu(win, ui->menuTab);
+        if (ui->menuGroupId != 0) {
+            ui->menu = BuildStripGroupMenu(win, ui->menuGroupId);
+        } else {
+            ui->menu = BuildTabContextMenu(win, ui->menuTab);
+        }
         ui->menuFor = ui->menuTab;
+        ui->menuForGroupId = ui->menuGroupId;
         ui->menuValid = true;
     }
     // ng: the ContextMenu wraps a box around the strip, so the strip's own

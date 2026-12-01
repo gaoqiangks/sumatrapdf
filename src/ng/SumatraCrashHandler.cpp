@@ -16,6 +16,8 @@
 #include "base/WinDynCalls.h"
 #include "base/DbgHelpDyn.h"
 #include "base/Win.h"
+#else
+#include "base/Launch.h"
 #endif
 
 #include "Settings.h"
@@ -106,14 +108,27 @@ static void GetProgramInfo(str::Builder& b) {
     }
     b.Append(StrL("\n"));
 
-    if (gitCommidId) {
-        b.Append(fmt("Git: %s (https://github.com/sumatrapdfreader/sumatrapdf/commit/%s)\n", gitCommidId, gitCommidId));
+    if (gitCommitId) {
+        b.Append(fmt("Git: %s (https://github.com/sumatrapdfreader/sumatrapdf/commit/%s)\n", gitCommitId, gitCommitId));
     }
 }
+
+#define kSubmitCrashReportUrl "https://www.sumatrapdfreader.org/docs/Submit-crash-report.html"
+
+#if OS_DARWIN
+bool MacCrashAlert(Str title, Str msg, Str otherButton, int timeoutSecs);
+// shorter than kCrashMessageTimeoutSecs in CrashHandler_posix.cpp
+constexpr int kCrashAlertTimeoutSecs = 60;
+#endif
+
+// static, so the crash path doesn't call realpath, stat or the signer check
+static Str gProgramInfo;
+static bool gWillUploadCrash = false;
 
 // ng: orig shows a win32 MsgBox and, on Cancel, the crash-report page. The
 // port's MsgBox is a gpui dialog that needs a live window and a running frame
 // loop, neither of which a crashed process has, so this is the raw win32 one
+// (a CFUserNotification alert on macOS)
 static void ShowCrashHandlerMessage() {
     log(StrL("ShowCrashHandlerMessage\n"));
     if (!CanAccessDisk()) {
@@ -127,7 +142,14 @@ static void ShowCrashHandlerMessage() {
     if (IDCANCEL != res) {
         return;
     }
-    LaunchFileShell(StrL("https://www.sumatrapdfreader.org/docs/Submit-crash-report.html"), {}, StrL("open"));
+    LaunchFileShell(StrL(kSubmitCrashReportUrl), {}, StrL("open"));
+#elif OS_DARWIN
+    Str msg = gWillUploadCrash && !CrashReportsDisabled()
+                  ? StrL("A crash report will be sent the next time you start SumatraPDF.")
+                  : StrL("See how to report the crash.");
+    if (MacCrashAlert(StrL("SumatraPDF crashed"), msg, StrL("How to Report"), kCrashAlertTimeoutSecs)) {
+        LaunchFileShell(StrL(kSubmitCrashReportUrl), {}, StrL("open"));
+    }
 #endif
 }
 
@@ -162,7 +184,11 @@ static Str GetCrashComment(Arena* a, Str condStr, Str fileLine, bool isCrash) {
         b.Append(StrL("\n"));
     }
 #endif
-    GetProgramInfo(b);
+    if (len(gProgramInfo) > 0) {
+        b.Append(gProgramInfo);
+    } else {
+        GetProgramInfo(b);
+    }
     AppendUncaughtMupdfError(a, b);
     Str sysInfo = CrashHandlerSystemInfo();
     if (sysInfo) {
@@ -171,24 +197,6 @@ static Str GetCrashComment(Arena* a, Str condStr, Str fileLine, bool isCrash) {
     }
     AppendLogAndSettings(b);
     return ToStr(b);
-}
-
-// FileStates are the largest part and we don't need them in a crash report
-static void CaptureSettings() {
-    TempStr path = GetSettingsPathTemp();
-    // can be empty on first run but that's fine because then we know it has default values
-    Str prefsData = file::ReadFile(path);
-    if (len(prefsData) == 0) {
-        return;
-    }
-    Settings* gp = NewSettings(prefsData);
-    DeleteFileStates(gp->fileStates);
-    gp->fileStates = new Vec<FileState*>();
-    Str d = SerializeSettings(gp, {}, SerializeOpt::NoSecrets);
-    CrashHandlerSetSettings(d);
-    str::Free(d);
-    DeleteSettings(gp);
-    str::Free(prefsData);
 }
 
 // the client info is the same as for the update check and doesn't change while
@@ -239,8 +247,8 @@ void InstallSumatraCrashHandler(bool localOnly) {
     }
     // a policy without internet access still gets a local .dmp to attach to
     // an issue; must run after InitializePolicies()
-    if (!HasPermission(Perm::InternetAccess)) {
-        log(StrL("InstallSumatraCrashHandler: no Perm::InternetAccess, not uploading\n"));
+    if (!HasPermission(Perm::InternetAccess | Perm::CrashReports)) {
+        log(StrL("InstallSumatraCrashHandler: upload disabled by policy\n"));
         cfg.submitUrl = {};
         cfg.uploadCrashes = false;
         cfg.uploadDebugReports = false;
@@ -251,7 +259,13 @@ void InstallSumatraCrashHandler(bool localOnly) {
     // a SAPI voice engine that faults on its own thread ends only that thread
     cfg.canEndCrashedThread = TtsOnEngineCrash;
 
-    InstallCrashHandler(cfg);
+    InstallConfiguredCrashHandler(cfg, CrashSettingsSource::File);
+    gWillUploadCrash = !localOnly && cfg.uploadCrashes && len(cfg.submitUrl) > 0;
+    Arena* a = CrashHandlerArena();
+    if (a) {
+        str::Builder info(a);
+        GetProgramInfo(info);
+        gProgramInfo = ToStr(info);
+    }
     logf("InstallSumatraCrashHandler: dump '%s', localOnly=%d\n", cfg.crashDumpPath, (int)localOnly);
-    CaptureSettings();
 }

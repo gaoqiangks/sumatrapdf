@@ -9,12 +9,14 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ControlClient, ControlCommand } from "./control.ts";
 import { IS_MAC } from "./host.ts";
+import { macClick } from "./mac-control.ts";
 import { USE_NG, cmdId, makePdf, runStandalone, tmpPath } from "./util.ts";
 import {
   captureWindowPixels,
   clientToScreen,
   getFocusedHwnd,
   MK_LBUTTON,
+  ngInputTarget,
   packCoords,
   postMessage,
   sendMessage,
@@ -148,7 +150,19 @@ function mouse(hwnd: number, msg: number, mk: number, pt: { x: number; y: number
   sendMessage(hwnd, msg, mk, packCoords(pt.x, pt.y));
 }
 
+// ng: one click, as clickAt does: a real move landing between down and up cancels it
 function clickPt(hwnd: number, pt: { x: number; y: number }, mk = 0) {
+  if (IS_MAC) {
+    macClick(pt.x, pt.y, mk);
+    return;
+  }
+  const target = ngInputTarget(hwnd);
+  if (target) {
+    const screen = clientToScreen(hwnd, pt.x, pt.y);
+    setCursorPos(screen.x, screen.y);
+    macClick(pt.x, pt.y, mk, target);
+    return;
+  }
   mouse(hwnd, WM_LBUTTONDOWN, MK_LBUTTON | mk, pt);
   mouse(hwnd, WM_LBUTTONUP, mk, pt);
 }
@@ -311,8 +325,11 @@ export async function testit(): Promise<void> {
     await waitFor("showing Thumbnails didn't focus them", panelFocused);
     const currentIs = (n: number) => async () => (await sidebar(client)).current === n;
     await waitFor("the document isn't on page 1", currentIs(1));
+    // Down goes a row: past every thumbnail beside page 1 in a wide panel
+    const rects = (await sidebar(client)).rects;
+    const below = 1 + [...rects.values()].filter((r) => r.y === rects.get(1)!.y).length;
     postMessage(hwndPanel, WM_KEYDOWN, VK_DOWN, 0);
-    await waitFor("Down didn't go to thumbnail 2", currentIs(2));
+    await waitFor(`Down didn't go to thumbnail ${below}`, currentIs(below));
     postMessage(hwndPanel, WM_KEYDOWN, VK_UP, 0);
     await waitFor("Up didn't go to thumbnail 1", currentIs(1));
     // the canvas turns one page; the thumbnails would jump a screenful
@@ -382,6 +399,26 @@ export async function testit(): Promise<void> {
 
     sendCommand(frame, cmdId("CmdToggleThumbnails"));
     await want("Thumbnails didn't hide the sidebar", "-/-");
+
+    // Quit after the top panel has shown Thumbnails and switched to Bookmarks.
+    sendCommand(frame, cmdId("CmdToggleBookmarks"));
+    await want("Bookmarks didn't return", "bookmarks/-");
+    sendCommand(frame, cmdId("CmdFavoriteToggle"));
+    await want("Favorites didn't return", "bookmarks/favorites");
+    sendCommand(frame, cmdId("CmdToggleThumbnails"));
+    await want("Thumbnails didn't open in the middle", "bookmarks/thumbnails/favorites");
+    sendCommand(frame, cmdId("CmdToggleBookmarks"));
+    await want("Thumbnails didn't move to the top", "thumbnails/favorites");
+    sendCommand(frame, cmdId("CmdToggleThumbnails"));
+    await want("Thumbnails didn't hide", "-/favorites");
+    sendCommand(frame, cmdId("CmdToggleBookmarks"));
+    await want("Bookmarks didn't replace Thumbnails on top", "bookmarks/favorites");
+
+    await client.quit();
+    const code = await proc.exited;
+    if (code !== 0) {
+      throw new Error(`sidebar-thumbnails: closing exited with code ${code}`);
+    }
     console.log("sidebar-thumbnails: OK");
   } finally {
     client.close();

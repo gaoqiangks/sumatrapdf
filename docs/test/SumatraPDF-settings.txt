@@ -25,6 +25,7 @@ RememberStatePerDocument = true
 RestoreSession = true
 KeepMissingSessionTabs = true
 ReuseInstance = true
+OpenOnOtherDesktop = switch
 ShowMenubar = true
 ShowMenubarWithTabs = false
 ShowPageNumberInTabs = false
@@ -35,6 +36,7 @@ ShowToolbar = true
 Toolbar = show
 ToolbarPosition = top
 PageInfoLocation = notification
+ReadingProgressBarDy = 0
 SearchUIFloating = false
 ShowFavorites = false
 ShowSidebarMiddle = false
@@ -46,6 +48,7 @@ ShowThumbnailsIfNoToc = false
 SidebarOnRight = false
 SidebarAutoHide = false
 ShowLinks = false
+ShowDocumentErrors = true
 HighlightFormFields = true
 ClickEdgeToTurnPage = false
 DisableLinks = false
@@ -64,6 +67,7 @@ TocWrapText = false
 ShowTocPageMatches = false
 AutoGenerateTOC = false
 ShowStartPage = true
+DisableCrashReports = false
 SidebarDx = 0
 Scrollbars = windows
 ScrollbarInSinglePage = false
@@ -74,8 +78,11 @@ PaddingAfterLastPage = false
 ContinuousScrollFollowsRotation = false
 IgnoreDestinationZoom = false
 HighlightLinkDestination = false
+FlashFindMatch = 1
 CitationHoverDelay = -1
 ReadAloudSpeed = 1
+ReadAloudSentenceColor = #3b82f6
+ReadAloudWordColor = #f59e0b
 ReadingAutoScrollSpeed = 40
 ReadingAutoScrollMinutes = 0
 ReadingBar [
@@ -100,6 +107,7 @@ TreeFontSize = 0
 UIFontSize = 0
 DisableAntiAlias = false
 EngineeringDrawingEnhance = off
+ShowLineWeights = true
 DisableAutoLinks = false
 UseSysColors = false
 UseTabs = true
@@ -161,11 +169,16 @@ ChmUI [
 ]
 
 MarkdownUI [
+	MaxContentWidth = 0
+	FontSize = 0
+	LineSpacing = 0
 	UseFixedPageUI = false
 	PreserveLineBreaks = false
 ]
 
 HtmlUI [
+	FontSize = 0
+	LineSpacing = 0
 	UseFixedPageUI = false
 ]
 

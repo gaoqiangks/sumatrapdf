@@ -27,22 +27,34 @@
 #include "Menu.h"
 #include "TableOfContents.h"
 #include "FileHistory.h"
+#include "FileThumbnails.h"
 #include "Notifications.h"
 #include "Translations.h"
 #include "AppTools.h"
 #include "Tabs.h"
 #include "TabsCommon.h"
+#include "StripGroups.h"
+
+int gTabTooltipSizeLookups = 0;
 
 // always full path (FullPathInTitle only affects tab/window title text).
 // Append size when GetSize succeeds (may fail for offline network paths).
 // Used by Tabs and Toolbar (toolbar was overwriting tooltips with path-only).
 // full path + size (if available); optional dirty suffix for unsaved annotations
-TempStr MakeTabTooltipTemp(Str path, bool dirty) {
+// The size is cached on the tab: a stat per hover blocks on an offline share.
+TempStr MakeTabTooltipTemp(WindowTab* tab, bool dirty) {
+    Str path = tab ? tab->filePath : Str{};
     if (len(path) == 0) {
         return Str{};
     }
+    // saving annotations clears dirty and changes the size
+    if (tab->tooltipFileSize == kTabFileSizeUnknown || tab->tooltipFileSizeDirty != dirty) {
+        tab->tooltipFileSize = file::GetSize(path);
+        tab->tooltipFileSizeDirty = dirty;
+        gTabTooltipSizeLookups++;
+    }
+    i64 size = tab->tooltipFileSize;
     TempStr tip;
-    i64 size = file::GetSize(path);
     if (size >= 0) {
         tip = fmt("%s  %s", PathForDisplayTemp(path), str::FormatSizeShortTemp(size, nullptr));
     } else {
@@ -74,22 +86,87 @@ TempStr TabPageSuffixTemp(WindowTab* tab) {
     return fmt(" %d/%d", curr, count);
 }
 
-// a tab for a document of the restored session, its file not loaded yet
+// a tab for a document of the restored session, its file not loaded yet; it
+// shows the document's remembered tab color already
 WindowTab* NewSessionTab(MainWindow* win, TabState* state) {
     WindowTab* tab = new WindowTab(win);
     tab->SetFilePath(state->filePath);
     tab->tabState = state;
+    FileState* fs = FileHistoryFindByPath(state->filePath);
+    ParsedColor* tabCol = fs ? GetPrefsColor(fs->tabCol) : nullptr;
+    if (tabCol && tabCol->parsedOk) {
+        tab->tabColor = tabCol->col;
+    }
     return tab;
 }
 
+// A file in a temporary folder that is gone: an attachment Outlook extracted
+// and deleted when it closed, a download in %TEMP%. It won't come back, unlike
+// a file in a renamed folder or on an unplugged drive (#6618). Checking it
+// costs little: temporary folders are local.
+bool IsMissingTemporaryFile(Str path) {
+    return IsTemporaryFile(path) && !DocumentPathExists(path);
+}
+
+// the warning about a restored session's missing files: one per window, which
+// counts them, not one per file
+static Kind kNotifMissingSessionFiles = "notifMissingSessionFiles";
+static MainWindow* gMissingFilesWin = nullptr;
+static int gMissingFilesCount = 0;
+
+static void NotifyMissingSessionFile(MainWindow* win, Str path) {
+    NotificationWnd* wnd = GetNotificationForGroup(win, kNotifMissingSessionFiles);
+    if (!wnd || win != gMissingFilesWin) {
+        gMissingFilesCount = 0;
+    }
+    gMissingFilesWin = win;
+    gMissingFilesCount++;
+    TempStr msg = gMissingFilesCount == 1 ? fmt(Tr("File %s not found").s, path)
+                                          : fmt(Tr("%d files of the session were not found").s, gMissingFilesCount);
+    if (wnd) {
+        NotificationUpdateMessage(wnd, msg, kNotifDefaultTimeOut);
+        return;
+    }
+    NotificationCreateArgs args;
+    SetNotifWindow(args, win);
+    args.msg = msg;
+    args.timeoutMs = kNotifDefaultTimeOut;
+    args.warning = true;
+    args.plainText = true;
+    args.groupId = kNotifMissingSessionFiles;
+    ShowNotification(args);
+}
+
+// a missing temporary file has nothing worth keeping in the file history: its
+// entry and thumbnail go, unless it has favorites
+static void ForgetMissingTemporaryFile(Str path) {
+    FileState* fs = FileHistoryFindByPath(path);
+    if (fs && len(*fs->favorites) == 0) {
+        FileHistoryRemove(fs);
+        DeleteFileState(fs);
+    } else if (fs) {
+        FileHistoryDemote(path, true);
+    }
+    DeleteThumbnailForFile(path);
+}
+
 // A restored session's document that no longer exists keeps a tab that says so
-// (#5585), unless KeepMissingSessionTabs = false (#6506). nullptr: no tab.
+// (#5585), unless KeepMissingSessionTabs = false (#6506): then a warning says
+// it's gone. A temporary file's tab goes silently, whatever the setting
+// (#6618). nullptr: no tab.
 WindowTab* NewMissingSessionTab(MainWindow* win, TabState* state) {
-    logf("NewMissingSessionTab: file not found '%s', keep tab: %d\n", state->filePath,
-         (int)gSettings->keepMissingSessionTabs);
-    FileHistoryDemote(state->filePath, true);
+    // a copy: forgetting the file can free the history entry state points into
+    TempStr path = str::DupTemp(state->filePath);
+    bool isTemp = IsTemporaryFile(path);
+    logf("NewMissingSessionTab: file not found '%s', keep tab: %d, temporary: %d\n", path,
+         (int)gSettings->keepMissingSessionTabs, (int)isTemp);
+    if (isTemp) {
+        ForgetMissingTemporaryFile(path);
+        return nullptr;
+    }
+    FileHistoryDemote(path, true);
     if (!gSettings->keepMissingSessionTabs) {
-        ShowPlainWarningNotification(win, fmt(Tr("File %s not found").s, state->filePath), kNotifDefaultTimeOut);
+        NotifyMissingSessionFile(win, path);
         return nullptr;
     }
     return NewSessionTab(win, state);
@@ -134,7 +211,7 @@ void CloseWindowIfNoDocuments(MainWindow* win) {
     if (HasOpenedDocuments(win)) {
         return;
     }
-    CloseWindow(win, true, false);
+    CloseWindow(win, true);
 }
 
 WindowTab* NewHomeTab(MainWindow* win, HomeTabKind kind) {
@@ -172,17 +249,34 @@ void CollectClosableTabs(MainWindow* win, Vec<WindowTab*>& out) {
 
 // what the close commands can act on, relative to ctx.tab
 void SetTabCloseFlags(AppCommandCtx& ctx) {
-    Vec<WindowTab*> other;
-    Vec<WindowTab*> right;
-    Vec<WindowTab*> left;
-    CollectTabsToClose(ctx.win, ctx.tab, other, right, left);
-    ctx.canCloseOtherTabs = len(other) > 0;
-    ctx.canCloseTabsToRight = len(right) > 0;
-    ctx.canCloseTabsToLeft = ctx.tab && len(left) > 0;
+    bool hasOther = false;
+    bool hasRight = false;
+    bool hasLeft = false;
+    bool seenCurrent = false;
+    int nTabs = ctx.win->TabCount();
+    for (int i = 0; i < nTabs; i++) {
+        WindowTab* tab = ctx.win->GetTab(i);
+        if (ctx.tab == tab) {
+            seenCurrent = true;
+            continue;
+        }
+        if (tab->IsPinnedHomeTab()) {
+            continue;
+        }
+        hasOther = true;
+        if (seenCurrent) {
+            hasRight = true;
+        } else {
+            hasLeft = true;
+        }
+    }
+    ctx.canCloseOtherTabs = hasOther;
+    ctx.canCloseTabsToRight = hasRight;
+    ctx.canCloseTabsToLeft = ctx.tab && hasLeft;
     ctx.hasDocTabs = HasOpenedDocuments(ctx.win);
+    StripGroupSetFlags(ctx);
 }
 
-// create a new window if win==nullptr
 void CollectTabsToClose(MainWindow* win, WindowTab* currTab, Vec<WindowTab*>& toCloseOther,
                         Vec<WindowTab*>& toCloseRight, Vec<WindowTab*>& toCloseLeft) {
     int nTabs = win->TabCount();
@@ -214,11 +308,15 @@ void TabsOnCtrlTab(MainWindow* win, bool reverse) {
     if (count < 2) {
         return;
     }
-    int idx = win->GetTabIdx(win->CurrentTab()) + 1;
-    if (reverse) {
-        idx -= 2;
+    // the next tab not hidden in a collapsed strip group
+    int cur = win->GetTabIdx(win->CurrentTab());
+    int step = reverse ? -1 : 1;
+    int idx = cur;
+    for (int i = 0; i < count; i++) {
+        idx = (idx + step + count) % count;
+        if (!StripGroupIsHidden(win, win->GetTab(idx))) {
+            break;
+        }
     }
-    idx += count; // ensure > 0
-    idx = idx % count;
     TabsSelect(win, idx);
 }

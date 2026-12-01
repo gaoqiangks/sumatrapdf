@@ -34,6 +34,7 @@
 #include "AppTools.h"
 #include "ExplorerQuickLook.h"
 #include "Selection.h"
+#include "SelectTextKeyboard.h"
 #include "FindBar.h"
 #include "FindWindow.h"
 #include "Favorites.h"
@@ -361,7 +362,7 @@ int CmpFindMatchByPos(const FindMatch* a, const FindMatch* b) {
     return a->startGlyph - b->startGlyph;
 }
 
-int CmpMatchKey(const u64* a, const u64* b) {
+static int CmpMatchKey(const u64* a, const u64* b) {
     if (*a == *b) {
         return 0;
     }
@@ -371,7 +372,7 @@ int CmpMatchKey(const u64* a, const u64* b) {
 // 1-based index of `key` within the positions cache, or 0 if not found.
 // positions are in document order, but a linear lookup is cheap enough here
 // (n <= kMaxFindCount)
-int MatchIndexInCache(MainWindow* win, u64 key) {
+static int MatchIndexInCache(MainWindow* win, u64 key) {
     Vec<u64>& pos = win->findCountPositions;
     int n = len(pos);
     for (int i = 0; i < n; i++) {
@@ -400,7 +401,7 @@ void ClearFindMatches(MainWindow* win) {
 }
 
 // build a one-line "...context match context..." snippet (UTF-8) around a match
-TempStr BuildSnippet(EngineBase* engine, const FindMatch& m) {
+static TempStr BuildSnippet(EngineBase* engine, const FindMatch& m) {
     int textLen = 0;
     Str pageText = engine->GetTextForPage(m.startPage, &textLen);
     if (len(pageText) == 0) {
@@ -440,7 +441,7 @@ void SetFindCountProgressStatus(MainWindow* win, int nFound, int pageNo) {
     pageNo = gFindCountCurPage;
     TempStr pageStr = {};
     if (pageNo > 0 && win->ctrl) {
-        pageStr = win->ctrl->GetPageLabeTemp(pageNo);
+        pageStr = win->ctrl->GetPageLabelTemp(pageNo);
     }
     if (nFound > 0) {
         FindBarSetStatus(win, fmt("%d %s", nFound, pageStr));
@@ -450,7 +451,7 @@ void SetFindCountProgressStatus(MainWindow* win, int nFound, int pageNo) {
 }
 
 // clones matches[from..to) incl. copies of the snippet strings
-Vec<FindMatch>* CloneMatchesRange(Vec<FindMatch>* matches, int from, int to) {
+static Vec<FindMatch>* CloneMatchesRange(Vec<FindMatch>* matches, int from, int to) {
     auto* res = new Vec<FindMatch>();
     for (int i = from; i < to; i++) {
         FindMatch fm = (*matches)[i];
@@ -487,11 +488,11 @@ void StartPendingSearch(MainWindow* win) {
     StartSearchFromCommandLine(win, text);
 }
 
-bool FindMatchTouchesVisiblePages(const FindMatch& fm, int firstPage, int lastPage) {
+static bool FindMatchTouchesVisiblePages(const FindMatch& fm, int firstPage, int lastPage) {
     return fm.endPage >= firstPage && fm.startPage <= lastPage;
 }
 
-void GetVisiblePageRange(DisplayModel* dm, int& firstOut, int& lastOut) {
+static void GetVisiblePageRange(DisplayModel* dm, int& firstOut, int& lastOut) {
     firstOut = dm->FirstVisiblePageNo();
     lastOut = firstOut;
     if (!dm->ValidPageNo(firstOut)) {
@@ -507,7 +508,7 @@ void GetVisiblePageRange(DisplayModel* dm, int& firstOut, int& lastOut) {
     }
 }
 
-void AppendMatchPageRects(EngineBase* engine, const FindMatch& fm, Vec<FindMatchPaintPageRect>& out) {
+static void AppendMatchPageRects(EngineBase* engine, const FindMatch& fm, Vec<FindMatchPaintPageRect>& out) {
     if (!engine) {
         return;
     }
@@ -560,7 +561,7 @@ void AppendTextSelScreenRects(DisplayModel* dm, const Rect& clipRc, Vec<TextSel>
 // have a rectangle. /XYZ is a point: a short strip at dest Y from dest X to
 // the right of the page, like the LaTeX forward-search mark. Page-level
 // /Fit with no coordinates returns empty (nothing useful to highlight).
-bool LinkDestHighlightRect(DisplayModel* dm, int pageNo, RectF dest, Rect* out) {
+static bool LinkDestHighlightRect(DisplayModel* dm, int pageNo, RectF dest, Rect* out) {
     EngineBase* engine = dm->GetEngine();
     if (!engine || !out) {
         return false;
@@ -643,7 +644,7 @@ static bool ParseDdeQuoted(Str cmd, int off, TempStr* out, int* endOff) {
     return false;
 }
 
-Str HandleSearchCmd(HWND hwnd, Str cmd, bool* ack) {
+static Str HandleSearchCmd(HWND hwnd, Str cmd, bool* ack) {
     // Manual parse so search terms may contain " via "" escapes; str::Parse
     // stops at the first " and cannot express that.
     Str kPrefix = StrL("[Search(\"");
@@ -675,6 +676,10 @@ Str HandleSearchCmd(HWND hwnd, Str cmd, bool* ack) {
     if (len(term) == 0) {
         return next;
     }
+    // a heap copy: in ng, selecting or reloading the document renders, which
+    // resets the temp arena
+    term = str::Dup(term);
+    AutoFree freeTerm(term.s);
     MainWindow* win = FindDdeTargetWindow(hwnd, pdfFile, true);
     if (!win) {
         return next;
@@ -693,7 +698,7 @@ Str HandleSearchCmd(HWND hwnd, Str cmd, bool* ack) {
     return next;
 }
 
-Str HandleGotoPageWordCmd(HWND hwnd, Str cmd, bool* ack) {
+static Str HandleGotoPageWordCmd(HWND hwnd, Str cmd, bool* ack) {
     TempStr pdfFile;
     TempStr term;
     int page = 0;
@@ -701,6 +706,10 @@ Str HandleGotoPageWordCmd(HWND hwnd, Str cmd, bool* ack) {
     if (str::IsNull(next)) {
         return {};
     }
+    // a heap copy: in ng, selecting or reloading the document renders, which
+    // resets the temp arena
+    term = str::Dup(term);
+    AutoFree freeTerm(term.s);
     MainWindow* win = FindDdeTargetWindow(hwnd, pdfFile, true);
     if (!win) {
         return next;
@@ -733,12 +742,16 @@ Str HandleGotoPageWordCmd(HWND hwnd, Str cmd, bool* ack) {
     return next;
 }
 
-Str HandleGotoCmd(HWND hwnd, Str cmd, bool* ack) {
+static Str HandleGotoCmd(HWND hwnd, Str cmd, bool* ack) {
     TempStr pdfFile, destName;
     Str next = str::Parse(cmd, R"([GotoNamedDest("%s",%? "%s")])", &pdfFile, &destName);
     if (str::IsNull(next)) {
         return {};
     }
+    // a heap copy: in ng, selecting or reloading the document renders, which
+    // resets the temp arena
+    destName = str::Dup(destName);
+    AutoFree freeDestName(destName.s);
 
     MainWindow* win = FindDdeTargetWindow(hwnd, pdfFile, true);
     if (!win) {
@@ -757,7 +770,7 @@ Str HandleGotoCmd(HWND hwnd, Str cmd, bool* ack) {
     return next;
 }
 
-Str HandlePageCmd(HWND hwnd, Str cmd, bool* ack) {
+static Str HandlePageCmd(HWND hwnd, Str cmd, bool* ack) {
     TempStr pdfFile;
     uint page = 0;
     Str next = str::Parse(cmd, "[GotoPage(\"%S\",%u)]", &pdfFile, &page);
@@ -786,7 +799,7 @@ Str HandlePageCmd(HWND hwnd, Str cmd, bool* ack) {
     return next;
 }
 
-Str HandleSetViewCmd(HWND hwnd, Str cmd, bool* ack) {
+static Str HandleSetViewCmd(HWND hwnd, Str cmd, bool* ack) {
     TempStr filePath, viewMode;
     float zoom = kInvalidZoom;
     Point scroll(-1, -1);
@@ -799,6 +812,10 @@ Str HandleSetViewCmd(HWND hwnd, Str cmd, bool* ack) {
         return {};
     }
 
+    // ReloadDocument can reset the temp arena; copy viewMode to stable storage
+    Str viewModeOwned = str::Dup(viewMode);
+    AutoFree freeViewMode(viewModeOwned.s);
+
     MainWindow* win = FindDdeTargetWindow(hwnd, filePath, true);
     if (!win) {
         return next;
@@ -810,8 +827,14 @@ Str HandleSetViewCmd(HWND hwnd, Str cmd, bool* ack) {
         }
     }
 
-    DisplayMode mode = DisplayModeFromString(viewMode, DisplayMode::Automatic);
-    if (mode != DisplayMode::Automatic || str::EqI(viewMode, kDdeDocumentLayout)) {
+#if defined(SUMATRA_NG)
+    DisplayMode oldMode = win->ctrl->GetDisplayMode();
+    float oldZoom = win->ctrl->GetZoomVirtual();
+    u64 windowId = win->lifetimeId;
+    WindowTab* tab = win->CurrentTab();
+#endif
+    DisplayMode mode = DisplayModeFromString(viewModeOwned, DisplayMode::Automatic);
+    if (mode != DisplayMode::Automatic || str::EqI(viewModeOwned, kDdeDocumentLayout)) {
         SwitchToDisplayMode(win, mode);
     }
 
@@ -823,6 +846,12 @@ Str HandleSetViewCmd(HWND hwnd, Str cmd, bool* ack) {
         SmartZoom(win, zoom, nullptr, false);
     }
 
+#if defined(SUMATRA_NG)
+    RefreshEbookLayoutForDde(win, oldMode, oldZoom);
+    if (!IsMainWindowValidAndNotClosing(win) || win->lifetimeId != windowId || win->CurrentTab() != tab) {
+        return next;
+    }
+#endif
     if ((scroll.x != -1 || scroll.y != -1) && win->AsFixed()) {
         DisplayModel* dm = win->AsFixed();
         ScrollState ss = dm->GetScrollState();
@@ -834,7 +863,7 @@ Str HandleSetViewCmd(HWND hwnd, Str cmd, bool* ack) {
     return next;
 }
 
-Str HandleFullScreenCmd(HWND hwnd, Str cmd, bool* ack) {
+static Str HandleFullScreenCmd(HWND hwnd, Str cmd, bool* ack) {
     TempStr filePath;
     bool presentation = true;
     Str next = str::Parse(cmd, R"([Presentation("%s")])", &filePath);
@@ -855,7 +884,7 @@ Str HandleFullScreenCmd(HWND hwnd, Str cmd, bool* ack) {
     return next;
 }
 
-Str HandleNewWindowCmd(Str cmd, bool* ack) {
+static Str HandleNewWindowCmd(Str cmd, bool* ack) {
     Str kNewWindowCmd = StrL("[NewWindow]");
     if (!str::TrimPrefix(cmd, kNewWindowCmd)) {
         return {};
@@ -867,7 +896,7 @@ Str HandleNewWindowCmd(Str cmd, bool* ack) {
 }
 
 // returns the full path of every open document, one per line (issue #5060)
-Str HandleGetOpenFilesCmd(Str cmd, bool* ack, str::Builder& res) {
+static Str HandleGetOpenFilesCmd(Str cmd, bool* ack, str::Builder& res) {
     Str next = str::Parse(cmd, "[GetOpenFiles()]");
     if (str::IsNull(next)) {
         next = str::Parse(cmd, "[GetOpenFiles]");
@@ -938,7 +967,7 @@ void HighlightRestoredFindTerm(MainWindow* win) {
         return;
     }
     // typing (or a copied selection) is about to start its own search
-    if (win->findDebouncePending || len(win->findMatches) > 0) {
+    if (FindDebouncePending(win) || len(win->findMatches) > 0) {
         return;
     }
     EnsureFindSnippets(win);
@@ -1022,7 +1051,7 @@ void GoToFindMatch(MainWindow* win, int startPage, int startGlyph, int endPage, 
     // document from being searched - that only happens when the find window is
     // closed. Skip the join when idle so stepping through the floating results
     // list stays responsive.
-    if (win->findThread || win->findDebouncePending) {
+    if (win->findThread || FindDebouncePending(win)) {
         CancelPendingFind(win);
         JoinFindThread(win, true);
     }
@@ -1105,7 +1134,7 @@ void InvalidateFindMatchPaintCache() {
     gFindMatchPaintCache.countEpoch = 0;
 }
 
-void RebuildFindMatchPaintCache(MainWindow* win, DisplayModel* dm, int firstPage, int lastPage) {
+static void RebuildFindMatchPaintCache(MainWindow* win, DisplayModel* dm, int firstPage, int lastPage) {
     FreeFindMatchPaintCacheEntries();
     gFindMatchPaintCache.win = win;
     gFindMatchPaintCache.dm = dm;
@@ -1154,6 +1183,46 @@ LRESULT OnDDExecute(HWND hwnd, WPARAM wp, LPARAM lp) {
 
 #endif // OS_WIN
 
+// Blink a ring around the match: a highlight on a busy page (a PCB drawing)
+// is easy to miss, a blinking one isn't (#6536)
+// on, off per blink; FlashFindMatch is the number of blinks (0: none)
+static int FindFlashSteps() {
+    constexpr int kMaxBlinks = 10;
+    return 2 * limitValue(gSettings->flashFindMatch, 0, kMaxBlinks);
+}
+
+static void StartFindFlash(MainWindow* win, Vec<TextSel>* result) {
+    auto& ff = win->findFlash;
+    ff.show = false;
+    VecReset(ff.rects);
+    if (FindFlashSteps() == 0) {
+        return;
+    }
+    // a match spanning pages rings only its first part
+    ff.page = (*result)[0].pageNo;
+    for (int i = 0; i < len(*result); i++) {
+        TextSel& ts = (*result)[i];
+        if (ts.pageNo == ff.page) {
+            VecAppend(ff.rects, ts.rect);
+        }
+    }
+    ff.step = 0;
+    ff.show = true;
+    ArmFindFlashTimer(win, kFindFlashIntervalMs);
+}
+
+// advance the blink; false when it's over and the timer should stop
+bool FindFlashStep(MainWindow* win) {
+    auto& ff = win->findFlash;
+    ff.step++;
+    if (ff.step >= FindFlashSteps() || len(ff.rects) == 0) {
+        ff.show = false;
+        return false;
+    }
+    ff.show = (ff.step % 2) == 0;
+    return true;
+}
+
 // goToPage: scroll to the match's page even when it's already shown (a new
 // search). Moving between matches never adds a nav point: the search's start
 // view is already in the history (MarkSearchStart), so Back returns there
@@ -1178,13 +1247,19 @@ void ShowSearchResult(MainWindow* win, Vec<TextSel>* result, bool goToPage) {
     // selection highlight is separate and survives searching (issue #5737).
     dm->ShowResultRectToScreen(result);
     InvalidateFindMatchPaintCache();
+    StartFindFlash(win, result);
+    // a find's own match (not the DDE GotoPageWord one) carries its glyph range
+    if (result == &dm->textSearch->result) {
+        SelectTextWithKeyboardOnFindResult(win, dm->textSearch);
+    }
     ScheduleRepaint(win, 0);
 }
 
 void ClearSearchResult(MainWindow* win) {
     // clear only the find-match highlights, never the user's text selection:
     // find and selection highlights are tracked independently (issue #5737)
-    ClearFindMatches(win); // also invalidates the find-match paint cache
+    ClearFindMatches(win);          // also invalidates the find-match paint cache
+    VecReset(win->findFlash.rects); // also stops the blink
     ScheduleRepaint(win, 0);
 }
 
@@ -1283,7 +1358,7 @@ void ShowMatchCount(MainWindow* win) {
     logf("ShowMatchCount: %s (page %d)\n", s, dm && dm->textSearch ? dm->textSearch->startPage : 0);
 }
 
-Str HandleSyncCmd(Str cmd, bool* ack) {
+static Str HandleSyncCmd(Str cmd, bool* ack) {
     TempStr pdfFile, srcFile;
     BOOL line = 0, col = 0, newWindow = 0, setFocus = 0;
     Str next = str::Parse(cmd, R"([ForwardSearch("%s",%? "%s",%u,%u)])", &pdfFile, &srcFile, &line, &col);
@@ -1304,6 +1379,11 @@ Str HandleSyncCmd(Str cmd, bool* ack) {
     if (str::IsNull(next)) {
         return {};
     }
+    // heap copies: in ng, opening a window renders, which resets the temp arena
+    pdfFile = str::Dup(pdfFile);
+    srcFile = str::Dup(srcFile);
+    AutoFree freePdfFile(pdfFile.s);
+    AutoFree freeSrcFile(srcFile.s);
 
     MainWindow* win = nullptr;
     if (pdfFile) {
@@ -1332,7 +1412,7 @@ Str HandleSyncCmd(Str cmd, bool* ack) {
         return next;
     }
 
-    int page;
+    int page = 0;
     Vec<Rect> rects;
     int ret = dm->pdfSync->SourceToDoc(srcFile, line, col, &page, rects);
     ShowForwardSearchResult(win, srcFile, line, col, ret, page, rects);
@@ -1627,13 +1707,17 @@ static void CountEndTask(CountEndTaskData* d) {
     AutoDelete delData(d);
     MainWindow* win = d->win;
     CountThreadData* ctd = d->ctd;
-    if (!IsMainWindowValidAndNotClosing(win)) {
+    if (!IsMainWindowValid(win)) {
         return;
     }
     if (win->findCountThread != ctd->thread) {
         return; // superseded (or already joined by AbortCount)
     }
+    // the handle goes away with ctd: a closing window's AbortCount would wait on it
     win->findCountThread = nullptr;
+    if (win->isBeingClosed) {
+        return;
+    }
     if (win->findCountEpoch == ctd->epoch) {
         // not canceled: install the freshly built cache (steal text from ctd)
         str::FreePtr(&win->findCountText);
@@ -1990,6 +2074,11 @@ void StartFindCount(MainWindow* win, Str text, bool matchCase, bool matchWholeWo
     uitask::Post(fn, "FindCountThread");
 #else
     win->findCountThread = StartThread(fn, StrL("FindCountThread"));
+    if (!win->findCountThread) {
+        SafeEngineRelease(&engine);
+        delete d;
+        return;
+    }
 #endif
     d->thread = win->findCountThread;
 }
@@ -2299,7 +2388,7 @@ static bool LaunchInverseSearchCmd(Str cmdLine) {
         }
     }
     str::TrimChar(rest, ' ');
-    return LaunchFileShell(exe, rest);
+    return LaunchProgram(exe, rest);
 #endif
 }
 
@@ -2432,7 +2521,7 @@ MainWindow* FindDdeTargetWindow(HWND hwnd, Str pdfFile, bool focusTab) {
     return FindMainWindowByFile(pdfFile, focusTab);
 }
 
-Str HandleGetFileStateCmd(Str cmd, bool* ack, str::Builder& res) {
+static Str HandleGetFileStateCmd(Str cmd, bool* ack, str::Builder& res) {
     TempStr filePath;
     Str next = str::Parse(cmd, "[GetFileState(\"%s\")]", &filePath);
     if (str::IsNull(next)) {
@@ -2487,7 +2576,7 @@ static bool IsRunProgramCmd(int cmdId) {
     return cmdId == CmdExec || cmdId == CmdSelectionHandler || cmdId == CmdViewWithExternalViewer;
 }
 
-Str HandleCmdCommand(HWND hwnd, Str cmd, bool* ack) {
+static Str HandleCmdCommand(HWND hwnd, Str cmd, bool* ack) {
     TempStr cmdContent;
     Str next = str::Parse(cmd, "[%s]", &cmdContent);
     if (str::IsNull(next)) {
@@ -2537,6 +2626,45 @@ Str HandleCmdCommand(HWND hwnd, Str cmd, bool* ack) {
 
 #if OS_WIN
 
+// returns the document position currently under the mouse cursor, in PDF points
+// -- the same unit as the "pt" cursor-position notification and .smx files
+// (issue #1411). page is 0 if the cursor isn't over a page.
+static Str HandleGetMousePosCmd(Str cmd, bool* ack, str::Builder& res) {
+    Str next = str::Parse(cmd, "[GetMousePos()]");
+    if (str::IsNull(next)) {
+        next = str::Parse(cmd, "[GetMousePos]");
+    }
+    if (str::IsNull(next)) {
+        return {};
+    }
+    *ack = true;
+    Point pos;
+    DisplayModel* dm = DdeMousePosModel(&pos);
+    if (!dm) {
+        res.Append(StrL("error: no document\n"));
+        return next;
+    }
+    int pageNo = dm->GetPageNoByPoint(pos);
+    bool validPage = dm->ValidPageNo(pageNo);
+    PointF pt = dm->CvtFromScreen(pos);
+    // match FormatCursorPositionTemp's "pt" computation exactly
+    EngineBase* engine = dm->GetEngine();
+    float dpi = engine->fileDPI;
+    float x = pt.x < 0 ? 0 : pt.x;
+    float y = pt.y < 0 ? 0 : pt.y;
+    double xPt = (double)x / dpi * 72.0;
+    double yPt = (double)y / dpi * 72.0;
+    res.Append(fmt("page: %d\n", validPage ? pageNo : 0));
+    res.Append(fmt("x: %.2f\n", xPt));
+    res.Append(fmt("y: %.2f\n", yPt)); // MuPDF convention: origin top-left, y down
+    if (validPage) {
+        // also provide PDF/Adobe coordinates: origin bottom-left, y up (#1411)
+        double pageHeightPt = (double)engine->PageMediabox(pageNo).dy / dpi * 72.0;
+        res.Append(fmt("ypdf: %.2f\n", pageHeightPt - yPt));
+    }
+    return next;
+}
+
 static bool HandleRequestCmds(Str cmd, str::Builder& rsp) {
     bool didHandle = false;
     while (cmd) {
@@ -2547,7 +2675,7 @@ static bool HandleRequestCmds(Str cmd, str::Builder& rsp) {
             nextCmd = HandleGetOpenFilesCmd(cmd, &didHandle, rsp);
         }
         if (str::IsNull(nextCmd)) {
-            nextCmd = HandleAppRequestCmd(cmd, &didHandle, rsp);
+            nextCmd = HandleGetMousePosCmd(cmd, &didHandle, rsp);
         }
         if (str::IsNull(nextCmd)) {
             TempStr tmp;
@@ -2620,7 +2748,7 @@ LRESULT OnDDEInitiate(HWND hwnd, WPARAM wp, LPARAM lp) {
     ATOM aTopic = GlobalAddAtomW(kSumatraDdeTopic);
 
     if (LOWORD(lp) == aServer && HIWORD(lp) == aTopic) {
-        SendMessageW((HWND)wp, WM_DDE_ACK, (WPARAM)hwnd, MAKELPARAM(aServer, 0));
+        SendMessageW((HWND)wp, WM_DDE_ACK, (WPARAM)hwnd, MAKELPARAM(aServer, aTopic));
     } else {
         GlobalDeleteAtom(aServer);
         GlobalDeleteAtom(aTopic);
@@ -2672,9 +2800,7 @@ bool HandleExecuteCmds(HWND hwnd, Str cmd) {
     // a copy: cmd is often a TempStr, and opening a window can render and reset
     // the temp arena while the handlers still parse the rest of it
     Str ownedCmd = str::Dup(cmd);
-    defer {
-        str::Free(ownedCmd);
-    };
+    AutoFree freeOwnedCmd(ownedCmd.s);
     cmd = ownedCmd;
 
     bool didHandle = false;
@@ -2749,11 +2875,10 @@ bool ApplyFindPageRange(MainWindow* win) {
 }
 
 bool FindFlushPendingSearch(MainWindow* win) {
-    if (!win->findDebouncePending) {
+    if (!FindDebouncePending(win)) {
         return false;
     }
-    win->findDebouncePending = false;
-    FindDebounceStop(win);
+    CancelPendingFind(win);
     if (HasFindText(win)) {
         StartIncrementalFind(win);
     }
@@ -2862,6 +2987,124 @@ void PaintAllFindMatches(MainWindow* win, PaintRef ctx) {
     }
 }
 
+// the current match's color, as in the page: FixedPageUI.SelectionColor
+Color FindCurrentMatchColor() {
+    return GetPrefsColor(gSettings->fixedPageUI.selectionColor)->col;
+}
+
+// what the scrollbar markers were computed for; they only change with these
+struct FindScrollMarkersCache {
+    MainWindow* win = nullptr;
+    DisplayModel* dm = nullptr;
+    int epoch = -1;
+    int nMatches = -1;
+    u64 currentKey = 0;
+    Size canvas;
+    float zoom = 0;
+    int rotation = 0;
+    DisplayMode mode = DisplayMode::Automatic;
+    int page = 0;
+    bool byPage = false;
+    Vec<float> markers;
+    float current = -1;
+};
+
+static FindScrollMarkersCache gFindScrollMarkers;
+
+// a match's place along the vertical scrollbar, 0..1; -1 when the bar doesn't
+// cover its page. byPage: the bar's range is the pages (ScrollbarInSinglePage).
+static float MatchScrollFraction(DisplayModel* dm, int pageNo, int glyph, bool byPage) {
+    EngineBase* engine = dm->GetEngine();
+    if (!dm->ValidPageNo(pageNo)) {
+        return -1;
+    }
+    // the glyph when its page's text was extracted (by the count), else the page top
+    RectF r{};
+    int textLen = 0;
+    Rect* coords = nullptr;
+    if (engine->TryGetTextForPage(pageNo, &textLen, &coords) && coords && glyph >= 0 && glyph < textLen) {
+        r = ToRectF(coords[glyph]);
+    }
+    if (byPage) {
+        RectF mb = engine->PageMediabox(pageNo);
+        float inPage = mb.dy > 0 ? limitValue((r.y - mb.y) / mb.dy, 0.f, 1.f) : 0.f;
+        return ((float)(pageNo - 1) + inPage) / (float)dm->PageCount();
+    }
+    // the canvas has the pages that are laid out: all of them when continuous,
+    // the current one (or row) otherwise
+    Size canvas = dm->GetCanvasSize();
+    if (!dm->PageShown(pageNo) || canvas.dy <= 0) {
+        return -1;
+    }
+    Rect onScreen = dm->CvtToScreen(pageNo, r);
+    int y = onScreen.y + (onScreen.dy / 2) + dm->GetViewPort().y;
+    return limitValue((float)y / (float)canvas.dy, 0.f, 1.f);
+}
+
+static int CmpFloat(const float* a, const float* b) {
+    return (*a < *b) ? -1 : ((*a > *b) ? 1 : 0);
+}
+
+// Where the find matches lie along the vertical scrollbar, as fractions of its
+// range (0: top, 1: bottom), sorted; *current is the current match, -1 if none.
+// Empty while the find UI is hidden. Called on every paint, so it's cached.
+void FindScrollMarkers(MainWindow* win, Vec<float>& out, float* current) {
+    VecReset(out);
+    *current = -1;
+    DisplayModel* dm = win->IsDocLoaded() ? win->AsFixed() : nullptr;
+    bool stale = dm && win->findCountEngine && win->findCountEngine != (void*)dm->GetEngine();
+    if (!dm || stale || !IsFindUIVisible(win) || FindEditTextLen(win) == 0 || len(win->findMatches) == 0) {
+        return;
+    }
+    TextSearch* ts = dm->textSearch;
+    bool hasCurrent = ts && len(ts->result) > 0;
+    u64 currentKey = hasCurrent ? MatchKey(ts->startPage, ts->startGlyph) : 0;
+    bool byPage = gSettings->scrollbarInSinglePage && dm->GetDisplayMode() == DisplayMode::SinglePage;
+    bool continuous = IsContinuous(dm->GetDisplayMode());
+
+    FindScrollMarkersCache& c = gFindScrollMarkers;
+    FindScrollMarkersCache key;
+    key.win = win;
+    key.dm = dm;
+    key.epoch = win->findCountEpoch;
+    key.nMatches = len(win->findMatches);
+    key.currentKey = currentKey;
+    key.canvas = dm->GetCanvasSize();
+    key.zoom = dm->GetZoomVirtual();
+    key.rotation = dm->GetRotation();
+    key.mode = dm->GetDisplayMode();
+    // a non-continuous canvas is the current page (row): a new page, new markers
+    key.page = continuous ? 0 : dm->CurrentPageNo();
+    key.byPage = byPage;
+    bool same = c.win == key.win && c.dm == key.dm && c.epoch == key.epoch && c.nMatches == key.nMatches &&
+                c.currentKey == key.currentKey && c.canvas == key.canvas && c.zoom == key.zoom &&
+                c.rotation == key.rotation && c.mode == key.mode && c.page == key.page && c.byPage == key.byPage;
+    if (!same) {
+        c.win = key.win;
+        c.dm = key.dm;
+        c.epoch = key.epoch;
+        c.nMatches = key.nMatches;
+        c.currentKey = key.currentKey;
+        c.canvas = key.canvas;
+        c.zoom = key.zoom;
+        c.rotation = key.rotation;
+        c.mode = key.mode;
+        c.page = key.page;
+        c.byPage = key.byPage;
+        VecReset(c.markers);
+        for (const FindMatch& fm : win->findMatches) {
+            float f = MatchScrollFraction(dm, fm.startPage, fm.startGlyph, byPage);
+            if (f >= 0) {
+                VecAppend(c.markers, f);
+            }
+        }
+        VecSort(c.markers, CmpFloat);
+        c.current = hasCurrent ? MatchScrollFraction(dm, ts->startPage, ts->startGlyph, byPage) : -1;
+    }
+    out = c.markers;
+    *current = c.current;
+}
+
 void PaintForwardSearchMark(MainWindow* win, PaintRef ctx) {
     ReportIf(!win->AsFixed());
     DisplayModel* dm = win->AsFixed();
@@ -2893,4 +3136,46 @@ void PaintForwardSearchMark(MainWindow* win, PaintRef ctx) {
         (u8)(0x5f * 1.0f * (float)(kHideFwdSearchMarkSteps - win->fwdSearchMark.hideStep) / kHideFwdSearchMarkSteps);
     ParsedColor* parsedCol = GetPrefsColor(gSettings->forwardSearch.highlightColor);
     PaintTransparentRectangles(ctx, FindPaintClipRc(win, dm), rects, parsedCol->col, alpha);
+}
+
+static void AppendRing(Vec<Rect>& out, Rect r, int thick) {
+    VecAppend(out, Rect(r.x, r.y, r.dx, thick));
+    VecAppend(out, Rect(r.x, r.y + r.dy - thick, r.dx, thick));
+    VecAppend(out, Rect(r.x, r.y + thick, thick, r.dy - 2 * thick));
+    VecAppend(out, Rect(r.x + r.dx - thick, r.y + thick, thick, r.dy - 2 * thick));
+}
+
+// ring around the match, drawn outside the text so it doesn't hide it. The
+// white halo keeps it visible when the page is the ring's color (#6536)
+void PaintFindFlash(MainWindow* win, PaintRef ctx) {
+    auto& ff = win->findFlash;
+    DisplayModel* dm = win->AsFixed();
+    if (!ff.show || !dm || len(ff.rects) == 0) {
+        return;
+    }
+    PageInfo* pageInfo = dm->GetPageInfo(ff.page);
+    if (!pageInfo || 0.0 == pageInfo->visibleRatio) {
+        return;
+    }
+
+    Rect r = dm->CvtToScreen(ff.page, ToRectF(ff.rects[0]));
+    for (int i = 1; i < len(ff.rects); i++) {
+        r = r.Union(dm->CvtToScreen(ff.page, ToRectF(ff.rects[i])));
+    }
+    constexpr int kGap = 5;
+    constexpr int kThick = 3;
+    constexpr int kHalo = 2;
+    r.Inflate(kGap + kThick, kGap + kThick);
+
+    Rect clipRc = FindPaintClipRc(win, dm);
+    Vec<Rect> halo;
+    Rect haloRc = r;
+    haloRc.Inflate(kHalo, kHalo);
+    AppendRing(halo, haloRc, kThick + 2 * kHalo);
+    PaintTransparentRectangles(ctx, clipRc, halo, kColWhite, 0xff, 0);
+
+    Vec<Rect> ring;
+    AppendRing(ring, r, kThick);
+    ParsedColor* parsedCol = GetPrefsColor(gSettings->forwardSearch.highlightColor);
+    PaintTransparentRectangles(ctx, clipRc, ring, parsedCol->col, 0xff, 0);
 }

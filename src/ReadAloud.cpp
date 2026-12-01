@@ -105,8 +105,8 @@ void PaintReadAloudHighlight(MainWindow* win, Gfx* gfx) {
         return;
     }
 
-    constexpr Color kSentenceCol = MkRgb(0x3b, 0x82, 0xf6);
-    constexpr Color kWordCol = MkRgb(0xf5, 0x9e, 0x0b);
+    Color sentenceCol = GetPrefsColor(gSettings->readAloudSentenceColor)->col;
+    Color wordCol = GetPrefsColor(gSettings->readAloudWordColor)->col;
     int minThick = DpiScale(2);
 
     Vec<Rect> sentenceRects;
@@ -116,7 +116,7 @@ void PaintReadAloudHighlight(MainWindow* win, Gfx* gfx) {
         ReadAloudAppendUnderlines(dm, win->canvasRc, map, sentStartAbs, sentEndAbs, minThick, 10, sentenceRects);
     }
     if (len(sentenceRects) > 0) {
-        gfx->FillRects(sentenceRects.els, len(sentenceRects), kSentenceCol);
+        gfx->FillRects(sentenceRects.els, len(sentenceRects), sentenceCol);
     }
 
     Vec<Rect> wordRects;
@@ -125,7 +125,7 @@ void PaintReadAloudHighlight(MainWindow* win, Gfx* gfx) {
         ReadAloudPaintLogOnce(7, StrL("PaintHighlight: no screen rects for current word"));
         return;
     }
-    gfx->FillRects(wordRects.els, len(wordRects), kWordCol);
+    gfx->FillRects(wordRects.els, len(wordRects), wordCol);
 }
 
 // ---------------- 3. playback bar ----------------
@@ -607,7 +607,7 @@ static void BuildReadAloudVoiceMenuItems(HMENU voiceMenu) {
         defaultFlags |= MF_CHECKED;
     }
 
-    AppendMenuW(voiceMenu, defaultFlags, CmdTtsVoiceDefault, L"System default");
+    AppendMenuW(voiceMenu, defaultFlags, CmdTtsVoiceDefault, CWStrTemp(Tr("System Default")));
     AppendMenuW(voiceMenu, MF_SEPARATOR, 0, nullptr);
 
     Vec<TtsVoiceInfo> voices = TtsGetVoices();
@@ -661,10 +661,10 @@ static void BuildReadAloudMenuItems(HMENU menu, MainWindow* win, bool includeCur
     }
     AppendMenuW(menu, stopFlags, CmdTtsMenuStopReading, CWStrTemp(Tr("Stop Reading")));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, CmdTtsMenuReadCurrentPage, CWStrTemp(Tr("Start Reading From Top")));
+    AppendMenuW(menu, MF_STRING, CmdTtsMenuReadCurrentPage, CWStrTemp(Tr("Start Reading from Top")));
     if (includeCursorItem) {
         AppendMenuW(menu, canReadFromCursor ? MF_STRING : MF_STRING | MF_GRAYED, CmdTtsMenuReadFromCursor,
-                    CWStrTemp(Tr("Start Reading From Cursor Position")));
+                    CWStrTemp(Tr("Start Reading from Cursor Position")));
     }
     AppendMenuW(menu, hasSelection ? MF_STRING : MF_STRING | MF_GRAYED, CmdTtsMenuReadSelection,
                 CWStrTemp(Tr("Start Reading Selection")));
@@ -695,7 +695,7 @@ static void BuildReadAloudMenuItems(HMENU menu, MainWindow* win, bool includeCur
     if (gSettings->toolbarShowReadAloud) {
         showFlags |= MF_CHECKED;
     }
-    AppendMenuW(menu, showFlags, CmdToggleToolbarShowReadAloud, CWStrTemp(Tr("Show In Toolbar")));
+    AppendMenuW(menu, showFlags, CmdToggleToolbarShowReadAloud, CWStrTemp(Tr("Show in Toolbar")));
 }
 
 void RebuildReadAloudMenu(MainWindow* win, HMENU menu, bool includeCursorItem, bool canReadFromCursor) {

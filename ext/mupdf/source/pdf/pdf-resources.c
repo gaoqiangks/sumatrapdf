@@ -47,6 +47,20 @@ pdf_find_font_resource(fz_context *ctx, pdf_document *doc, int type, int encodin
 
 	memset(key, 0, sizeof(*key));
 	fz_font_digest(ctx, item, key->digest);
+	/* SumatraPDF: the faces of a font collection (.ttc: msgothic, simsun,
+	 * cambria) share one file and so one digest; mix in the face index, or
+	 * the second face added gets the first one's resource (idea from Vira
+	 * Reader). */
+	if (item->subfont != 0)
+	{
+		unsigned char identity[20];
+		fz_md5 md5;
+		memcpy(identity, key->digest, 16);
+		fz_pack_uint32(identity + 16, (uint32_t)item->subfont);
+		fz_md5_init(&md5);
+		fz_md5_update(&md5, identity, sizeof(identity));
+		fz_md5_final(&md5, key->digest);
+	}
 
 	key->type = type;
 	key->encoding = encoding;
@@ -185,6 +199,27 @@ pdf_purge_local_resources(fz_context *ctx, pdf_document *doc)
 		fz_hash_filter(ctx, doc->resources.colorspaces, NULL, purge_local_colorspace_resource);
 	if (doc->resources.images)
 		fz_hash_filter(ctx, doc->resources.images, NULL, purge_local_image_resource);
+}
+
+/* SumatraPDF: undo / redo can take away an object a resource table points to,
+ * e.g. the font created for a free text appearance (#6549). */
+static int purge_resource_for_object(fz_context *ctx, void *state, void *key, int keylen, void *val)
+{
+	if (pdf_to_num(ctx, val) != *(int *)state)
+		return 0;
+	pdf_drop_obj(ctx, val);
+	return 1;
+}
+
+void
+pdf_purge_resources_for_object(fz_context *ctx, pdf_document *doc, int num)
+{
+	if (doc->resources.fonts)
+		fz_hash_filter(ctx, doc->resources.fonts, &num, purge_resource_for_object);
+	if (doc->resources.colorspaces)
+		fz_hash_filter(ctx, doc->resources.colorspaces, &num, purge_resource_for_object);
+	if (doc->resources.images)
+		fz_hash_filter(ctx, doc->resources.images, &num, purge_resource_for_object);
 }
 
 void

@@ -2,7 +2,8 @@ import { Socket, createConnection } from "node:net";
 import { IS_WIN } from "./host.ts";
 import { macControlRequest, registerControlPath } from "./mac-control.ts";
 import { ensureModifierKeysUp, killAndWait, testWindowPos } from "./winapi.ts";
-import { drainProcStderr, SLOW_BUILD_FACTOR } from "./util.ts";
+import { processReuseWanted } from "./process-reuse.ts";
+import { drainProcStderr, EXE, SLOW_BUILD_FACTOR } from "./util.ts";
 
 export enum ControlCommand {
   Ping = 1,
@@ -173,8 +174,46 @@ export enum ControlCommand {
   WaitHomePainted = 163,
   // [idx]: select tab idx; idx < 0 only reports the current tab and count
   TestSelectTab = 164,
+  // [definition]: does "CmdToggleX on" parse, and the command's on/off state
+  TestToggleCmd = 165,
+  // page 1 pixels a Clone() of the current document renders differently
+  TestCloneRender = 166,
+  // does the document have load errors, does the Errors notification show
+  TestDocErrors = 167,
+  // [pageNo, idx, value]: pick value in the idx-th combo / list box
+  TestSetFormChoice = 168,
+  // [action, a, b, c]: "drop" from to groupPos, "move" dir, "select" idx, or
+  // "" for the state; answers with the strip groups and tabs
+  TestStripGroups = 169,
+  // ng only (macOS): [path, mode]: a PNG of the first window as drawn
+  TestCaptureWindow = 170,
+  // [ms]: every document open waits this long first, like a sleeping drive
+  TestLoadDelay = 171,
+  // ng: a line per frame and tool window (hwnd= class= pid= visible= rect=
+  // [owner= name=] title=), or with "target", <hwnd> aims the requests that follow at
+  // that frame (0: the first)
+  TestWindows = 172,
+  // [path, value]: sets a setting the way the palette's "= settings" rows do
+  TestSetSetting = 173,
+  // [action, word]: "word <w>" screen center of a word on page 1, "state" the
+  // touch selection handles
+  TestTouchSel = 174,
+  // ["status"] or ["hooks", stallMs, delayMs, pathMatch, relistMs]: content
+  // hashes of history files, one "status=<state> path=<path>" line each; the
+  // hooks also set how soon SumatraPDF Web files are listed again
+  TestContentHash = 175,
+  // [paths, a line each]: the files the next multi-file Open takes, without its dialog
+  TestOpenFileNames = 176,
+  // orig: the next "Unsaved changes" prompt fails as if TaskDialogIndirect had
+  TestFailSavePrompt = 177,
+  // orig: ["closepaint"] closes the open tab groups dialog with a paint before its end
+  TestTabGroups = 178,
+  // "pending=<0|1> sel=<n>", then the AI chat session combo's items, a line each
+  TestAIChatSessions = 179,
+  // orig: ["force"] paints Windows 10's top frame edge on any Windows; "edge=<rows> color=<rrggbb>"
+  TestFrameTopEdge = 180,
   // orig: serialized settings, without saving to disk or exposing secrets
-  TestSettingsSnapshot = 165,
+  TestSettingsSnapshot = 181,
 }
 
 export type ControlArg = number | string | Uint8Array | ControlArg[];
@@ -493,8 +532,18 @@ function cleanEnv(env: Record<string, string | undefined> | undefined): Record<s
   if (!env) {
     return undefined;
   }
+  // Windows env names are case-insensitive: { ...process.env, PATH } keeps the
+  // original "Path" too, and the child may read the stale one. Last key wins.
+  const isWin = process.platform === "win32";
   const res: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
+    if (isWin) {
+      for (const k of Object.keys(res)) {
+        if (k.toLowerCase() === key.toLowerCase()) {
+          delete res[k];
+        }
+      }
+    }
     if (value !== undefined) {
       res[key] = value;
     }
@@ -504,6 +553,9 @@ function cleanEnv(env: Record<string, string | undefined> | undefined): Record<s
 
 export class ControlClient {
   private nextId = 1;
+  // A shared process stays up. quit() releases its documents and drops the pipe.
+  detachOnQuit = false;
+  beforeDetach: (() => Promise<void>) | null = null;
 
   constructor(readonly socket: Socket) {
     socket.on("error", swallowSocketError);
@@ -569,6 +621,16 @@ export class ControlClient {
   // the "Unsaved changes" prompt. Call resolveUnsavedChanges("save") before
   // to keep them.
   async quit(): Promise<void> {
+    if (this.detachOnQuit) {
+      try {
+        if (this.beforeDetach) {
+          await this.beforeDetach();
+        }
+      } finally {
+        this.close();
+      }
+      return;
+    }
     try {
       await this.request(ControlCommand.Quit);
     } finally {
@@ -689,7 +751,7 @@ export class ControlClient {
     }
     const m =
       /OK sel=(-?\d+) entries=(\d+) searchFocus=(\d) searchBox=(\d) search=(-?\d+),(-?\d+),(-?\d+),(-?\d+) outline=(-?\d+),(-?\d+),(-?\d+),(-?\d+) outlineFull=(-?\d+),(-?\d+),(-?\d+),(-?\d+) path=(.*) listView=(\d) listIcon=(-?\d+),(-?\d+),(-?\d+),(-?\d+) thumbsArea=(-?\d+),(-?\d+),(-?\d+),(-?\d+) lastCaption=(-?\d+),(-?\d+),(-?\d+),(-?\d+) tip=(\d,-?\d+) tipRect=(-?\d+),(-?\d+),(-?\d+),(-?\d+) vbar=(\d) logo=(-?\d+),(-?\d+),(-?\d+),(-?\d+) open=(-?\d+),(-?\d+),(-?\d+),(-?\d+) views=(-?\d+),(-?\d+),(-?\d+),(-?\d+) tipText=(-?\d+),(-?\d+),(-?\d+),(-?\d+)$/.exec(
-        raw,
+        raw.split("\n", 1)[0]!,
       );
     if (!m) {
       throw new Error(`homeSelection: could not parse '${raw}'`);
@@ -949,6 +1011,56 @@ export function uniquePipeName(prefix = "sumatra-control"): string {
 // -for-testing run; must match kDebugReportTestExitCode in src/base/CrashHandler.cpp
 export const DEBUG_REPORT_EXIT_CODE = 105;
 
+// One process for the tests that only reopen a document. A launch that needs
+// its own process ends that session first.
+async function runReusedSumatra<T>(
+  fn: (client: ControlClient, proc: Bun.Subprocess) => Promise<T>,
+  extraArgs: string[],
+  options: { defaultWindowPos?: boolean },
+): Promise<T> {
+  const { launchControlled } = await import("./win-automation.ts");
+  const launched = await launchControlled(extraArgs, { defaultWindowPos: options.defaultWindowPos });
+  let result: T | undefined;
+  let fnErr: unknown;
+  let fnOk = false;
+  try {
+    result = await fn(launched.client, launched.proc);
+    fnOk = true;
+  } catch (e) {
+    fnErr = e;
+  } finally {
+    try {
+      await launched.client.quit();
+    } catch (e) {
+      if (!launched.client.detachOnQuit) {
+        await killAndWait(launched.proc);
+      } else {
+        console.error(`shared session release: ${(e as Error)?.message ?? e}`);
+      }
+    }
+  }
+  if (!fnOk) {
+    throw fnErr;
+  }
+  if (launched.client.detachOnQuit) {
+    return result as T;
+  }
+  const quitMs = 30_000 * SLOW_BUILD_FACTOR;
+  const exitCode = await Promise.race([
+    launched.proc.exited,
+    new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), quitMs)),
+  ]);
+  if (exitCode === "timeout") {
+    await killAndWait(launched.proc);
+    throw new Error(`SumatraPDF did not exit within ${quitMs / 1000}s of Quit`);
+  }
+  if (exitCode !== 0) {
+    const what = exitCode === DEBUG_REPORT_EXIT_CODE ? "debug report (ReportIf) fired" : `exit code ${exitCode}`;
+    throw new Error(`SumatraPDF: ${what}`);
+  }
+  return result as T;
+}
+
 // fn also gets the spawned process so a test can combine control commands with
 // real window messages (its pid is what finds the app's windows)
 export async function withControlledSumatra<T>(
@@ -977,6 +1089,19 @@ export async function withControlledSumatra<T>(
   // immediately so a verbose ASan dump cannot fill the pipe and stall exit.
   // tests post keys and clicks directly; a held modifier would chord them
   await ensureModifierKeysUp();
+  if (processReuseWanted()) {
+    const { canReuseLaunch, endSharedControlledSession, hasSharedSession } = await import("./win-automation.ts");
+    const join =
+      !options.cwd &&
+      exe === EXE &&
+      canReuseLaunch(extraArgs, { defaultWindowPos: options.defaultWindowPos, env: options.env });
+    if (!join && hasSharedSession()) {
+      await endSharedControlledSession();
+    }
+    if (join) {
+      return await runReusedSumatra(fn, extraArgs, options);
+    }
+  }
   const proc = Bun.spawn([exe, "-for-testing", ...posArgs, "-dbg-control", pipeName, ...extraArgs], {
     stdout: "ignore",
     stderr: "pipe",

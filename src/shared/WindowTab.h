@@ -20,15 +20,17 @@ struct LoadArgs;
 #endif
 struct ReadAloudHighlightMap;
 
+struct PdfSigResult;
+
 #if defined(SUMATRA_NG)
 enum class SidebarContent {
     Bookmarks,
     Thumbnails,
     Favorites,
+    Signatures,
     Layers,
 };
 #else
-struct PdfSigResult;
 
 // what a sidebar panel shows
 enum class SidebarView {
@@ -86,6 +88,8 @@ struct AIChatTabState {
     int turnId = 0;
 };
 
+constexpr i64 kTabFileSizeUnknown = -2;
+
 /* Data related to a single document loaded into a tab/window */
 /* (none of these depend on MainWindow, so that a WindowTab could
    be moved between windows once this is supported) */
@@ -104,14 +108,17 @@ struct WindowTab {
         HexView,   // filePath's bytes (CmdViewAsHex)
     };
     MainWindow* win = nullptr;
+    u64 lifetimeId = 0;
     DocController* ctrl = nullptr;
     HexView* hex = nullptr;
     u64 loadStartedAt = 0;
-#if !defined(SUMATRA_NG)
     // network-drive copy progress while loading (-1 = not in copy phase)
     i64 loadCopyBytesCopied = -1;
     i64 loadCopyBytesTotal = 0;
+#if !defined(SUMATRA_NG)
     LoadArgs* pendingLoadArgs = nullptr;
+    LoadArgs* pendingFolderLoad = nullptr; // owned by the background load
+    void ClearPendingFolderLoad();
 #endif
     // FileWatcher token for unsubscribing
     WatchedFile* watcher = nullptr;
@@ -131,11 +138,17 @@ struct WindowTab {
     i64 autoReloadSize = -1;
     u64 autoReloadStartMs = 0;
     FILETIME autoReloadModTime{};
+    // an async auto-reload's engine load is running on a background thread
+    bool autoReloadInFlight = false;
 #if defined(SUMATRA_NG)
     Countdown autoReload;
 #endif
     ReadAloudHighlightMap* readAloudHighlight = nullptr;
     Str filePath;
+    // filePath's size for the tab tooltip, looked up once per SetFilePath and
+    // unsaved-state change: -1 unreadable, kTabFileSizeUnknown not yet
+    i64 tooltipFileSize = kTabFileSizeUnknown;
+    bool tooltipFileSizeDirty = false;
     Str displayName;
     // why the load failed, shown under the error message (owned; empty if we
     // couldn't tell). See FileLoadErrorReasonTemp()
@@ -158,6 +171,8 @@ struct WindowTab {
     Color bgColor = kColorUnset;
     // per-document tab color from FileState; kColorUnset = use default
     Color tabColor = kColorUnset;
+    // id of the window's StripGroup the tab is in; 0: none
+    int stripGroupId = 0;
 
     // which AI chat sidebar is open for this tab
     // (-1 = none; 0 = Claude, 1 = Grok, 2 = Codex, 3 = AntiGravity)
@@ -189,9 +204,9 @@ struct WindowTab {
 #else
     // what the sidebar's top panel shows (showToc: whether it does)
     SidebarView sidebarView = SidebarView::Bookmarks;
+#endif
     // what checking the signatures found; set by a background job. Owned
     PdfSigResult* signatures = nullptr;
-#endif
     // whether to auto-reload the document when the tab is selected
     bool reloadOnFocus = false;
     // opened via CmdOpenFileNoHistory: do not write File History / Windows Recent
@@ -263,3 +278,16 @@ bool IsPdfDoc(WindowTab* tab);
 bool IsEpubDoc(WindowTab* tab);
 bool IsMupdfNonPdfDoc(WindowTab* tab);
 bool IsCajDoc(WindowTab* tab);
+TempStr LoadingMessageTemp(WindowTab* tab, Str path = {});
+
+enum class AutoReloadTrigger {
+    TabFocus,
+    Timer,
+    TimerInMenu,
+};
+enum class AutoReloadAction {
+    Nothing,
+    Retry,
+    Reload,
+};
+AutoReloadAction DecideAutoReload(WindowTab* tab, AutoReloadTrigger trigger);

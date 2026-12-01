@@ -60,6 +60,13 @@ PlatformFont* GetPlatformFont(Str name, float sizePt, PlatformFontStyle style) {
     return GetPlatformFontInternal(name, sizePt, style, 0);
 }
 
+// the UI language: picks the "auto" font for CJK, see CjkGuiFont()
+static Str gGuiFontLang;
+
+void SetGuiFontLang(Str langCode) {
+    str::ReplaceWithCopy(&gGuiFontLang, langCode);
+}
+
 #if OS_WIN
 using Gdiplus::Font;
 using Gdiplus::Ok;
@@ -146,9 +153,39 @@ PlatformFont* GetUserGuiFont(Str fontName, int size) {
     return GetUserGuiFontEx(fontName, size, false, false);
 }
 
+static bool SystemGuiFontIsSegoeUI() {
+    static int isSegoe = -1;
+    if (isSegoe < 0) {
+        NONCLIENTMETRICS ncm{};
+        ncm.cbSize = sizeof(ncm);
+        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+        isSegoe = str::EqI(ToUtf8Temp(WStr(ncm.lfMessageFont.lfFaceName)), StrL("Segoe UI")) ? 1 : 0;
+    }
+    return isSegoe == 1;
+}
+
+// Segoe UI has no CJK glyphs; on a non-CJK Windows GDI falls back to a serif
+// font (SimSun, MS Mincho), so a CJK UI language gets its script's UI font
+static Str CjkGuiFont() {
+    Str font;
+    if (str::Eq(gGuiFontLang, StrL("cn"))) {
+        font = StrL("Microsoft YaHei UI");
+    } else if (str::Eq(gGuiFontLang, StrL("tw"))) {
+        font = StrL("Microsoft JhengHei UI");
+    } else if (str::Eq(gGuiFontLang, StrL("ja"))) {
+        font = StrL("Yu Gothic UI");
+    } else if (str::Eq(gGuiFontLang, StrL("kr"))) {
+        font = StrL("Malgun Gothic");
+    }
+    if (len(font) == 0 || !SystemGuiFontIsSegoeUI()) {
+        return {};
+    }
+    return font;
+}
+
 PlatformFont* GetUserGuiFontEx(Str fontName, int size, bool bold, bool italic) {
     if (str::EqI(fontName, StrL("automatic")) || str::EqI(fontName, StrL("auto"))) {
-        fontName = Str();
+        fontName = CjkGuiFont();
     }
     u16 flags = (bold ? kFontFlagBold : 0) | (italic ? kFontFlagItalic : 0);
     auto* font = FindCreatedFont(fontName, size, flags);
@@ -329,18 +366,10 @@ PlatformFont* GetPlatformFont(HFONT hfont) {
 // derived from the font's own HFONT rather than from (name, size, Bold): an
 // adopted UI font's point size is reconstructed from its LOGFONT, so going
 // through gdiplus again could land on slightly different metrics
-PlatformFont* GetBoldPlatformFont(PlatformFont* f) {
-    if (!f) {
-        return nullptr;
-    }
-    if (f->boldVariant) {
-        return f->boldVariant;
-    }
+static PlatformFont* CreateBoldVariant(PlatformFont* f) {
     if ((int)f->style & (int)PlatformFontStyle::Bold) {
-        f->boldVariant = f;
         return f;
     }
-    f->boldVariant = f; // fall back to the font itself if anything below fails
     HFONT hf = f->GetHFont();
     if (!hf) {
         return f;
@@ -355,7 +384,28 @@ PlatformFont* GetBoldPlatformFont(PlatformFont* f) {
         return f;
     }
     PlatformFont* res = GetPlatformFont(bold);
-    if (res) {
+    if (!res) {
+        DeleteObject(bold);
+        return f;
+    }
+    return res;
+}
+
+// boldVariant is read and set under the lock, but created outside it:
+// GetPlatformFont() takes the lock too
+PlatformFont* GetBoldPlatformFont(PlatformFont* f) {
+    if (!f) {
+        return nullptr;
+    }
+    {
+        ScopedMutex lock(&gPlatformFontsMutex);
+        if (f->boldVariant) {
+            return f->boldVariant;
+        }
+    }
+    PlatformFont* res = CreateBoldVariant(f);
+    ScopedMutex lock(&gPlatformFontsMutex);
+    if (!f->boldVariant) {
         f->boldVariant = res;
     }
     return f->boldVariant;

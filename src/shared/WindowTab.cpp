@@ -35,6 +35,8 @@
 #include "WindowTab.h"
 
 WindowTab::WindowTab(MainWindow* win) {
+    static u64 nextLifetimeId = 0;
+    lifetimeId = ++nextLifetimeId;
     this->win = win;
 }
 
@@ -59,13 +61,15 @@ void WindowTab::SetFilePath(Str path) {
     isExtraHome = false;
     bool changed = filePath && !path::IsSame(filePath, path);
     if (changed) {
+#if !defined(SUMATRA_NG)
+        ClearPendingFolderLoad();
+#endif
         DeleteOpenCacheCopyOf(this, filePath);
         temporaryFileNotified = false;
-    }
-    if (changed) {
         str::FreePtr(&pendingFindText);
     }
     str::ReplaceWithCopy(&filePath, path);
+    tooltipFileSize = kTabFileSizeUnknown;
 }
 
 void WindowTab::SetDisplayName(Str name) {
@@ -121,10 +125,23 @@ bool WindowTab::IsNonDocumentTab() const {
 }
 
 #if !defined(SUMATRA_NG)
+void WindowTab::ClearPendingFolderLoad() {
+    if (!pendingFolderLoad) {
+        return;
+    }
+    pendingFolderLoad = nullptr;
+    loadStartedAt = 0;
+    loadCopyBytesCopied = -1;
+    loadCopyBytesTotal = 0;
+}
+
 // frees a finished background load that was never attached
 void WindowTab::DropPendingLoad() {
     if (!pendingLoadArgs) {
         return;
+    }
+    if (pendingFolderLoad == pendingLoadArgs) {
+        ClearPendingFolderLoad();
     }
     // LoadArgs dtor releases any leftover engine; drop ctrl first so we do
     // not double-delete through both paths if both were set
@@ -138,7 +155,7 @@ void WindowTab::DropPendingLoad() {
 
 WindowTab::~WindowTab() {
     logf("~WindowTab: 0x%p, dm: 0x%p\n", this, AsFixed());
-#if !defined(SUMATRA_NG)
+#if OS_WIN
     delete signatures;
 #endif
     // Nothing may point at a tab that is going away.
@@ -361,3 +378,38 @@ bool SaveDataToFile(HWND hwndParent, Str fileName, Str data) {
     return file::WriteFile(ToUtf8Temp(dstFileName), data);
 }
 #endif
+
+// the loading tab's message: "Loading foo.pdf ... 3s" or, while a network-drive
+// comic is copied to the local cache, "Copying foo.cbz: 1 MB / 40 MB 3s"
+TempStr LoadingMessageTemp(WindowTab* tab, Str filePath) {
+    TempStr basename = path::GetBaseNameTemp(filePath ? filePath : tab->filePath);
+    TempStr msg;
+    if (tab->loadCopyBytesCopied >= 0) {
+        TempStr copied = str::FormatSizeShortTemp(tab->loadCopyBytesCopied, nullptr);
+        if (tab->loadCopyBytesTotal > 0) {
+            TempStr total = str::FormatSizeShortTemp(tab->loadCopyBytesTotal, nullptr);
+            msg = fmt(Tr("Copying %s: %s / %s").s, basename, copied, total);
+        } else {
+            msg = fmt(Tr("Copying %s: %s").s, basename, copied);
+        }
+    } else {
+        msg = fmt(Tr("Loading %s ...").s, basename);
+    }
+    if (tab->loadStartedAt == 0) {
+        return msg;
+    }
+    u64 elapsedSecs = (GetTickCount64() - tab->loadStartedAt) / 1000;
+    if (elapsedSecs == 0) {
+        return msg;
+    }
+    u64 hours = elapsedSecs / 3600;
+    u64 minutes = (elapsedSecs % 3600) / 60;
+    u64 seconds = elapsedSecs % 60;
+    if (hours > 0) {
+        return fmt("%s %dh %dm %ds", msg, hours, minutes, seconds);
+    }
+    if (minutes > 0) {
+        return fmt("%s %dm %ds", msg, minutes, seconds);
+    }
+    return fmt("%s %ds", msg, seconds);
+}
