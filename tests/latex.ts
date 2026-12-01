@@ -9,8 +9,10 @@ import { buildApp, formatDuration, runTest } from "./util.ts";
 import { testit as issue5633 } from "./issue-5633.ts";
 import { testit as adHocSynctexChinese } from "./ad-hoc-synctex-chinese.ts";
 import { testit as adHocSynctexWsl } from "./ad-hoc-synctex-wsl.ts";
+import { testit as synctexPageBreak } from "./synctex-page-break.ts";
 
 const tests: [string, () => void | Promise<void>][] = [
+  ["synctex-page-break", synctexPageBreak],
   ["ad-hoc-synctex-chinese", adHocSynctexChinese],
   ["issue-5633", issue5633],
   ["ad-hoc-synctex-wsl", adHocSynctexWsl],
