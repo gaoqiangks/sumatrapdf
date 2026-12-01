@@ -787,24 +787,39 @@ struct SyncTexHit {
     float baseline;
 };
 
-static int ExactLinePage(synctex_scanner_p scanner, int tag, int line) {
+// Blank lines and comments may have no SyncTeX record. Keep the search local
+// to the disputed line, and stop at the first mapped line in each direction.
+static int NearbySyncTexPage(synctex_scanner_p scanner, int tag, int line, int step) {
+    constexpr int kMaxNeighborDistance = 5;
     const char* name = synctex_scanner_get_name(scanner, tag);
-    if (!name || synctex_display_query(scanner, name, line, 0, 0) <= 0) {
+    if (!name) {
         return 0;
     }
-    int page = 0;
-    while (auto node = synctex_scanner_next_result(scanner)) {
-        // The parser can return a neighbouring source line as a fallback.
-        if (synctex_node_tag(node) != tag || synctex_node_line(node) != line) {
+    for (int i = 0; i < kMaxNeighborDistance; i++) {
+        if ((step < 0 && line <= 1) || (step > 0 && line == INT_MAX)) {
+            break;
+        }
+        line += step;
+        if (synctex_display_query(scanner, name, line, 0, 0) <= 0) {
             continue;
         }
-        int found = synctex_node_page(node);
-        if (page && found != page) {
-            return 0;
+        int page = 0;
+        while (auto node = synctex_scanner_next_result(scanner)) {
+            // The parser can substitute a different line, even on the opposite side.
+            if (synctex_node_tag(node) != tag || synctex_node_line(node) != line) {
+                continue;
+            }
+            int found = synctex_node_page(node);
+            if (page && found != page) {
+                return 0;
+            }
+            page = found;
         }
-        page = found;
+        if (page) {
+            return page;
+        }
     }
-    return page;
+    return 0;
 }
 
 static int SelectSyncTexPage(synctex_scanner_p scanner, const Vec<SyncTexHit>& hits, int tag, int line) {
@@ -827,10 +842,10 @@ static int SelectSyncTexPage(synctex_scanner_p scanner, const Vec<SyncTexHit>& h
         return matches[0];
     }
     // A running header can also round-trip. Prefer the page shared by
-    // both adjacent source lines only if it independently matched above.
-    if (len(matches) > 1 && line > 1 && line < INT_MAX) {
-        int before = ExactLinePage(scanner, tag, line - 1);
-        if (VecContains(matches, before) && before == ExactLinePage(scanner, tag, line + 1)) {
+    // the nearest mapped lines on both sides if it independently matched above.
+    if (len(matches) > 1) {
+        int before = NearbySyncTexPage(scanner, tag, line, -1);
+        if (VecContains(matches, before) && before == NearbySyncTexPage(scanner, tag, line, 1)) {
             return before;
         }
     }

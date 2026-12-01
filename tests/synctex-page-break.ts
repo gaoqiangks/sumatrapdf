@@ -25,13 +25,27 @@ export async function testit(): Promise<void> {
     const src = join(dir, "doc.tex");
     writeFileSync(pdf, makeTopBottomPdf(2));
     const sheets = [
-      sheet(1, [textBox(1000, 3, 3, 5), textBox(1500, 8, 8, 8), textBox(2000, 12, 12, 12)]),
+      sheet(1, [
+        textBox(1000, 3, 3, 5),
+        textBox(1500, 8, 8, 8),
+        textBox(2000, 12, 12, 12),
+        textBox(3000, 22, 22, 22),
+        textBox(3800, 30, 30, 30),
+        textBox(4200, 31, 31, 31),
+      ]),
       sheet(2, [
         textBox(600, 5, 5, 5),
         textBox(1000, 7, 7, 7),
         textBox(1500, 8, 8, 8),
         textBox(2000, 9, 9, 9),
         textBox(2500, 12, 12, 12),
+        textBox(2800, 20, 20, 20),
+        textBox(3000, 22, 22, 22),
+        textBox(3200, 24, 24, 24),
+        textBox(3600, 29, 29, 29),
+        textBox(3800, 30, 30, 30),
+        textBox(4200, 31, 31, 31),
+        textBox(4500, 32, 32, 32),
       ]),
     ];
     writeFileSync(
@@ -47,7 +61,7 @@ export async function testit(): Promise<void> {
         "Content:",
         ...sheets,
         "Postamble:",
-        "Count:36",
+        "Count:76",
         "Post scriptum:",
         "",
       ].join("\n"),
@@ -63,6 +77,8 @@ export async function testit(): Promise<void> {
           [8, 2],
           [12, 1],
           [3, 1],
+          [22, 2], // Unmapped lines 21 and 23 separate the two page-2 neighbours.
+          [30, 1], // Line 31 is ambiguous: do not look past it to line 32.
         ]) {
           const [, result] = await client.request(ControlCommand.TestSynctex, [pdf, src, line]);
           if (!new RegExp(`ret=0 page=${expected} nrects=[1-9]`).test(String(result))) {
