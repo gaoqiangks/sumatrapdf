@@ -2,7 +2,29 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ControlCommand, withControlledSumatra } from "./control.ts";
-import { EXE, makeTopBottomPdf, runStandalone, tmpPath } from "./util.ts";
+import { assemblePdf, EXE, makeTopBottomPdf, runStandalone, tmpPath } from "./util.ts";
+
+// Two slides share a heading. Only slide 2 contains the sentence with inline math.
+function makeSlides(): string {
+  const stream = (data: string) => `<< /Length ${data.length} >>\nstream\n${data}\nendstream`;
+  const words = "这两张幻灯片共用标题另外正文含有内联公式";
+  const map = [...words].map((ch, i) => `<${(65 + i).toString(16)}> <${ch.charCodeAt(0).toString(16)}>`).join("\n");
+  const page = (id: number) =>
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 400] /Resources << /Font << /F 5 0 R >> >> /Contents ${id} 0 R >>`;
+  const heading = "BT /F 14 Tf 20 350 Td (ABCDEFGHIJ) Tj ET";
+  return assemblePdf([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+    page(7),
+    page(8),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R >>",
+    stream(
+      `begincmap\n1 begincodespacerange\n<00> <ff>\nendcodespacerange\n${words.length} beginbfchar\n${map}\nendbfchar\nendcmap`,
+    ),
+    stream(heading),
+    stream(heading + " BT /F 14 Tf 20 200 Td (KLMNOPQRST) Tj ET"),
+  ]);
+}
 
 function textBox(y: number, left: number, middle: number, right: number, tag = 1): string {
   return [
@@ -149,6 +171,57 @@ export async function testit(): Promise<void> {
         if (!(await target(11)).includes("page=2")) throw new Error("title should match printed text");
         if (!(await target(12)).includes("page=1"))
           throw new Error("empty environment should keep its original target");
+        const slides = join(dir, "slides.pdf");
+        writeFileSync(slides, makeSlides(), "latin1");
+        const slidesSrc = join(dir, "slides.tex");
+        writeFileSync(
+          slidesSrc,
+          [
+            "这两张幻灯片共用标题",
+            "\\begin{proof}",
+            "另外正文含有$x$内联公式",
+            "\\end{proof}",
+            "\\ifshow",
+            "另外正文含有$y$内联公式",
+            "\\fi",
+            "\\begin{lemma}[这两张幻灯片共用标题]",
+            "另外正文含有$x$内联公式",
+            "\\end{lemma}",
+          ].join("\n"),
+        );
+        writeFileSync(
+          join(dir, "slides.synctex"),
+          [
+            "SyncTeX Version:1",
+            `Input:1:${slidesSrc}`,
+            "Output:pdf",
+            "Magnification:1000",
+            "Unit:8192",
+            "X Offset:0",
+            "Y Offset:0",
+            "Content:",
+            sheet(1, [textBox(1000, 1, 1, 1), textBox(1500, 3, 3, 3), textBox(2000, 6, 6, 6), textBox(2500, 9, 9, 9)]),
+            sheet(2, [textBox(600, 12, 12, 12)]),
+            "Postamble:",
+            "Count:16",
+            "Post scriptum:",
+            "",
+          ].join("\n"),
+        );
+        for (const [line, expected] of [
+          [1, 1],
+          [2, 2],
+          [3, 2],
+          [4, 2],
+          [6, 1],
+          [8, 1],
+          [9, 2],
+        ]) {
+          const [, result] = await client.request(ControlCommand.TestSynctex, [slides, slidesSrc, line, 1]);
+          const y = Number(/rect_y=(-?\d+)/.exec(String(result))?.[1]);
+          if (!String(result).includes(`page=${expected} `) || (expected === 2 && !(y >= 180 && y <= 205)))
+            throw new Error(`slide line ${line} should land on page ${expected}: ${result}`);
+        }
       },
       ["-lang", "en", "-appdata", dir, pdf],
     );

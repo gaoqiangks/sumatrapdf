@@ -127,9 +127,11 @@ struct TexSyncLine {
     Str text;
     Str command;
     Str arg;
+    Str heading;
     int boundary = 0; // +1 opens an environment, -1 closes it
     bool skip = false;
     bool inlineText = false;
+    bool conditional = false;
 };
 
 static bool IsTexLetter(char c) {
@@ -161,7 +163,7 @@ static TexSyncLine ParseTexSyncLine(Str text) {
     TakeTexGroup(rest, '[', ']');
     line.arg = TakeTexGroup(rest, '{', '}');
     if (line.arg && (str::Eq(line.command, StrL("begin")) || str::Eq(line.command, StrL("end")))) {
-        TakeTexGroup(rest, '[', ']');
+        line.heading = TakeTexGroup(rest, '[', ']');
         while (str::TrimPrefix(rest, StrL("\\label"))) {
             if (!TakeTexGroup(rest, '{', '}').s) {
                 break;
@@ -220,6 +222,21 @@ struct TexSyncSource {
                 literal = line.arg;
             }
             VecAppend(lines, line);
+        }
+        // A nearby active branch can print the same sentence as an inactive one.
+        // Only mark paired conditional blocks; macro names may also start with "if".
+        int depth = 0;
+        for (int i = len(lines) - 1; i >= 0; i--) {
+            auto& item = lines[i];
+            if (str::Eq(item.command, StrL("fi"))) {
+                depth++;
+            }
+            if (depth) {
+                item.conditional = true;
+                if (str::StartsWith(item.command, StrL("if"))) {
+                    depth--;
+                }
+            }
         }
     }
 
@@ -716,36 +733,32 @@ static StrNode* gSyncTempFiles;
 void DeleteSyncTempFiles() {
     for (StrNode* node = gSyncTempFiles; node; node = node->next) {
         file::Delete(node->s);
+        file::Delete(path::GetPathNoExtTemp(node->s));
     }
     FreeStrNode(nullptr, gSyncTempFiles);
     gSyncTempFiles = nullptr;
 }
 
 #if !OS_WASM
-// SyncTeX requires .synctex. Replace crash leftovers when renaming the unique .tmp file.
+// Keep the OS-created file to reserve the name until the scanner is done.
+// Renaming it would let another viewer reuse it and replace our live index.
 static TempStr WriteTempSyncFile(Str data, Str who) {
     TempStr tempPath = GetTempFilePathTemp(StrL("stx")); // stxabcdef.tmp
     if (len(tempPath) == 0) {
         logf("%s: unable to get temp file path. error: %d.\n", who, errno);
         return {};
     }
-    if (!file::WriteFile(tempPath, data)) {
-        logf("%s: unable to write temp file '%s'. error: %d.\n", who, tempPath, errno);
-        return {};
-    }
-
-    TempStr tempPathNoExt = path::GetPathNoExtTemp(tempPath);              // stxabcdef
-    TempStr tempPathSync = str::JoinTemp(tempPathNoExt, StrL(".synctex")); // stxabcdef.synctex
-    if (!file::RenameReplace(tempPathSync, tempPath)) {
-        logf("%s: unable rename from '%s' to '%s'.\n", who, tempPath, tempPathSync);
-        return {};
-    }
-
+    TempStr tempPathSync = str::JoinTemp(tempPath, StrL(".synctex"));
     StrNode* node = AllocStrNode(nullptr, tempPathSync);
-    if (node) {
-        node->next = gSyncTempFiles;
-        gSyncTempFiles = node;
+    if (!node || !file::WriteFile(tempPathSync, data)) {
+        logf("%s: unable to create temp index '%s'.\n", who, tempPathSync);
+        file::Delete(tempPathSync);
+        file::Delete(tempPath);
+        FreeStrNode(nullptr, node);
+        return {};
     }
+    node->next = gSyncTempFiles;
+    gSyncTempFiles = node;
     return tempPathSync;
 }
 
@@ -1140,6 +1153,104 @@ static void KeepTexBodyEdge(Vec<Rect>& rects, int step) {
     VecAppend(rects, row);
 }
 
+// CJK prose often interleaves single ideographs with TeX math. Compare its
+// printed characters in order, retaining sentence endings to distinguish a
+// shorter exercise from a longer one with the same opening.
+static bool IsTexAnchorChar(int c) {
+    return (c >= 0x3400 && c <= 0x9fff) || c == 0x3002;
+}
+
+static void CollectTexProseRows(Vec<Rect>& rows, Rect* coords, const int* indices, const Vec<int>& needle, int edge) {
+    int last = len(needle) - 1;
+    int lastWord = last;
+    while (lastWord > 0 && needle[lastWord] == 0x3002) {
+        lastWord--;
+    }
+    // A terminal inline formula and its punctuation can wrap below the last words.
+    Rect firstRow = coords[indices[0]], lastRow = coords[indices[lastWord]];
+    for (int j = indices[0]; j <= indices[last]; j++) {
+        Rect glyph = coords[j];
+        int mid = glyph.y + glyph.dy / 2;
+        if (glyph.IsEmpty() || (edge > 0 && mid >= firstRow.y + firstRow.dy) || (edge < 0 && mid < lastRow.y)) {
+            continue;
+        }
+        if (len(rows)) {
+            Rect& row = VecLast(rows);
+            if (std::abs(row.y + row.dy / 2 - mid) < std::min(row.dy, glyph.dy) / 2) {
+                row = row.Union(glyph);
+                continue;
+            }
+        }
+        VecAppend(rows, glyph);
+    }
+}
+
+static void LocateTexProse(EngineBase* engine, const TexSyncLine& line, int edge, int* page, Vec<Rect>& rects) {
+    bool bodyGroup = edge && line.arg && line.arg.s + len(line.arg) + 1 == line.text.s + len(line.text);
+    if (line.skip || line.conditional ||
+        (line.command && !bodyGroup && !str::Eq(line.command, StrL("text")) && !str::Eq(line.command, StrL("item")) &&
+         !str::Eq(line.command, StrL("par")) && !str::Eq(line.command, StrL("eqref")) &&
+         !str::Eq(line.command, StrL("textbf")))) {
+        return;
+    }
+    Vec<int> needle;
+    for (int byte = 0; byte < len(line.text);) {
+        int c = Utf8CodepointNext(line.text, byte);
+        if (IsTexAnchorChar(c)) {
+            VecAppend(needle, c);
+        }
+    }
+    constexpr int kMinProseChars = 8;
+    if (len(needle) < kMinProseChars) {
+        return;
+    }
+    int found = 0;
+    Vec<Rect> rows;
+    for (int p = std::max(1, *page - 1); p <= std::min(*page + 1, engine->PageCount()); p++) {
+        int n = 0;
+        Rect* coords = nullptr;
+        Str text = engine->GetTextForPage(p, &n, &coords);
+        Vec<int> chars;
+        Vec<int> indices;
+        for (int i = 0, byte = 0; coords && i < n && byte < len(text); i++) {
+            int c = Utf8CodepointNext(text, byte);
+            if (IsTexAnchorChar(c) && !coords[i].IsEmpty()) {
+                VecAppend(chars, c);
+                VecAppend(indices, i);
+            }
+        }
+        for (int i = 0; i + len(needle) <= len(chars); i++) {
+            if (chars[i] != needle[0] || memcmp(&chars[i], &needle[0], len(needle) * sizeof(int)) != 0) {
+                continue;
+            }
+            if (found) {
+                return;
+            }
+            found = p;
+            CollectTexProseRows(rows, coords, &indices[i], needle, edge);
+        }
+    }
+    if (!found || !len(rows)) {
+        return;
+    }
+    if (!edge && found == *page && len(rects)) {
+        bool supported = true;
+        for (Rect box : rects) {
+            bool onRow = false;
+            for (Rect row : rows) {
+                onRow |= !row.Intersect(box).IsEmpty() && box.y >= row.y - row.dy / 2 &&
+                         box.y + box.dy <= row.y + row.dy + row.dy / 2;
+            }
+            supported &= onRow;
+        }
+        if (supported) {
+            return;
+        }
+    }
+    *page = found;
+    rects = rows;
+}
+
 // A proof-ending symbol can be placed on the next visual line after its text.
 static void IncludeProofEnd(EngineBase* engine, int page, Vec<Rect>& rects) {
     if (len(rects) != 1) {
@@ -1405,6 +1516,15 @@ int SyncTex::SourceToDoc(Str srcfilename, int line, int col, int* page, Vec<Rect
             }
         } else if (str::Eq(target->command, StrL("printbibliography"))) {
             FindListStart(scanner, input, source.BodyLine(line, -1), *page, rects);
+        }
+        auto& origin = source.lines[originalLine - 1];
+        if (edge > 0 && origin.heading) {
+            // A named theorem can start mid-line, before its first sentence.
+            TexSyncLine heading{origin.heading};
+            heading.conditional = origin.conditional;
+            LocateTexProse(engine, heading, 0, page, rects);
+        } else {
+            LocateTexProse(engine, *target, edge, page, rects);
         }
     }
     return PDFSYNCERR_SUCCESS;
