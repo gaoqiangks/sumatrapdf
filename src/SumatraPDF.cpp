@@ -1978,31 +1978,72 @@ static void SetTabLoadError(WindowTab* tab, Str path);
 
 static void MaybeShowTemporaryFileNotification(MainWindow* win, WindowTab* tab);
 
-// ShowWindow establishes the final monitor, maximize state and native frame.
-// Keep that layout paintable but off screen until the children have painted too.
-struct FirstFrameCloak {
-    HWND frame = nullptr;
+// Size a new window while it is hidden. Its first public show lets DWM animate
+// the completed layout, including the toolbar and the tabs in the title bar.
+struct FirstFrameShow {
+    MainWindow* win = nullptr;
 
-    FirstFrameCloak(HWND hwnd, bool firstShow) {
-        if (!firstShow) {
+    FirstFrameShow(MainWindow* w, bool firstShow, bool fullscreen) {
+        using State = MainWindow::FirstShow;
+        if (!firstShow || w->firstShow != State::Idle) {
             return;
         }
-        DWORD flags = 0;
-        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &flags, sizeof(flags))) || (flags & DWM_CLOAKED_APP)) {
-            return;
+        HWND hwnd = w->hwndFrame;
+        BOOL animate = FALSE;
+        ANIMATIONINFO info{sizeof(ANIMATIONINFO)};
+        if (!fullscreen && SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0) && animate &&
+            SystemParametersInfoW(SPI_GETANIMATION, sizeof(info), &info, 0) && info.iMinAnimate) {
+            w->firstShow = State::Preparing;
+        } else {
+            // Fullscreen switches styles on a visible window. With motion off
+            // also expose the fully painted surface in a single step.
+            DWORD flags = 0;
+            BOOL cloak = TRUE;
+            if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &flags, sizeof(flags))) ||
+                (flags & DWM_CLOAKED_APP) || FAILED(DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)))) {
+                return;
+            }
+            w->firstShow = State::Cloaked;
         }
-        BOOL cloak = TRUE;
-        if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)))) {
-            frame = hwnd;
-        }
+        win = w;
     }
 
-    ~FirstFrameCloak() {
-        if (frame && IsWindow(frame)) {
+    ~FirstFrameShow() {
+        using State = MainWindow::FirstShow;
+        if (!IsMainWindowValid(win)) {
+            return;
+        }
+        HWND frame = win->hwndFrame;
+        State state = win->firstShow;
+        win->firstShow = State::Idle;
+        if (state == State::Cloaked) {
             GdiFlush();
             BOOL cloak = FALSE;
             DwmSetWindowAttribute(frame, DWMWA_CLOAK, &cloak, sizeof(cloak));
+            return;
         }
+        if (state != State::Requested || !IsMainWindowValidAndNotClosing(win)) {
+            return;
+        }
+        // Tiles can already be in the canvas backing store. Expose the canvas
+        // only after the toolbar and tab strip have their own backing pixels.
+        HWND canvas = win->hwndCanvas;
+        bool showCanvas = (GetWindowLongW(canvas, GWL_STYLE) & WS_VISIBLE) != 0;
+        if (showCanvas) {
+            ShowWindow(canvas, SW_HIDE);
+        }
+        UINT flags = SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOREDRAW;
+        if (!SetWindowPos(frame, nullptr, 0, 0, 0, 0, flags)) {
+            ShowWindow(frame, SW_SHOW);
+        }
+        win->RedrawAllIncludingNonClient();
+        GdiFlush();
+        if (showCanvas) {
+            ShowWindow(canvas, SW_SHOWNA);
+        }
+        RelayoutFrame(win);
+        RefreshTocTreeIfNeeded(win);
+        win->RedrawAllIncludingNonClient();
     }
 };
 
@@ -2363,7 +2404,7 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
         shouldPlace = false;
     }
     bool firstShow = shouldPlace && args->showWin && !HwndIsVisible(win->hwndFrame);
-    FirstFrameCloak cloak(win->hwndFrame, firstShow && showType != SW_MINIMIZE);
+    FirstFrameShow show(win, firstShow && showType != SW_MINIMIZE, showAsFullScreen);
     if (shouldPlace) {
         bool fixedWindowPos = gCli && !gCli->windowPos.IsEmpty();
         if (!fixedWindowPos && args->isNewWindow && fs && !fs->windowPos.IsEmpty() && showType == SW_NORMAL) {
@@ -3148,7 +3189,7 @@ static MainWindow* CreateMainWindow() {
 
 void ShowMainWindow(MainWindow* win, int windowState) {
     bool firstShow = !HwndIsVisible(win->hwndFrame);
-    FirstFrameCloak cloak(win->hwndFrame, firstShow);
+    FirstFrameShow show(win, firstShow, windowState == WIN_STATE_FULLSCREEN);
     // fullscreen enters from the normal window: exiting fullscreen returns to
     // the state it was entered from, which a saved session doesn't record
     if (WIN_STATE_MAXIMIZED == windowState) {
@@ -14839,6 +14880,18 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             // do nothing
             TtsSetNotifyWindow(hwnd, kWmTtsEvent, 0, 0);
             goto InitMouseWheelInfo;
+
+        case WM_WINDOWPOSCHANGING: {
+            using State = MainWindow::FirstShow;
+            auto* pos = (WINDOWPOS*)lp;
+            if (win && (win->firstShow == State::Preparing || win->firstShow == State::Requested) &&
+                (pos->flags & SWP_SHOWWINDOW)) {
+                // Let Windows calculate placement and the maximized restore rectangle.
+                pos->flags &= ~SWP_SHOWWINDOW;
+                win->firstShow = State::Requested;
+            }
+            break;
+        }
 
         case WM_SIZE:
             if (win && SIZE_MINIMIZED == wp) {

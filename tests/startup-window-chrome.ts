@@ -2,8 +2,8 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ControlClient } from "./control.ts";
 import { IS_WIN } from "./host.ts";
-import { EXE, makeOnePagePdf, runStandalone, SLOW_BUILD_FACTOR, USE_NG, writeAppdata } from "./util.ts";
-import { FRAME_CLASS, killAndWait } from "./win-automation.ts";
+import { assemblePdf, EXE, runStandalone, SLOW_BUILD_FACTOR, USE_NG, writeAppdata } from "./util.ts";
+import { findCanvas, FRAME_CLASS, killAndWait } from "./win-automation.ts";
 import {
   captureWindowDCRegionPixels,
   findChildWindow,
@@ -11,7 +11,17 @@ import {
   getWindowCloaking,
   getWindowRect,
   isWindowVisible,
+  windowAnimationsEnabled,
 } from "./winapi.ts";
+
+function hasBluePage(canvas: number) {
+  if (!canvas || !isWindowVisible(canvas)) return false;
+  const r = getWindowRect(canvas);
+  const x = Math.floor((r.right - r.left) / 2),
+    y = Math.floor((r.bottom - r.top) / 2);
+  const p = captureWindowDCRegionPixels(canvas, x, y, 1, 1);
+  return p && p[0]! > 160 && p[2]! < 80;
+}
 
 function sample(frame: number, className: string) {
   const hwnd = findChildWindow(frame, className);
@@ -50,6 +60,8 @@ export async function testit(): Promise<void> {
       "Theme = Light",
       "ShowToolbar = true",
       "Toolbar = show",
+      "ShowThumbnailsIfNoToc = false",
+      "DefaultZoom = fit width",
       "UseTabs = true",
       "WindowState = 2",
       "WindowPos = 20 30 640 480",
@@ -57,7 +69,16 @@ export async function testit(): Promise<void> {
     ].join("\n"),
   );
   const pdf = join(dir, "startup.pdf");
-  writeFileSync(pdf, makeOnePagePdf());
+  const paint = "0 0.5 1 rg 0 0 600 600 re f";
+  writeFileSync(
+    pdf,
+    assemblePdf([
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 600] /Resources << >> /Contents 4 0 R >>",
+      `<< /Length ${paint.length} >>\nstream\n${paint}\nendstream`,
+    ]),
+  );
   const pipe = "startup-window-chrome-" + crypto.randomUUID();
   const proc = Bun.spawn([EXE, "-for-testing", "-appdata", dir, "-dbg-control", pipe, pdf], {
     stdout: "ignore",
@@ -67,6 +88,7 @@ export async function testit(): Promise<void> {
   let client: ControlClient | undefined;
   try {
     const deadline = Date.now() + 15000 * SLOW_BUILD_FACTOR;
+    const animate = windowAnimationsEnabled();
     let frame = 0;
     for (;;) {
       if (!frame) frame = findTopWindow(proc.pid, FRAME_CLASS);
@@ -76,13 +98,20 @@ export async function testit(): Promise<void> {
           console.log("SKIP startup-window-chrome: compositor cloaking state unavailable");
           return;
         }
+        if (animate && cloak & 1) throw new Error("The first show was cloaked, bypassing the native opening animation");
         if (cloak === 0) break;
       }
       if (Date.now() >= deadline) throw new Error("The startup window was never presented");
       await Bun.sleep(2);
     }
-    // Read the backing pixels. PrintWindow or a synchronous message here would
-    // let the app paint before we observe the first on-screen frame.
+    const bounds = classes.map((name) => getWindowRect(findChildWindow(frame, name)));
+    // WS_VISIBLE precedes the native transition. Sample ink as soon as the
+    // document appears, without making the application paint via PrintWindow.
+    const canvas = findCanvas(frame);
+    while (!hasBluePage(canvas)) {
+      if (Date.now() >= deadline) throw new Error("The colored startup page was never painted");
+      await Bun.sleep(2);
+    }
     const first = classes.map((name) => sample(frame, name));
     client = await ControlClient.connect(pipe);
     await client.waitForRenderIdle();
@@ -90,8 +119,24 @@ export async function testit(): Promise<void> {
     for (let i = 0; i < classes.length; i++) {
       const a = first[i]!,
         b = settled[i]!;
-      if (!b.ink || a.w !== b.w || a.h !== b.h || a.ink < b.ink / 2) {
-        throw new Error(classes[i] + " first=" + JSON.stringify(a) + " settled=" + JSON.stringify(b));
+      const rect = bounds[i]!;
+      if (
+        !b.ink ||
+        rect.right - rect.left !== b.w ||
+        rect.bottom - rect.top !== b.h ||
+        a.w !== b.w ||
+        a.h !== b.h ||
+        a.ink < b.ink / 2
+      ) {
+        throw new Error(
+          classes[i] +
+            " first bounds=" +
+            JSON.stringify(rect) +
+            " first page=" +
+            JSON.stringify(a) +
+            " settled=" +
+            JSON.stringify(b),
+        );
       }
     }
   } finally {

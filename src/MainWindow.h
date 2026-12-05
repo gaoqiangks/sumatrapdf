@@ -580,6 +580,13 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     bool isQuickLook = false;
     WindowMode windowMode = WindowMode::Normal;
     int windowStateBeforePresentation = 0;
+    enum class FirstShow {
+        Idle,
+        Preparing,
+        Requested,
+        Cloaked
+    };
+    FirstShow firstShow = FirstShow::Idle;
     bool suppressFrameRedraw = false;
     // whether BeginFrameRedrawSuppression sent WM_SETREDRAW FALSE (it doesn't
     // for a hidden frame: WM_SETREDRAW TRUE would show the window)

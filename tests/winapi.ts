@@ -1757,6 +1757,19 @@ export function getWindowCloaking(hwnd: number): number | null {
   return hr >= 0 ? flags[0]! : null;
 }
 
+export function windowAnimationsEnabled(): boolean {
+  const SPI_GETCLIENTAREAANIMATION = 0x1042,
+    SPI_GETANIMATION = 0x0048;
+  const client = new Int32Array(1);
+  const animation = new Int32Array([8, 0]);
+  return !!(
+    user32.symbols.SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, ptr(client), 0) &&
+    client[0] &&
+    user32.symbols.SystemParametersInfoW(SPI_GETANIMATION, animation.byteLength, ptr(animation), 0) &&
+    animation[1]
+  );
+}
+
 // A hidden window keeps its last rect, so getWindowRect can't tell you whether a
 // control is actually on screen (e.g. layout code that collapses a control hides
 // it rather than resizing it to nothing). Ask the OS instead.
