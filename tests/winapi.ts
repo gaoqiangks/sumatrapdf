@@ -1749,6 +1749,14 @@ export function getExtendedFrameBounds(hwnd: number): Rect {
   return { left: buf[0]!, top: buf[1]!, right: buf[2]!, bottom: buf[3]! };
 }
 
+// A visible Win32 HWND can still be hidden from the desktop compositor.
+export function getWindowCloaking(hwnd: number): number | null {
+  const DWMWA_CLOAKED = 14;
+  const flags = new Uint32Array(1);
+  const hr = dwmapi.symbols.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ptr(flags), flags.byteLength);
+  return hr >= 0 ? flags[0]! : null;
+}
+
 // A hidden window keeps its last rect, so getWindowRect can't tell you whether a
 // control is actually on screen (e.g. layout code that collapses a control hides
 // it rather than resizing it to nothing). Ask the OS instead.

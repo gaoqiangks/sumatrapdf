@@ -216,6 +216,7 @@ import { testit as readColumns } from "./read-columns.ts";
 import { testit as issue6486 } from "./issue-6486.ts";
 import { testit as startupWindowShown } from "./startup-window-shown.ts";
 import { testit as startupCachedHistory } from "./startup-cached-history.ts";
+import { testit as startupWindowChrome } from "./startup-window-chrome.ts";
 import { testit as noExternalLaunch } from "./no-external-launch.ts";
 import { testit as homePageMacDelete } from "./home-page-mac-delete.ts";
 import { testit as closeWindow } from "./close-window.ts";
@@ -1301,6 +1302,7 @@ export const tests: NamedTest[] = orderForReuse([
   parallelTest("cli-sign"),
   ["startup-window-shown", startupWindowShown],
   ["startup-cached-history", startupCachedHistory],
+  ["startup-window-chrome", startupWindowChrome],
   ["no-external-launch", noExternalLaunch],
   ["home-page-mac-delete", homePageMacDelete],
   ["close-window", closeWindow],

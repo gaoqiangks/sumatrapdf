@@ -1978,6 +1978,34 @@ static void SetTabLoadError(WindowTab* tab, Str path);
 
 static void MaybeShowTemporaryFileNotification(MainWindow* win, WindowTab* tab);
 
+// ShowWindow establishes the final monitor, maximize state and native frame.
+// Keep that layout paintable but off screen until the children have painted too.
+struct FirstFrameCloak {
+    HWND frame = nullptr;
+
+    FirstFrameCloak(HWND hwnd, bool firstShow) {
+        if (!firstShow) {
+            return;
+        }
+        DWORD flags = 0;
+        if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &flags, sizeof(flags))) || (flags & DWM_CLOAKED_APP)) {
+            return;
+        }
+        BOOL cloak = TRUE;
+        if (SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)))) {
+            frame = hwnd;
+        }
+    }
+
+    ~FirstFrameCloak() {
+        if (frame && IsWindow(frame)) {
+            GdiFlush();
+            BOOL cloak = FALSE;
+            DwmSetWindowAttribute(frame, DWMWA_CLOAK, &cloak, sizeof(cloak));
+        }
+    }
+};
+
 // ShowThumbnailsIfNoToc: a document without bookmarks opens with page
 // thumbnails in the sidebar's top panel instead of no sidebar (#6407).
 // Bookmarks still being generated from headings count as bookmarks
@@ -2335,6 +2363,7 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
         shouldPlace = false;
     }
     bool firstShow = shouldPlace && args->showWin && !HwndIsVisible(win->hwndFrame);
+    FirstFrameCloak cloak(win->hwndFrame, firstShow && showType != SW_MINIMIZE);
     if (shouldPlace) {
         bool fixedWindowPos = gCli && !gCli->windowPos.IsEmpty();
         if (!fixedWindowPos && args->isNewWindow && fs && !fs->windowPos.IsEmpty() && showType == SW_NORMAL) {
@@ -2357,7 +2386,7 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
             SetWindowPos(win->hwndFrame, nullptr, 0, 0, 0, 0, swpFlags);
         }
 
-        if (win) {
+        if (win && !firstShow) {
             UpdateWindow(win->hwndFrame);
         }
         if (args->isNewWindow && win) {
@@ -2406,6 +2435,11 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
     tab->canvasRc = win->canvasRc;
     TabsOnChangedDoc(win);
 
+    if (firstShow && !IsIconic(win->hwndFrame)) {
+        // WM_SIZE and the sidebar change post their layout. Paint the first
+        // frame at the final bounds instead of waiting for those messages.
+        RelayoutFrame(win);
+    }
     if (!win->IsDocLoaded()) {
         win->RedrawAll(true);
         return;
@@ -3114,6 +3148,7 @@ static MainWindow* CreateMainWindow() {
 
 void ShowMainWindow(MainWindow* win, int windowState) {
     bool firstShow = !HwndIsVisible(win->hwndFrame);
+    FirstFrameCloak cloak(win->hwndFrame, firstShow);
     // fullscreen enters from the normal window: exiting fullscreen returns to
     // the state it was entered from, which a saved session doesn't record
     if (WIN_STATE_MAXIMIZED == windowState) {
