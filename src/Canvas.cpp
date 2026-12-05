@@ -2896,7 +2896,8 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
         colPlaceholder = colDocBg;
     }
 
-    bool shouldPaint = false;
+    // At startup there's no previous page to preserve while the first tiles render.
+    bool shouldPaint = gIsStartup && curTab && !curTab->everPaintedPage;
     auto* gcols = gSettings->fixedPageUI.gradientColors;
     auto nGCols = len(*gcols);
     auto paintBgOrCheckerboard = [&](Color col, Rect rc) {

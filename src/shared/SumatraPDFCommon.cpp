@@ -3763,16 +3763,21 @@ static RegenerateThumbnailsData* NewRegenerateThumbnailsData(ThumbnailsToMake wh
     } else {
         FileHistoryGetRecentlyOpenedOrder(all);
     }
+    // The open tab makes its own thumbnail. Match history paths in memory:
+    // FindMainWindowByFile resolves file identities and can block on a share.
+    StrVec openPaths;
+    if (which == ThumbnailsToMake::Missing && gSettings->showStartPage) {
+        for (MainWindow* win : gWindows) {
+            for (WindowTab* tab : win->Tabs()) {
+                openPaths.AppendNonEmpty(tab->filePath);
+            }
+        }
+    }
     auto* data = new RegenerateThumbnailsData();
     data->which = which;
     for (FileState* fs : all) {
-        if (len(fs->filePath) == 0) {
-            continue;
-        }
-        // an open document's load makes its own thumbnail (CreateThumbnailForFile)
-        bool openElsewhere = which == ThumbnailsToMake::Missing && gSettings->showStartPage &&
-                             FindMainWindowByFile(fs->filePath, false) != nullptr;
-        if (openElsewhere) {
+        int openIdx = OS_WIN ? openPaths.FindI(fs->filePath) : openPaths.Find(fs->filePath);
+        if (len(fs->filePath) == 0 || openIdx >= 0) {
             continue;
         }
         VecAppend(data->files, NewThumbnailData(fs));

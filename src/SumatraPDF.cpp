@@ -2334,6 +2334,7 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
     if (args->noPlaceWindow) {
         shouldPlace = false;
     }
+    bool firstShow = shouldPlace && args->showWin && !HwndIsVisible(win->hwndFrame);
     if (shouldPlace) {
         bool fixedWindowPos = gCli && !gCli->windowPos.IsEmpty();
         if (!fixedWindowPos && args->isNewWindow && fs && !fs->windowPos.IsEmpty() && showType == SW_NORMAL) {
@@ -2484,6 +2485,8 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
     // This should only happen after everything else is ready
     if ((args->isNewWindow || args->placeWindow) && args->showWin && showAsFullScreen) {
         EnterFullScreen(win);
+    } else if (firstShow) {
+        win->RedrawAllIncludingNonClient();
     } else {
         win->RedrawAll(false);
     }
@@ -3110,6 +3113,7 @@ static MainWindow* CreateMainWindow() {
 }
 
 void ShowMainWindow(MainWindow* win, int windowState) {
+    bool firstShow = !HwndIsVisible(win->hwndFrame);
     // fullscreen enters from the normal window: exiting fullscreen returns to
     // the state it was entered from, which a saved session doesn't record
     if (WIN_STATE_MAXIMIZED == windowState) {
@@ -3156,7 +3160,9 @@ void ShowMainWindow(MainWindow* win, int windowState) {
         HwndToForeground(win->hwndFrame);
     }
 
-    if (win->tabsInTitlebar && !win->IsFullScreen()) {
+    if (firstShow) {
+        win->RedrawAllIncludingNonClient();
+    } else if (win->tabsInTitlebar && !win->IsFullScreen()) {
         RECT r = ToRECT(win->captionRect);
         HwndInvalidateRect(win->hwndFrame, win->captionRect, true);
         RedrawWindow(win->hwndFrame, &r, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME);
@@ -7579,10 +7585,10 @@ static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     bool isSplitterDrag = sidebarDx != -1;
     // dragging the splitter between the sidebar panels is just as live
     bool isLiveDrag = isSplitterDrag || win->uiState.panelsDrag;
-    // Fullscreen changes both the canvas origin and size while frame redraw is
-    // disabled. Preserving its old screen bits copies the normal-window tabs,
-    // toolbar, and document into the fullscreen surface until a later paint.
-    bool discardCanvasBits = win->suppressFrameRedraw || (isSplitterDrag && IsBrowserDocController(win->ctrl));
+    // At startup the restored-size canvas hasn't painted yet. During a fullscreen
+    // transition its old pixels belong to the previous frame layout.
+    bool discardCanvasBits =
+        gIsStartup || win->suppressFrameRedraw || (isSplitterDrag && IsBrowserDocController(win->ctrl));
     bool suppressIntermediateRedraws =
         !isLiveDrag && !isFrameResize && !win->suppressFrameRedraw && HwndIsVisible(win->hwndFrame);
     if (suppressIntermediateRedraws) {
@@ -13928,7 +13934,9 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                 r->top = top;
             }
             *callDef = false;
-            return 0;
+            // Returning zero preserves the old client pixels in the upper left.
+            // The restored-size frame has no valid pixels during the first maximize.
+            return wp == TRUE && gIsStartup ? WVR_REDRAW : 0;
         }
 
         case WM_NCHITTEST: {
