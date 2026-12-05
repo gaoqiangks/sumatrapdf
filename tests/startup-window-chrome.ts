@@ -6,10 +6,12 @@ import { assemblePdf, EXE, runStandalone, SLOW_BUILD_FACTOR, USE_NG, writeAppdat
 import { findCanvas, FRAME_CLASS, killAndWait } from "./win-automation.ts";
 import {
   captureWindowDCRegionPixels,
+  clientToScreen,
   findChildWindow,
   findTopWindow,
   getWindowCloaking,
   getWindowRect,
+  getWorkArea,
   isWindowVisible,
   windowAnimationsEnabled,
 } from "./winapi.ts";
@@ -105,6 +107,17 @@ export async function testit(): Promise<void> {
       await Bun.sleep(2);
     }
     const bounds = classes.map((name) => getWindowRect(findChildWindow(frame, name)));
+    // DWM animates a standard caption if the custom client starts below the
+    // outer frame. The tabs themselves belong at the top of the work area.
+    const outerTop = getWindowRect(frame).top;
+    const clientTop = clientToScreen(frame, 0, 0).y;
+    const tabsTop = bounds[1]!.top;
+    const workTop = getWorkArea().top;
+    if (clientTop !== outerTop || tabsTop !== workTop) {
+      throw new Error(
+        `Maximized startup top: frame=${outerTop}, client=${clientTop}, tabs=${tabsTop}, work area=${workTop}`,
+      );
+    }
     // WS_VISIBLE precedes the native transition. Sample ink as soon as the
     // document appears, without making the application paint via PrintWindow.
     const canvas = findCanvas(frame);

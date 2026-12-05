@@ -7532,9 +7532,22 @@ static bool SidebarFloats(MainWindow* win) {
     return win->uiState.sidebarTopVisible || win->uiState.sidebarBottomVisible;
 }
 
+// The maximized custom frame includes the invisible resize border above the work area.
+static Rect FrameLayoutRect(MainWindow* win) {
+    HWND hwnd = win->hwndFrame;
+    Rect rc = HwndClientRect(hwnd);
+    if (win->tabsInTitlebar && IsZoomed(hwnd) && !win->IsFullScreenOrPresentation()) {
+        Rect work = GetWorkAreaRect({}, hwnd);
+        int top = limitValue(HwndScreenToClient(hwnd, work.TL()).y, 0, rc.dy);
+        rc.y += top;
+        rc.dy -= top;
+    }
+    return rc;
+}
+
 static bool RelayoutFrame(MainWindow* win, bool updateToolbars, int sidebarDx) {
     DpiSetFromHwnd(win->hwndFrame);
-    Rect rc = HwndClientRect(win->hwndFrame);
+    Rect rc = FrameLayoutRect(win);
     // don't relayout while the window is minimized
     if (rc.IsEmpty()) {
         return false;
@@ -13986,9 +13999,10 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                 // system metrics can still describe the old monitor during a
                 // cross-DPI move, leaving an unpainted strip at the screen edge.
                 // The proposed rect identifies the destination monitor reliably.
-                // Client fills the full work area — do not shrink by kNonClientBand
-                // at the bottom (that left an unpainted 1px gap above the taskbar
-                // with tabs-in-titlebar; issue #5851).
+                // A non-client inset at the top makes DWM crop our custom caption
+                // during the opening animation. Keep the client at the outer top
+                // and lay out the controls at the visible top in FrameLayoutRect.
+                LONG top = r->top;
                 HMONITOR monitor = MonitorFromRect(r, MONITOR_DEFAULTTONEAREST);
                 MONITORINFO mi{};
                 mi.cbSize = sizeof(mi);
@@ -13998,10 +14012,10 @@ static LRESULT CustomCaptionFrameProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                     int frameX = GetSystemMetrics(SM_CXFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
                     int frameY = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
                     r->left += frameX;
-                    r->top += frameY;
                     r->right -= frameX;
                     r->bottom -= frameY;
                 }
+                r->top = top;
             } else if (!isFullScreen) {
                 // Keep the native resize borders. The top stays free of non-client area,
                 // for which Windows 10 draws a whole native caption above ours (#6608).
@@ -14410,15 +14424,15 @@ static void UpdateCaptionOverlay(MainWindow* win, CaptionUpdate update) {
     POINT cursor;
     GetCursorPos(&cursor);
     Point pt = HwndScreenToClient(win->hwndFrame, Point(cursor.x, cursor.y));
-    Rect rc = HwndClientRect(win->hwndFrame);
-    int revealDy = DpiScale(kCaptionRevealDy);
-    int hoverDy = win->captionOverlayShown ? win->captionRect.y + win->captionRect.dy : revealDy;
+    Rect rc = FrameLayoutRect(win);
+    int revealBottom = rc.y + DpiScale(kCaptionRevealDy);
+    int hoverBottom = win->captionOverlayShown ? win->captionRect.y + win->captionRect.dy : revealBottom;
     GUITHREADINFO gui{sizeof(gui)};
     GetGUIThreadInfo(GetCurrentThreadId(), &gui);
     bool menuUp = gui.hwndActive == win->hwndFrame && (gui.flags & GUI_INMENUMODE) != 0;
     // GA_ROOTOWNER: owned popups over the frame (the overlay scrollbar) count
     bool overFrame = GetAncestor(WindowFromPoint(cursor), GA_ROOTOWNER) == win->hwndFrame;
-    bool shown = overlay && ((overFrame && pt.x >= 0 && pt.x < rc.dx && pt.y >= 0 && pt.y < hoverDy) || menuUp ||
+    bool shown = overlay && ((overFrame && pt.x >= 0 && pt.x < rc.dx && pt.y >= rc.y && pt.y < hoverBottom) || menuUp ||
                              GetCapture() == win->hwndFrame);
     if (update == CaptionUpdate::Mouse && shown == win->captionOverlayShown) {
         return;
@@ -14427,10 +14441,10 @@ static void UpdateCaptionOverlay(MainWindow* win, CaptionUpdate update) {
     if (shown) {
         // Lay out the caption independently so revealing it never resizes the document.
         SetVis(win->captionLayout, true);
-        win->captionRect = {0, 0, rc.dx, 1};
+        win->captionRect = {0, rc.y, rc.dx, 1};
         RelayoutCaption(win);
         SetVis(win->captionLayout, false);
-        SetWindowPos(win->hwndCaptionOverlay, HWND_TOP, 0, 0, rc.dx, win->captionRect.dy,
+        SetWindowPos(win->hwndCaptionOverlay, HWND_TOP, 0, 0, rc.dx, win->captionRect.y + win->captionRect.dy,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW);
         if (win->tabsCtrl && win->tabsVisible) {
             SetWindowPos(win->tabsCtrl->hwnd, HWND_TOP, 0, 0, 0, 0,
