@@ -51,6 +51,19 @@ constexpr const char* kReportScrollJs = R"JS((function(){
   setTimeout(post, 50);
 })();)JS";
 
+// Navigation completion includes generated Markdown's synchronous math pass.
+static constexpr const char* kFirstPaintJs = R"JS((function () {
+  const report = () => window.chrome.webview.postMessage(
+    JSON.stringify({__sumatraNotify:1, method:"firstPaint", params:"[%d]"}));
+  const requestPaint = () => requestAnimationFrame(() => requestAnimationFrame(report));
+  document.body?.getBoundingClientRect();
+  if (document.fonts) {
+    document.fonts.ready.then(requestPaint, requestPaint);
+  } else {
+    requestPaint();
+  }
+})();)JS";
+
 // How kFindInPageJs reports to the host: through the JS bridge.
 constexpr const char* kFindNotifyJs = R"JS(window.__sumatraFindNotify = function() {
   window.__sumatra__.notify.apply(window.__sumatra__, arguments);
@@ -109,6 +122,12 @@ void BrowserWebviewWnd::OnJsNotifyCb(void* ctx, Str method, Str paramsJson) {
         logf("BrowserOnJsNotify: bad params for '%s': %s\n", method, paramsJson);
         return;
     }
+    if (str::Eq(method, StrL("firstPaint"))) {
+        if (self->firstPaint == BrowserDocView::PaintState::Requested && st.Int(0) == self->navigationGeneration) {
+            self->firstPaint = BrowserDocView::PaintState::Ready;
+        }
+        return;
+    }
     if (str::Eq(method, StrL("scroll"))) {
         int x = std::max(0, st.Int(0));
         int y = std::max(0, st.Int(1));
@@ -157,6 +176,8 @@ bool BrowserDocView::NavigationStarting(void* ctx, Str url, bool newWindow) {
     // y while the new document (or hash) is still applying
     if (allow && !newWindow) {
         view->webviewScrollPos = Point(-1, -1);
+        view->firstPaint = PaintState::Loading;
+        view->navigationGeneration++;
     }
     return allow;
 }
@@ -178,6 +199,8 @@ void BrowserDocView::NavigationCompleted(void* ctx, Str url, bool success) {
         view->wv->Eval(Str(kReportScrollJs));
     }
     view->docLoaded = true;
+    view->firstPaint = PaintState::Loaded;
+    view->RequestFirstPaint();
     if (view->printPending) {
         view->printPending = false;
         view->PrintCurrentPage(true);
@@ -229,6 +252,34 @@ bool BrowserDocView::IsVisible() const {
     return visible;
 }
 
+BrowserFirstPaint BrowserDocView::PrepareFirstPaint() {
+    if (backend != Backend::WebView2 || !wv || wv->initFailed) {
+        return BrowserFirstPaint::Unavailable;
+    }
+    if (firstPaint == PaintState::Ready) {
+        wv->showWithHiddenParent = false;
+        return BrowserFirstPaint::Ready;
+    }
+
+    if (!wv->showWithHiddenParent) {
+        // Let the unopened frame's WebView2 child produce a back buffer.
+        wv->showWithHiddenParent = true;
+        if (wv->hwnd) {
+            ::ShowWindow(wv->hwnd, SW_SHOWNA);
+            wv->UpdateWebviewSize();
+        }
+        RequestFirstPaint();
+    }
+    return BrowserFirstPaint::Pending;
+}
+
+void BrowserDocView::RequestFirstPaint() {
+    if (wv && wv->showWithHiddenParent && firstPaint == PaintState::Loaded) {
+        firstPaint = PaintState::Requested;
+        wv->Eval(fmt(kFirstPaintJs, navigationGeneration));
+    }
+}
+
 void BrowserDocView::RefreshControllerSurface() {
     if (visible && backend == Backend::WebView2 && wv) {
         wv->RefreshControllerSurface();
@@ -267,6 +318,10 @@ void BrowserDocView::SetVisible(bool show) {
         return;
     }
     if (backend == Backend::WebView2 && wv) {
+        wv->showWithHiddenParent = false;
+        if (firstPaint == PaintState::Requested) {
+            firstPaint = PaintState::Loaded;
+        }
         wv->SetControllerVisible(false);
         if (wv->hwnd) {
             ::ShowWindow(wv->hwnd, SW_HIDE);
@@ -746,6 +801,10 @@ void BrowserViewSetVisible(BrowserView* bv, bool visible) {
     if (bv) {
         bv->view->SetVisible(visible);
     }
+}
+
+BrowserFirstPaint BrowserViewPrepareFirstPaint(BrowserView* bv) {
+    return bv ? bv->view->PrepareFirstPaint() : BrowserFirstPaint::Unavailable;
 }
 
 void BrowserViewRefreshSurface(BrowserView* bv) {

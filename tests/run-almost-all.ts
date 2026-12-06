@@ -111,6 +111,7 @@ import { testit as issue6429 } from "./issue-6429.ts";
 import { testit as issue6431 } from "./issue-6431.ts";
 import { testit as issue6433 } from "./issue-6433.ts";
 import { testit as issue6614 } from "./issue-6614.ts";
+import { testit as markdownStartupFirstFrame } from "./markdown-startup-first-frame.ts";
 import { testit as redactActualText } from "./redact-actualtext.ts";
 import { testit as txtEncoding } from "./txt-encoding.ts";
 import { testit as htmlTocTargets } from "./html-toc-targets.ts";
@@ -801,6 +802,7 @@ export const tests: NamedTest[] = orderForReuse([
   ["issue-6429", issue6429],
   ["issue-6433", issue6433],
   ["issue-6614", issue6614],
+  ["markdown-startup-first-frame", markdownStartupFirstFrame],
   ["redact-actualtext", redactActualText],
   ["txt-encoding", txtEncoding],
   ["html-toc-targets", htmlTocTargets],

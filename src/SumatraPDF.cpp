@@ -1978,6 +1978,74 @@ static void SetTabLoadError(WindowTab* tab, Str path);
 
 static void MaybeShowTemporaryFileNotification(MainWindow* win, WindowTab* tab);
 
+constexpr UINT_PTR kFirstMarkdownPaintTimer = 0x5eb2;
+constexpr UINT kFirstMarkdownPaintPollMs = 16;
+// Keep the UI reachable if a WebView2 process can't deliver a frame.
+constexpr ULONGLONG kFirstMarkdownPaintTimeoutMs = 10000;
+
+enum class FirstFrameContent {
+    Canvas,
+    Markdown
+};
+
+static void RevealFirstFrame(MainWindow* win, FirstFrameContent content) {
+    using State = MainWindow::FirstShow;
+    if (!IsMainWindowValid(win)) {
+        return;
+    }
+    HWND frame = win->hwndFrame;
+    if (win->firstMarkdownPaintDeadline) {
+        KillTimer(frame, kFirstMarkdownPaintTimer);
+        win->firstMarkdownPaintDeadline = 0;
+    }
+    State state = win->firstShow;
+    win->firstShow = State::Idle;
+    if (state == State::Cloaked) {
+        GdiFlush();
+        BOOL cloak = FALSE;
+        DwmSetWindowAttribute(frame, DWMWA_CLOAK, &cloak, sizeof(cloak));
+        return;
+    }
+    if (state != State::Requested || !IsMainWindowValidAndNotClosing(win)) {
+        return;
+    }
+
+    HWND canvas = win->hwndCanvas;
+    // Hiding a prepared WebView2 surface invalidates its first composed frame.
+    bool hideCanvas = content == FirstFrameContent::Canvas && (GetWindowLongW(canvas, GWL_STYLE) & WS_VISIBLE);
+    if (hideCanvas) {
+        ShowWindow(canvas, SW_HIDE);
+    }
+    UINT flags = SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOREDRAW;
+    if (!SetWindowPos(frame, nullptr, 0, 0, 0, 0, flags)) {
+        ShowWindow(frame, SW_SHOW);
+    }
+    win->RedrawAllIncludingNonClient();
+    GdiFlush();
+    if (hideCanvas) {
+        ShowWindow(canvas, SW_SHOWNA);
+    }
+    RelayoutFrame(win);
+    RefreshTocTreeIfNeeded(win);
+    win->RedrawAllIncludingNonClient();
+}
+
+static BrowserFirstPaint PrepareMarkdownFrame(MainWindow* win) {
+    auto* md = win->AsMarkdown();
+    return md && !md->isHtml ? BrowserViewPrepareFirstPaint(md->docView) : BrowserFirstPaint::Unavailable;
+}
+
+static void PollFirstMarkdownFrame(MainWindow* win) {
+    // The active tab can change before the first window is shown, e.g. when
+    // opening several command-line files. Wait for the currently selected view.
+    BrowserFirstPaint paint = PrepareMarkdownFrame(win);
+    if (paint == BrowserFirstPaint::Ready) {
+        RevealFirstFrame(win, FirstFrameContent::Markdown);
+    } else if (paint == BrowserFirstPaint::Unavailable || GetTickCount64() >= win->firstMarkdownPaintDeadline) {
+        RevealFirstFrame(win, FirstFrameContent::Canvas);
+    }
+}
+
 // Size a new window while it is hidden. Its first public show lets DWM animate
 // the completed layout, including the toolbar and the tabs in the title bar.
 struct FirstFrameShow {
@@ -2009,41 +2077,24 @@ struct FirstFrameShow {
     }
 
     ~FirstFrameShow() {
-        using State = MainWindow::FirstShow;
         if (!IsMainWindowValid(win)) {
             return;
         }
-        HWND frame = win->hwndFrame;
-        State state = win->firstShow;
-        win->firstShow = State::Idle;
-        if (state == State::Cloaked) {
-            GdiFlush();
-            BOOL cloak = FALSE;
-            DwmSetWindowAttribute(frame, DWMWA_CLOAK, &cloak, sizeof(cloak));
-            return;
+        using State = MainWindow::FirstShow;
+        if (IsMainWindowValidAndNotClosing(win) &&
+            (win->firstShow == State::Requested || win->firstShow == State::Cloaked)) {
+            BrowserFirstPaint paint = PrepareMarkdownFrame(win);
+            if (paint == BrowserFirstPaint::Ready) {
+                RevealFirstFrame(win, FirstFrameContent::Markdown);
+                return;
+            }
+            if (paint == BrowserFirstPaint::Pending &&
+                SetTimer(win->hwndFrame, kFirstMarkdownPaintTimer, kFirstMarkdownPaintPollMs, nullptr)) {
+                win->firstMarkdownPaintDeadline = GetTickCount64() + kFirstMarkdownPaintTimeoutMs;
+                return;
+            }
         }
-        if (state != State::Requested || !IsMainWindowValidAndNotClosing(win)) {
-            return;
-        }
-        // Tiles can already be in the canvas backing store. Expose the canvas
-        // only after the toolbar and tab strip have their own backing pixels.
-        HWND canvas = win->hwndCanvas;
-        bool showCanvas = (GetWindowLongW(canvas, GWL_STYLE) & WS_VISIBLE) != 0;
-        if (showCanvas) {
-            ShowWindow(canvas, SW_HIDE);
-        }
-        UINT flags = SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOREDRAW;
-        if (!SetWindowPos(frame, nullptr, 0, 0, 0, 0, flags)) {
-            ShowWindow(frame, SW_SHOW);
-        }
-        win->RedrawAllIncludingNonClient();
-        GdiFlush();
-        if (showCanvas) {
-            ShowWindow(canvas, SW_SHOWNA);
-        }
-        RelayoutFrame(win);
-        RefreshTocTreeIfNeeded(win);
-        win->RedrawAllIncludingNonClient();
+        RevealFirstFrame(win, FirstFrameContent::Canvas);
     }
 };
 
@@ -15253,6 +15304,12 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             return OnCopyData(hwnd, wp, lp);
 
         case WM_TIMER:
+            if (win && wp == kFirstMarkdownPaintTimer) {
+                if (win->firstMarkdownPaintDeadline) {
+                    PollFirstMarkdownFrame(win);
+                }
+                return 0;
+            }
             if (win && win->stressTest) {
                 OnStressTestTimer(win, (int)wp);
             }

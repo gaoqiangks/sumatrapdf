@@ -1,6 +1,7 @@
 /* Copyright 2024 the SumatraPDF project authors (see AUTHORS file).
    License: Simplified BSD (see COPYING.BSD) */
 
+struct BrowserView;
 struct BrowserViewCallback;
 struct WebViewResourceResult;
 struct BrowserWebviewWnd;
@@ -13,6 +14,13 @@ enum class HtmlBackend {
 };
 
 void SetHtmlBackend(HtmlBackend);
+
+enum class BrowserFirstPaint {
+    Unavailable,
+    Pending,
+    Ready
+};
+BrowserFirstPaint BrowserViewPrepareFirstPaint(BrowserView*);
 
 // Hosts a document's HTML content (CHM, markdown) in an embedded browser:
 // WebView2 when available, otherwise IE.
@@ -33,6 +41,7 @@ class BrowserDocView {
     void SetVisible(bool show);
     bool IsVisible() const;
     void RefreshControllerSurface();
+    BrowserFirstPaint PrepareFirstPaint();
 
     void NavigateToDataUrl(Str url);
     void GoBack();
@@ -82,11 +91,15 @@ class BrowserDocView {
 
     bool CreateWebView2();
     void EvalScroll(Str js);
+    void RequestFirstPaint();
     void SubclassParent();
     void UnsubclassParent();
     bool visible = false;
     bool forwardingWheel = false;
     bool docLoaded = false;
+    enum class PaintState { Loading, Loaded, Requested, Ready };
+    PaintState firstPaint = PaintState::Loading;
+    int navigationGeneration = 0;
     bool printPending = false;
     static LRESULT CALLBACK ParentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR subclassId,
                                           DWORD_PTR data);

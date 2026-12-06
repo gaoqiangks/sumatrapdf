@@ -587,6 +587,7 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
         Cloaked
     };
     FirstShow firstShow = FirstShow::Idle;
+    ULONGLONG firstMarkdownPaintDeadline = 0;
     bool suppressFrameRedraw = false;
     // whether BeginFrameRedrawSuppression sent WM_SETREDRAW FALSE (it doesn't
     // for a hidden frame: WM_SETREDRAW TRUE would show the window)

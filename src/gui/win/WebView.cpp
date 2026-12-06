@@ -1312,7 +1312,7 @@ void WebviewWnd::OnControllerReady(ICoreWebView2Controller* controller) {
 
     // honor desiredVisible (SetControllerVisible) so BrowserDocView can create
     // hidden during a tab probe without the async ready callback showing it
-    bool wantVisible = desiredVisible && ShouldWebviewBeVisible(hwnd);
+    bool wantVisible = desiredVisible && (showWithHiddenParent || ShouldWebviewBeVisible(hwnd));
     if (wantVisible) {
         ::ShowWindow(hwnd, SW_SHOW);
     } else {

@@ -305,7 +305,9 @@ pre.mermaid { background: transparent; text-align: center; overflow: visible;
   --pele-surface: var(--code-bg); --pele-surface-alt: var(--border); --pele-border: var(--border);
   --pele-accent: var(--link); }
 pre.mermaid svg { max-width: 100%%; height: auto; }
-.math-display { display: block; overflow-x: auto; margin: 1em 0; }
+.math-display { display: block; overflow: auto hidden; scrollbar-width: none; margin: .55em 0;
+  padding: .45em .25em; }
+.math-display::-webkit-scrollbar { display: none; }
 .math-display > .katex-display { margin: 0; }
 pre[data-lang]::before { content: attr(data-lang); display: block; margin-bottom: 8px; color: var(--muted);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
