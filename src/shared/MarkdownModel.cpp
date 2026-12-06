@@ -532,11 +532,10 @@ static bool IsPageScriptUrl(Str url, Str name) {
 }
 
 // scripts the page MarkdownToHtmlPage makes loads: pele for ```mermaid
-// fences, microlighter and code-run.js for code blocks, temml and math-run.js
-// for math
+// fences, microlighter and code-run.js for code blocks, KaTeX and math-run.js for math
 static Str PageScriptData(Str url) {
-    Str embedded[] = {StrL(SUMATRA_MARKDOWN_PELE), StrL(SUMATRA_MARKDOWN_HIGHLIGHT), StrL(SUMATRA_MARKDOWN_TEMML),
-                      StrL(SUMATRA_MARKDOWN_TEMML_CSS)};
+    Str embedded[] = {StrL(SUMATRA_MARKDOWN_PELE), StrL(SUMATRA_MARKDOWN_HIGHLIGHT), StrL(SUMATRA_MARKDOWN_KATEX),
+                      StrL(SUMATRA_MARKDOWN_KATEX_CSS)};
     for (Str name : embedded) {
         if (!IsPageScriptUrl(url, name)) {
             continue;

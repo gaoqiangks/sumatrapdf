@@ -13,7 +13,7 @@ REM
 REM Staged (in-archive names are relative to the staging dir):
 REM   translations.txt        (local overlay, downloaded cache, or bundled snapshot)
 REM   ext\markdown-it.min.js, ext\pele.min.js, ext\microlighter.min.js,
-REM   ext\temml.min.js, ext\temml.css
+REM   ext\katex.min.js, ext\katex.css
 REM   fonts\*                 mupdf's built-in fonts, picked from
 REM                           ext\mupdf\resources\fonts (see :fonts below).
 REM                           Skipped when SUMATRA_NO_EMBED_FONTS=1; the app
@@ -91,8 +91,10 @@ if exist "%WORK%\scripts.js" (
 copy /y "%ROOT%\ext\markdown-it.min.js" "%STAGING%\markdown-it.min.js" >nul || exit /b 1
 copy /y "%ROOT%\ext\pele.min.js" "%STAGING%\pele.min.js" >nul || exit /b 1
 copy /y "%ROOT%\ext\microlighter.min.js" "%STAGING%\microlighter.min.js" >nul || exit /b 1
-copy /y "%ROOT%\ext\temml.min.js" "%STAGING%\temml.min.js" >nul || exit /b 1
-copy /y "%ROOT%\ext\temml.css" "%STAGING%\temml.css" >nul || exit /b 1
+if exist "%STAGING%\temml.min.js" del /q "%STAGING%\temml.min.js"
+if exist "%STAGING%\temml.css" del /q "%STAGING%\temml.css"
+copy /y "%ROOT%\ext\katex.min.js" "%STAGING%\katex.min.js" >nul || exit /b 1
+copy /y "%ROOT%\ext\katex.css" "%STAGING%\katex.css" >nul || exit /b 1
 
 REM base 14 (URW), needed by most PDFs, and Charis SIL, every EPUB's font.
 REM Not packed, downloaded on first use: the CJK fallback (Droid), the Noto

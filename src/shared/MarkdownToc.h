@@ -6,8 +6,8 @@
 #define SUMATRA_MARKDOWN_MERMAID "mermaid-run.js"
 #define SUMATRA_MARKDOWN_HIGHLIGHT "microlighter.min.js"
 #define SUMATRA_MARKDOWN_CODE "code-run.js"
-#define SUMATRA_MARKDOWN_TEMML "temml.min.js"
-#define SUMATRA_MARKDOWN_TEMML_CSS "temml.css"
+#define SUMATRA_MARKDOWN_KATEX "katex.min.js"
+#define SUMATRA_MARKDOWN_KATEX_CSS "katex.css"
 #define SUMATRA_MARKDOWN_MATH "math-run.js"
 
 struct MarkdownHeadingItem {

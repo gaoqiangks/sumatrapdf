@@ -1,5 +1,7 @@
 #include "texmath.h"
 
+#include <string.h>
+
 #include <houdini.h>
 #include <parser.h>
 #include <render.h>
@@ -93,6 +95,67 @@ static int scan_math(const unsigned char *s, int len, int pos, int *tex_start,
   return -1;
 }
 
+/* The backslash pairs supported by md-reader must be parsed before CommonMark
+ * treats them as escapes. Also accept KaTeX's standalone display environments.
+ * Pass the environment's \begin and \end to KaTeX so alignment and tags work. */
+static int scan_latex(const unsigned char *s, int len, int pos, int *tex_start,
+                      int *tex_len, int *display) {
+  static const struct {
+    const char *open;
+    const char *close;
+  } environments[] = {
+#define ENV(name) {"\\begin{" name "}", "\\end{" name "}"}
+    ENV("equation"), ENV("equation*"), ENV("align"), ENV("align*"),
+    ENV("alignat"), ENV("alignat*"), ENV("gather"), ENV("gather*"),
+    ENV("CD"),
+#undef ENV
+  };
+  const char *close = NULL;
+  int start = pos + 2;
+  int keep_delimiters = 0;
+  if (pos + 1 >= len)
+    return -1;
+
+  switch (s[pos + 1]) {
+  case '(':
+    close = "\\)";
+    *display = 0;
+    break;
+  case '[':
+    close = "\\]";
+    *display = 1;
+    break;
+  case 'b':
+    for (size_t i = 0; i < sizeof(environments) / sizeof(environments[0]); i++) {
+      int n = (int)strlen(environments[i].open);
+      if (n <= len - pos && memcmp(s + pos, environments[i].open, n) == 0) {
+        start = pos + n;
+        close = environments[i].close;
+        break;
+      }
+    }
+    *display = keep_delimiters = 1;
+    break;
+  }
+  if (!close)
+    return -1;
+
+  int close_len = (int)strlen(close);
+  for (int i = start; i <= len - close_len; i++) {
+    if (s[i] != '\\')
+      continue;
+    if (memcmp(s + i, close, close_len) == 0) {
+      if (!has_non_space(s, start, i))
+        return -1;
+      *tex_start = keep_delimiters ? pos : start;
+      *tex_len = (keep_delimiters ? i + close_len : i) - *tex_start;
+      return i + close_len;
+    }
+    i++;
+  }
+  return -1;
+}
+
 static cmark_node *match(cmark_syntax_extension *self, cmark_parser *parser,
                          cmark_node *parent, unsigned char character,
                          cmark_inline_parser *inline_parser) {
@@ -102,12 +165,15 @@ static cmark_node *match(cmark_syntax_extension *self, cmark_parser *parser,
 
   (void)parent;
 
-  if (character != '$')
+  if (character != '$' && character != '\\')
     return NULL;
 
   chunk = cmark_inline_parser_get_chunk(inline_parser);
   pos = cmark_inline_parser_get_offset(inline_parser);
-  end = scan_math(chunk->data, chunk->len, pos, &tex_start, &tex_len, &display);
+  if (character == '$')
+    end = scan_math(chunk->data, chunk->len, pos, &tex_start, &tex_len, &display);
+  else
+    end = scan_latex(chunk->data, chunk->len, pos, &tex_start, &tex_len, &display);
   if (end < 0)
     return NULL;
 

@@ -94,7 +94,7 @@ static cmark_parser* CreateMarkdownParser(Str data) {
     // makes don't match the "#anchor" links such documents carry.
     // AddHeadingAnchors() emits them instead (#5883).
     // "highlight" is ==marked== (Obsidian), not a GFM extension.
-    // "math" is $TeX$ and $$TeX$$, as GitHub writes it (#6614).
+    // "math" recognizes GitHub, md-reader and LaTeX delimiters.
     const char* exts[] = {"table", "strikethrough", "autolink", "tagfilter", "tasklist", "highlight", "math"};
     for (const char* ext : exts) {
         cmark_syntax_extension* syntax = cmark_find_syntax_extension(ext);
@@ -106,7 +106,6 @@ static cmark_parser* CreateMarkdownParser(Str data) {
     cmark_parser_feed(parser, data.s, (size_t)len(data));
     return parser;
 }
-
 
 // Share GitHub-style slugs between TOC links and heading anchors.
 // The same function makes the ids of headings in mupdf's Markdown view
@@ -307,6 +306,7 @@ pre.mermaid { background: transparent; text-align: center; overflow: visible;
   --pele-accent: var(--link); }
 pre.mermaid svg { max-width: 100%%; height: auto; }
 .math-display { display: block; overflow-x: auto; margin: 1em 0; }
+.math-display > .katex-display { margin: 0; }
 pre[data-lang]::before { content: attr(data-lang); display: block; margin-bottom: 8px; color: var(--muted);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
 .code-block { position: relative; }
@@ -419,7 +419,7 @@ static CodeBlockCounts RewriteCodeBlocks(str::Builder& out, Str body) {
 // the math extension's spans (texmath.c) or a ```math fence
 static bool BodyHasMath(Str body) {
     return str::Contains(body, StrL("<span class=\"math math-")) ||
-           str::Contains(body, StrL("<pre><code class=\"language-math\">"));
+           str::ContainsI(body, StrL("<pre><code class=\"language-math\">"));
 }
 
 // pele.min.js (Pele 1.13.0, a Mermaid renderer) lives in IDR_EMBEDDED_PAK and
@@ -446,7 +446,7 @@ static const char kMarkdownCsp[] =
     "default-src 'self' data:; img-src * data:; media-src * data:; style-src 'self' 'unsafe-inline'; "
     "script-src " SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_PELE " " SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_MERMAID
     " " SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_HIGHLIGHT " " SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_CODE
-    " " SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_TEMML " " SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_MATH
+    " " SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_KATEX " " SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_MATH
     "; "
     "object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'\">";
 
@@ -454,23 +454,26 @@ Str MermaidRunJs() {
     return Str(kMermaidRunJs, (int)(sizeof(kMermaidRunJs) - 1));
 }
 
-// temml.min.js and temml.css (Temml 0.14.0, TeX to MathML; ext/, in
-// IDR_EMBEDDED_PAK) and math-run.js (kMathRunJs), from the markdown virtual
-// host. The browser view draws the MathML with the system math font (#6614).
+// Bundle md-reader's KaTeX renderer and its fonts in IDR_EMBEDDED_PAK.
+// The Markdown host serves them only when a page contains math.
 static const char kMathStylesheet[] =
-    "<link rel=\"stylesheet\" href=\"" SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_TEMML_CSS "\">";
-static const char kMathScripts[] = "<script src=\"" SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_TEMML
+    "<link rel=\"stylesheet\" href=\"" SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_KATEX_CSS "\">";
+static const char kMathScripts[] = "<script src=\"" SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_KATEX
                                    "\"></script>\n"
                                    "<script src=\"" SUMATRA_MARKDOWN_HOST SUMATRA_MARKDOWN_MATH "\"></script>\n";
 
-// Bad TeX shows as Temml's error message in place of the formula.
+// Keep an unreadable expression visible as TeX if typesetting fails.
 static const char kMathRunJs[] = R"JS(
 (function () {
-  if (typeof temml === "undefined" || !temml.render) return;
+  if (typeof katex === "undefined" || !katex.render) return;
   document.querySelectorAll(".math-inline, .math-display").forEach(function (el) {
     var tex = el.textContent;
     try {
-      temml.render(tex, el, { displayMode: el.classList.contains("math-display"), throwOnError: false });
+      katex.render(tex, el, {
+        displayMode: el.classList.contains("math-display"),
+        throwOnError: false,
+        trust: false
+      });
     } catch (e) {
       el.textContent = tex;
     }
@@ -1229,6 +1232,24 @@ bool MarkdownToc_UnitTestMath() {
         {StrL("Empty $$ $$ and $``$\n"), StrL("<p>Empty $$ $$ and $``$</p>\n")},
         {StrL("`$x$` code\n"), StrL("<p><code>$x$</code> code</p>\n")},
         {StrL("Unclosed $x\n"), StrL("<p>Unclosed $x</p>\n")},
+        {StrL("With \\(f(x) + \\frac{1}{2}\\) in text.\n"),
+         StrL("<p>With <span class=\"math math-inline\">f(x) + \\frac{1}{2}</span> in text.</p>\n")},
+        {StrL("Inline \\( a_b \\) after an escape.\n"),
+         StrL("<p>Inline <span class=\"math math-inline\"> a_b </span> after an escape.</p>\n")},
+        {StrL("\\[\na &= b \\\\[2pt]\nc &< d\n\\]\n"),
+         StrL("<p><span class=\"math math-display\">\na &amp;= b \\\\[2pt]\nc &amp;&lt; d\n</span></p>\n")},
+        {StrL("\\begin{equation}\n\\begin{aligned}\nx &= 1 \\\\\ny &= 2\n\\end{aligned}\n\\end{equation}\n"),
+         StrL("<p><span class=\"math math-display\">\\begin{equation}\n\\begin{aligned}\nx &amp;= 1 \\\\\ny &amp;= 2\n"
+              "\\end{aligned}\n\\end{equation}</span></p>\n")},
+        {StrL("\\begin{align*}a&=b\\end{align*}\n"),
+         StrL("<p><span class=\"math math-display\">\\begin{align*}a&amp;=b\\end{align*}</span></p>\n")},
+        {StrL("> Use \\(x_1\\) here.\n"),
+         StrL("<blockquote>\n<p>Use <span class=\"math math-inline\">x_1</span> here.</p>\n</blockquote>\n")},
+        {StrL("\\\\(x\\\\) stays literal.\n"), StrL("<p>\\(x\\) stays literal.</p>\n")},
+        {StrL("Code `\\(x_1\\)` and escaped \\[ bracket.\n"),
+         StrL("<p>Code <code>\\(x_1\\)</code> and escaped [ bracket.</p>\n")},
+        {StrL("Empty \\( \\) and unmatched \\begin{equation}\n"),
+         StrL("<p>Empty ( ) and unmatched \\begin{equation}</p>\n")},
     };
     for (auto& c : cases) {
         char* body = MarkdownToHtmlBody(c.md, CMARK_OPT_UNSAFE);
@@ -1245,7 +1266,7 @@ bool MarkdownToc_UnitTestMath() {
         }
     }
 
-    // ```math is display math; the page loads temml only when there is math
+    // ```math is display math; the page loads KaTeX only when there is math
     char* body = MarkdownToHtmlBody(StrL("```math\nx < \\frac{1}{2}\n```\n"));
     if (!body) {
         return false;
@@ -1280,7 +1301,7 @@ bool MarkdownToc_UnitTestMath() {
         fprintf(stderr, "math heading: %s\n", body);
     }
     cmark_get_default_mem_allocator()->free(body);
-    return ok && headOk && str::Contains(MathRunJs(), StrL("temml.render"));
+    return ok && headOk && str::Contains(MathRunJs(), StrL("katex.render"));
 }
 
 struct ConcurrentParseCtx {

@@ -1,5 +1,5 @@
-// #6614: TeX math in markdown ($...$, $$...$$, ```math) is typeset with Temml.
-// The page's resource requests show temml.min.js, temml.css and math-run.js
+// #6614: TeX math in Markdown is typeset with KaTeX.
+// The page's resource requests show katex.min.js, katex.css and math-run.js
 // loaded, which also means the CSP allowed them. A page without math loads
 // none of them. The markdown parsing is covered by MarkdownToc_UnitTestMath.
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -20,12 +20,13 @@ V_{sphere} = \\frac{4}{3}\\pi r^3
 \`\`\`
 `;
 
-const NO_MATH_MD = `# No math
+const LATEX_MD =
+  "# LaTeX delimiters\n\nMath in text \\(f(x)=x^2\\).\n\n\\[\n\\begin{aligned}\n x &= 1 \\\\\n y &= 2\n\\end{aligned}\n\\]";
+const EQUATION_MD = "# Equation environment\n\n\\begin{equation*}\n u = \\frac{1}{2}\n\\end{equation*}";
+const NO_MATH_MD =
+  "# No math\n\nCosts $5 and $10. An escaped \\$x\\$ and \\\\(x\\\\).\n\n`\\(x\\) $y$`.\n\n```tex\n\\(x\\)\n\\begin{equation}\nx\n\\end{equation}\n```";
 
-Costs $5 and $10.
-`;
-
-const MATH_URLS = ["temml.min.js", "temml.css", "math-run.js"];
+const MATH_URLS = ["katex.min.js", "katex.css", "math-run.js"];
 
 async function served(client: ControlClient): Promise<string> {
   return String((await client.request(ControlCommand.TestMarkdownServed, []))[1] ?? "");
@@ -53,24 +54,24 @@ export async function testit(): Promise<void> {
   const dir = tmpPath("issue-6614");
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
-  const mdPath = join(dir, "math.md");
-  writeFileSync(mdPath, MD);
+  for (const [name, markdown] of [
+    ["math.md", MD],
+    ["latex.md", LATEX_MD],
+    ["equation.markdown", EQUATION_MD],
+  ] as const) {
+    const path = join(dir, name);
+    writeFileSync(path, markdown);
+    await withControlledSumatra(EXE, (client) => waitServed(client, MATH_URLS), [path]);
+  }
+
   const noMathPath = join(dir, "no-math.md");
   writeFileSync(noMathPath, NO_MATH_MD);
 
   await withControlledSumatra(
     EXE,
     async (client) => {
-      await waitServed(client, MATH_URLS);
-    },
-    [mdPath],
-  );
-
-  await withControlledSumatra(
-    EXE,
-    async (client) => {
       const s = await waitServed(client, ["no-math"]);
-      // give a page that wrongly asked for temml time to request it
+      // give a page that wrongly asked for KaTeX time to request it
       await sleep(1000);
       const after = await served(client);
       const loaded = MATH_URLS.filter((n) => after.includes(n));

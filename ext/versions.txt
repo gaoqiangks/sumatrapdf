@@ -105,7 +105,7 @@ cmark-gfm       0.29.0.gfm.13
   markdown parser for mupdf (FZ_ENABLE_MD); parser-only subset, generated
   config headers copied into ext/cmark-gfm/src
   our changes: extensions/highlight.c (==marked==), extensions/texmath.c
-  ($TeX$), and the inline special-character tables are per parser
+  (GitHub and md-reader math syntax), and the inline special-character tables are per parser
   (parser.h special_chars / skip_chars), not process-wide
   extensions/autoheaderid.c: GitHub-style heading ids (cmark_gfm_heading_slug, also
   used by MarkdownHeadingSlug), on the heading, not on an <a> around it
@@ -156,10 +156,10 @@ microlighter    2.2.0      2026-09-11
   syntax highlighting of markdown code blocks (CSS Custom Highlight API)
   ext/microlighter.min.js: core + all grammars bundled by cmd/update-microlighter.ts
 
-temml           0.14.0     2026-10-08
-  https://temml.org, https://github.com/ronkok/Temml
-  TeX math in markdown ($...$, $...$, ```math) to MathML
-  ext/temml.min.js, ext/temml.css (Temml-Local.css, font inlined) by cmd/update-temml.ts
+KaTeX           0.19.1
+  https://katex.org, https://github.com/KaTeX/KaTeX
+  TeX math in Markdown. LaTeX delimiters as in https://github.com/Neilooo/md-reader
+  ext/katex.min.js and ext/katex.css (WOFF2 fonts inlined) by cmd/update-katex.ts
 
 zopfli         1.0.3+     2024-04-11
   https://github.com/google/zopfli
