@@ -31,6 +31,7 @@ struct MarkdownModel : BrowserDocController {
     bool OnBeforeNavigate(Str url, bool newWindow) override;
     void OnDocumentComplete(Str url) override;
     Str GetDataForUrl(Str url) override;
+    bool UseHostVerticalScrollbar() const override { return !isHtml; }
 
     Str fileName;
     Str baseDir;

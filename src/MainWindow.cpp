@@ -357,6 +357,9 @@ void MainWindow::UpdateCanvasSize() {
 
 Size MainWindow::GetViewPortSize() const {
     Size size = canvasRc.Size();
+    if (const auto* md = AsMarkdown(); md && !md->isHtml) {
+        return size; // the browser lays out within the canvas client area
+    }
     // can be empty transiently during RelayoutFrame / EndDeferWindowPos
 
     DWORD style = GetWindowLong(hwndCanvas, GWL_STYLE);

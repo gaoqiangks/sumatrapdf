@@ -28,6 +28,7 @@
 #include "gui/Layout.h"
 #include "gui/PlatformFont.h"
 #include "gui/win/WinGui.h"
+#include "gui/win/BrowserDocView.h"
 #include "gui/VirtCtrl.h"
 
 #include "Settings.h"
@@ -36,6 +37,7 @@
 #include "FormFields.h"
 #include "SumatraDialogs.h"
 #include "DocController.h"
+#include "MarkdownModel.h"
 #include "EngineBase.h"
 #include "EngineAll.h"
 
@@ -4809,8 +4811,62 @@ void FillCanvasThemeBackground(HWND hwndCanvas) {
     ReleaseDC(hwndCanvas, hdc);
 }
 
+static void ScrollMarkdownFromBar(MainWindow* win, BrowserView* view, WPARAM wp, SCROLLINFO si) {
+    int amount = 0;
+    switch (LOWORD(wp)) {
+        case SB_THUMBPOSITION:
+        case SB_THUMBTRACK:
+            si.fMask = SIF_TRACKPOS;
+            if (ScrollbarsUseOverlay()) {
+                OverlayScrollbarGetInfo(win->overlayScrollV, &si);
+            } else if (!GetScrollInfo(win->hwndCanvas, SB_VERT, &si)) {
+                return;
+            }
+            BrowserViewScrollToY(view, si.nTrackPos);
+            return;
+        case SB_TOP:
+            BrowserViewScrollToY(view, 0);
+            return;
+        case SB_BOTTOM:
+            BrowserViewScrollToY(view, si.nMax);
+            return;
+        case SB_LINEUP:
+        case SB_LINEDOWN:
+            amount = ScrollLineAmount(gSettings->scrollLineAmount);
+            break;
+        case SB_PAGEUP:
+        case SB_PAGEDOWN:
+            amount = (int)si.nPage;
+            break;
+        case kSbHalfPageUp:
+        case kSbHalfPageDown:
+            amount = (int)si.nPage / 2;
+            break;
+        default:
+            return;
+    }
+    bool up = LOWORD(wp) == SB_LINEUP || LOWORD(wp) == SB_PAGEUP || LOWORD(wp) == kSbHalfPageUp;
+    // A held arrow generates several steps before the browser reports its
+    // position. Apply each step to the live document offset.
+    BrowserViewEval(view, fmt("window.scrollBy(0,%d)", up ? -amount : amount));
+}
+
 static LRESULT WndProcCanvasChmUI(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case kWmBrowserScrollChanged:
+            UpdateMarkdownScrollbar(win);
+            return 0;
+
+        case WM_VSCROLL: {
+            auto* md = win->AsMarkdown();
+            SCROLLINFO si{};
+            if (md && !md->isHtml && BrowserViewGetVerticalScroll(md->docView, si)) {
+                ScrollMarkdownFromBar(win, md->docView, wp, si);
+                return 0;
+            }
+            return DefWindowProc(hwnd, msg, wp, lp);
+        }
+
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC hdc = BeginPaint(hwnd, &ps);

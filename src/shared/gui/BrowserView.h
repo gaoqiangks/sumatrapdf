@@ -45,6 +45,8 @@ struct BrowserViewCallback {
     // the JSON array of the arguments
     virtual void OnJsNotify(Str /*method*/, Str /*paramsJson*/) {}
 
+    virtual bool UseHostVerticalScrollbar() const { return false; }
+
     virtual ~BrowserViewCallback() = default;
 };
 

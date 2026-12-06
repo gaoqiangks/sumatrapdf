@@ -149,6 +149,7 @@ void UpdateDocumentColors();
 void MaybeRedrawHomePage();
 Str NextCursorPositionUnitName(MainWindow*);
 void UpdateFixedPageScrollbarsVisibility();
+bool UpdateMarkdownScrollbar(MainWindow*);
 
 // scrollbar mode values: "windows\0smart\0overlay\0hidden\0"
 constexpr int kScrollbarWindows = 0;

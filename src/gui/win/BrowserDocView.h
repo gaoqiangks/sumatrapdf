@@ -22,6 +22,10 @@ enum class BrowserFirstPaint {
 };
 BrowserFirstPaint BrowserViewPrepareFirstPaint(BrowserView*);
 
+constexpr UINT kWmBrowserScrollChanged = WM_APP + 0x422;
+bool BrowserViewGetVerticalScroll(BrowserView*, SCROLLINFO&);
+void BrowserViewScrollToY(BrowserView*, int y);
+
 // Hosts a document's HTML content (CHM, markdown) in an embedded browser:
 // WebView2 when available, otherwise IE.
 class BrowserDocView {
@@ -53,6 +57,8 @@ class BrowserDocView {
     // Scroll position is in CSS pixels of the hosted document.
     // Returns (-1, -1) if it isn't known (e.g. nothing scrolled yet).
     Point GetScrollPos() const;
+    bool GetVerticalScroll(SCROLLINFO&) const;
+    void ScrollToY(int y);
     void SetScrollPos(Point pos);
     void PrintCurrentPage(bool showUI);
     void FindInCurrentPage();
@@ -86,10 +92,13 @@ class BrowserDocView {
     // (-1, -1) means "not known yet". The IE backend reads scroll state
     // synchronously instead and doesn't use this.
     Point webviewScrollPos = Point(-1, -1);
+    int contentHeight = 0;
+    int viewportHeight = 0;
     Str virtualHost;
     WStr virtualHostW;
 
     bool CreateWebView2();
+    TempStr ScrollReportScript() const;
     void EvalScroll(Str js);
     void RequestFirstPaint();
     void SubclassParent();
@@ -97,7 +106,12 @@ class BrowserDocView {
     bool visible = false;
     bool forwardingWheel = false;
     bool docLoaded = false;
-    enum class PaintState { Loading, Loaded, Requested, Ready };
+    enum class PaintState {
+        Loading,
+        Loaded,
+        Requested,
+        Ready
+    };
     PaintState firstPaint = PaintState::Loading;
     int navigationGeneration = 0;
     bool printPending = false;

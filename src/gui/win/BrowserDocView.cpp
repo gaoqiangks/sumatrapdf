@@ -29,13 +29,17 @@ constexpr const WCHAR* kChmVirtualHostW = L"https://sumatrapdf.chm/";
 // 'scroll' event either, which left GetScrollPos() at (-1,-1). So we post
 // immediately, on scroll/hashchange/load/resize, and again shortly after.
 constexpr const char* kReportScrollJs = R"JS((function(){
+  var hostScrollbar = %d && window === window.top;
   var post = function() {
     try {
       var wv = window.chrome && window.chrome.webview;
       if (!wv) { return; }
       var x = Math.round(window.scrollX || window.pageXOffset || 0);
       var y = Math.round(window.scrollY || window.pageYOffset || 0);
-      wv.postMessage(JSON.stringify({__sumatraNotify:1,method:"scroll",params:JSON.stringify([x,y])}));
+      var args = [x, y];
+      var root = document.scrollingElement;
+      if (hostScrollbar && root) args.push(root.scrollHeight, root.clientHeight);
+      wv.postMessage(JSON.stringify({__sumatraNotify:1,method:"scroll",params:JSON.stringify(args)}));
     } catch (e) {}
   };
   window.__sumatraReportScroll = post;
@@ -45,6 +49,34 @@ constexpr const char* kReportScrollJs = R"JS((function(){
     window.addEventListener("hashchange", post);
     window.addEventListener("load", post);
     window.addEventListener("resize", post);
+    if (hostScrollbar) {
+      var install = function() {
+        var style = document.createElement("style");
+        // A custom vertical width disables Chromium's default horizontal paint too.
+        style.textContent = `
+          :root::-webkit-scrollbar { width: 0; }
+          :root::-webkit-scrollbar:horizontal { background: var(--code-bg, Canvas); }
+          :root::-webkit-scrollbar-thumb:horizontal {
+            background: var(--muted, GrayText); border: 3px solid transparent;
+            border-radius: 8px; background-clip: padding-box;
+          }
+          :root::-webkit-scrollbar-thumb:horizontal:hover { background-color: var(--fg, CanvasText); }
+          :root::-webkit-scrollbar-button:horizontal:single-button {
+            width: 15px; background: var(--muted, GrayText);
+          }
+          :root::-webkit-scrollbar-button:horizontal:decrement { clip-path: polygon(9px 3px, 9px 12px, 4px 7.5px); }
+          :root::-webkit-scrollbar-button:horizontal:increment { clip-path: polygon(6px 3px, 11px 7.5px, 6px 12px); }
+        `;
+        document.head.appendChild(style);
+        // Images, math and fonts can change the page height without scrolling.
+        var observer = new ResizeObserver(post);
+        observer.observe(document.documentElement);
+        observer.observe(document.body);
+        post();
+      };
+      if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", install, {once:true});
+      else install();
+    }
   }
   post();
   setTimeout(post, 0);
@@ -131,7 +163,18 @@ void BrowserWebviewWnd::OnJsNotifyCb(void* ctx, Str method, Str paramsJson) {
     if (str::Eq(method, StrL("scroll"))) {
         int x = std::max(0, st.Int(0));
         int y = std::max(0, st.Int(1));
+        bool moved = y != self->webviewScrollPos.y;
         self->webviewScrollPos = Point(x, y);
+        if (self->cb->UseHostVerticalScrollbar() && len(st.Text(3)) > 0) {
+            int height = std::max(0, st.Int(2));
+            int viewport = std::max(0, st.Int(3));
+            bool resized = self->contentHeight != height || self->viewportHeight != viewport;
+            self->contentHeight = height;
+            self->viewportHeight = viewport;
+            if (self->visible && (moved || resized)) {
+                PostMessageW(self->hwndParent, kWmBrowserScrollChanged, 0, 0);
+            }
+        }
         return;
     }
     if (!self->cb) {
@@ -196,7 +239,7 @@ void BrowserDocView::NavigationCompleted(void* ctx, Str url, bool success) {
     // after zoom / restore have applied: init scripts may have missed this
     // document, and hash navigation often never fires a 'scroll' event
     if (view->wv) {
-        view->wv->Eval(Str(kReportScrollJs));
+        view->wv->Eval(view->ScrollReportScript());
     }
     view->docLoaded = true;
     view->firstPaint = PaintState::Loaded;
@@ -303,6 +346,9 @@ void BrowserDocView::SetVisible(bool show) {
     visible = show;
     if (show) {
         SubclassParent();
+        if (backend == Backend::WebView2 && cb->UseHostVerticalScrollbar()) {
+            PostMessageW(hwndParent, kWmBrowserScrollChanged, 0, 0);
+        }
         if (backend == Backend::WebView2 && wv) {
             if (wv->hwnd && hwndParent) {
                 Rect rc = HwndClientRect(hwndParent);
@@ -364,7 +410,7 @@ LRESULT BrowserDocView::ParentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
             break;
 
         case WM_VSCROLL:
-            if (view->wv) {
+            if (view->wv && !view->cb->UseHostVerticalScrollbar()) {
                 return view->SendMsg(msg, wp, lp);
             }
             break;
@@ -380,6 +426,10 @@ LRESULT BrowserDocView::ParentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
     // to the canvas WndProc, which opens dropped files (forwarded from the
     // WebView2 via ForwardingDropTarget)
     return DefSubclassProc(hwnd, msg, wp, lp);
+}
+
+TempStr BrowserDocView::ScrollReportScript() const {
+    return fmt(kReportScrollJs, (int)cb->UseHostVerticalScrollbar());
 }
 
 bool BrowserDocView::CreateWebView2() {
@@ -420,7 +470,7 @@ bool BrowserDocView::CreateWebView2() {
         return false;
     }
 
-    wv->Init(Str(kReportScrollJs));
+    wv->Init(ScrollReportScript());
     wv->Init(Str(kFindInPageJs));
     wv->Init(Str(kFindNotifyJs));
 
@@ -549,6 +599,23 @@ Point BrowserDocView::GetScrollPos() const {
     return {-1, -1};
 }
 
+bool BrowserDocView::GetVerticalScroll(SCROLLINFO& si) const {
+    if (backend != Backend::WebView2 || !wv || wv->initFailed || !cb->UseHostVerticalScrollbar()) {
+        return false;
+    }
+    si = {sizeof(si), SIF_RANGE | SIF_PAGE | SIF_POS};
+    si.nMax = std::max(0, contentHeight - 1);
+    si.nPage = (UINT)viewportHeight;
+    si.nPos = std::max(0, webviewScrollPos.y);
+    return true;
+}
+
+void BrowserDocView::ScrollToY(int y) {
+    if (wv) {
+        EvalScroll(fmt("window.scrollTo(window.scrollX, %d)", y));
+    }
+}
+
 void BrowserDocView::SetScrollPos(Point pos) {
     if (pos.x < 0 && pos.y < 0) {
         return;
@@ -558,6 +625,9 @@ void BrowserDocView::SetScrollPos(Point pos) {
     if (backend == Backend::WebView2 && wv) {
         TempStr js = fmt("window.scrollTo(%d, %d);", pos.x, pos.y);
         wv->Eval(js);
+        if (visible && cb->UseHostVerticalScrollbar() && pos.y != webviewScrollPos.y) {
+            PostMessageW(hwndParent, kWmBrowserScrollChanged, 0, 0);
+        }
         webviewScrollPos = pos;
         return;
     }
@@ -861,6 +931,16 @@ void BrowserViewSetZoomPercent(BrowserView* bv, int zoom) {
 
 int BrowserViewGetZoomPercent(BrowserView* bv) {
     return bv ? bv->view->GetZoomPercent() : 100;
+}
+
+bool BrowserViewGetVerticalScroll(BrowserView* bv, SCROLLINFO& si) {
+    return bv && bv->view->GetVerticalScroll(si);
+}
+
+void BrowserViewScrollToY(BrowserView* bv, int y) {
+    if (bv) {
+        bv->view->ScrollToY(y);
+    }
 }
 
 Point BrowserViewGetScrollPos(BrowserView* bv) {

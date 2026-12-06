@@ -1389,6 +1389,8 @@ static bool SidebarOnRightLayout() {
     return gSettings && gSettings->sidebarOnRight && !IsUIRtl();
 }
 
+static void SetVerticalCanvasScrollbar(MainWindow*, SCROLLINFO&, bool show);
+
 void ControllerCallbackHandler::UpdateScrollbars(DisplayModel* dm, Size canvas) {
     // background tab (Home, another document) must not drive this window's bars
     if (win->AsFixed() != dm) {
@@ -1486,9 +1488,13 @@ void ControllerCallbackHandler::UpdateScrollbars(DisplayModel* dm, Size canvas) 
         }
         showVScroll = (viewPort.dy < canvas.dy);
     }
-    bool showScrollbar = !hideScrollbar;
-    BOOL showWinScrollbar = showScrollbar && !useOverlay;
+    SetVerticalCanvasScrollbar(win, si, showVScroll);
+}
 
+static void SetVerticalCanvasScrollbar(MainWindow* win, SCROLLINFO& si, bool show) {
+    bool useOverlay = ScrollbarsUseOverlay();
+    bool hideScrollbar = ScrollbarsAreHidden();
+    show = show && !hideScrollbar;
     if (useOverlay || hideScrollbar) {
         SetCanvasScrollInfo(win->hwndCanvas, SB_VERT, &si, FALSE);
         // hide the window scrollbar explicitly (see SB_HORZ note above)
@@ -1497,15 +1503,14 @@ void ControllerCallbackHandler::UpdateScrollbars(DisplayModel* dm, Size canvas) 
         // SetScrollInfo first so the NC area is not a blank strip on first show
         // (ShowScrollBar alone can paint an empty white track — issue #5850).
         DWORD styleBefore = (DWORD)GetWindowLongW(win->hwndCanvas, GWL_STYLE);
-        bool wantV = showWinScrollbar && showVScroll;
         // Without SIF_DISABLENOSCROLL, SetScrollInfo hides a bar whose range
         // does not need scrolling (1-page SinglePage + ScrollbarInSinglePage).
         // ShowScrollBar then shows it again, WM_SIZE loops (issue #5969).
-        if (wantV) {
+        if (show) {
             si.fMask = SIF_ALL | SIF_DISABLENOSCROLL;
         }
         SetCanvasScrollInfo(win->hwndCanvas, SB_VERT, &si, TRUE);
-        ShowWinScrollBar(win->hwndCanvas, SB_VERT, wantV);
+        ShowWinScrollBar(win->hwndCanvas, SB_VERT, show);
         // Dark scrollbar theme is applied at canvas create / theme change —
         // not on every UpdateScrollbars. SetWindowTheme mid-update re-enters
         // uxtheme/comctl32 and can AV (crash 8c1831c15000001).
@@ -1514,7 +1519,7 @@ void ControllerCallbackHandler::UpdateScrollbars(DisplayModel* dm, Size canvas) 
         // the frame is hidden (including the WM_SETREDRAW FALSE window inside
         // RelayoutFrame, which clears WS_VISIBLE) — RelayoutFrame repeats it
         // with RDW_FRAME once redrawing is back on (issue #5850).
-        if (wantV) {
+        if (show) {
             DWORD styleAfter = (DWORD)GetWindowLongW(win->hwndCanvas, GWL_STYLE);
             bool newlyShown = !(styleBefore & WS_VSCROLL) && (styleAfter & WS_VSCROLL);
             if (newlyShown) {
@@ -1528,13 +1533,31 @@ void ControllerCallbackHandler::UpdateScrollbars(DisplayModel* dm, Size canvas) 
             win->overlayScrollV =
                 OverlayScrollbarCreate(win->hwndCanvas, OverlayScrollbar::Type::Vert, ScrollbarsOverlayMode());
         }
-        if (showVScroll && showScrollbar) {
+        if (show) {
             OverlayScrollbarShow(win->overlayScrollV, true);
             OverlayScrollbarSetInfo(win->overlayScrollV, &si, TRUE);
         } else {
             OverlayScrollbarShow(win->overlayScrollV, false);
         }
     }
+}
+
+bool UpdateMarkdownScrollbar(MainWindow* win) {
+    auto* md = win->AsMarkdown();
+    SCROLLINFO si{};
+    if (!md || md->isHtml || !BrowserViewGetVerticalScroll(md->docView, si)) {
+        return false;
+    }
+    bool show = si.nPage > 0 && (int)si.nPage <= si.nMax;
+    // Overlay bars are owned popups. Reveal them together with a prepared
+    // Markdown window, after its opening transition has been requested.
+    if (!ScrollbarsUseOverlay()) {
+        OverlayScrollbarShow(win->overlayScrollV, false);
+    } else if (win->firstShow != MainWindow::FirstShow::Idle || !HwndIsVisible(win->hwndFrame)) {
+        show = false;
+    }
+    SetVerticalCanvasScrollbar(win, si, show);
+    return true;
 }
 
 // Light separator between page-info values: space + U+00B7 MIDDLE DOT + space.
@@ -1868,12 +1891,15 @@ static void SetFrameTitleForTab(WindowTab* tab, bool needRefresh) {
 }
 
 static void UpdateUiForCurrentTab(MainWindow* win) {
-    // hide the scrollbars before any other relayouting (for assertion in MainWindow::GetViewPortSize)
     if (!win->AsFixed()) {
-        if (!ScrollbarsAreHidden() && !ScrollbarsUseOverlay()) {
-            ShowScrollBar(win->hwndCanvas, SB_BOTH, FALSE);
+        if (UpdateMarkdownScrollbar(win)) {
+            ShowWinScrollBar(win->hwndCanvas, SB_HORZ, FALSE);
+        } else {
+            if (!ScrollbarsAreHidden() && !ScrollbarsUseOverlay()) {
+                ShowScrollBar(win->hwndCanvas, SB_BOTH, FALSE);
+            }
+            OverlayScrollbarShow(win->overlayScrollV, false);
         }
-        OverlayScrollbarShow(win->overlayScrollV, false);
         OverlayScrollbarShow(win->overlayScrollH, false);
     }
 
@@ -2004,6 +2030,7 @@ static void RevealFirstFrame(MainWindow* win, FirstFrameContent content) {
         GdiFlush();
         BOOL cloak = FALSE;
         DwmSetWindowAttribute(frame, DWMWA_CLOAK, &cloak, sizeof(cloak));
+        UpdateMarkdownScrollbar(win);
         return;
     }
     if (state != State::Requested || !IsMainWindowValidAndNotClosing(win)) {
@@ -2027,6 +2054,7 @@ static void RevealFirstFrame(MainWindow* win, FirstFrameContent content) {
     }
     RelayoutFrame(win);
     RefreshTocTreeIfNeeded(win);
+    UpdateMarkdownScrollbar(win);
     win->RedrawAllIncludingNonClient();
 }
 
@@ -5285,7 +5313,9 @@ void UpdateFixedPageScrollbarsVisibility() {
         OverlayScrollbarSetMode(w->overlayScrollH, mode);
         // no document (about / empty window): never show bars (issue #6062)
         if (!w->AsFixed()) {
-            HideCanvasScrollbars(w);
+            if (!UpdateMarkdownScrollbar(w)) {
+                HideCanvasScrollbars(w);
+            }
             continue;
         }
         OverlayScrollbarShow(w->overlayScrollV, showOverlayScrollbar);
