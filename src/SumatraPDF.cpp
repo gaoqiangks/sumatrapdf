@@ -14901,9 +14901,95 @@ static bool ReceiveReuseOptions(MainWindow* win, HWND sender, COPYDATASTRUCT* da
     return true;
 }
 
+// Creating <edition>-focus.log opts this installation into a bounded trace.
+// Read the switch once, so ordinary window messages never touch the disk.
+static Str gFocusTracePath;
+
+static void InitFocusTrace(const Flags& flags) {
+    if (!CanAccessDisk()) {
+        return;
+    }
+    Str dir = flags.forTesting ? flags.appdataDir : GetSumatraDataDirTemp();
+    if (len(dir) == 0) {
+        return;
+    }
+    TempStr path = path::JoinTemp(dir, fmt("%s-focus.log", StrL(kAppDataDirName)));
+    if (file::Exists(path)) {
+        gFocusTracePath = str::Dup(GetPermArena(), path);
+    }
+}
+
+static void TraceFrameActivation(HWND frame, UINT msg, WPARAM wp, LPARAM lp) {
+    if (len(gFocusTracePath) == 0) {
+        return;
+    }
+    Str event;
+    switch (msg) {
+        case WM_ACTIVATE:
+            event = StrL("WM_ACTIVATE");
+            break;
+        case WM_ACTIVATEAPP:
+            event = StrL("WM_ACTIVATEAPP");
+            break;
+        case WM_SETFOCUS:
+            event = StrL("WM_SETFOCUS");
+            break;
+        case WM_KILLFOCUS:
+            event = StrL("WM_KILLFOCUS");
+            break;
+        case WM_ENABLE:
+            event = StrL("WM_ENABLE");
+            break;
+        case WM_SHOWWINDOW:
+            event = StrL("WM_SHOWWINDOW");
+            break;
+        case WM_SYSCOMMAND:
+            wp &= 0xfff0;
+            if (wp != SC_RESTORE && wp != SC_MINIMIZE && wp != SC_MAXIMIZE && wp != SC_HOTKEY) {
+                return;
+            }
+            event = StrL("WM_SYSCOMMAND");
+            break;
+        default:
+            return;
+    }
+    AutoCloseHandle logFile(CreateFileW(CWStrTemp(gFocusTracePath), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!logFile.IsValid()) {
+        return;
+    }
+    constexpr i64 maxTraceSize = 2 * 1024 * 1024;
+    i64 size = file::SeekEnd(logFile);
+    if (size < 0) {
+        return;
+    }
+    if (size >= maxTraceSize) {
+        LARGE_INTEGER start{};
+        if (!SetFilePointerEx(logFile, start, nullptr, FILE_BEGIN) || !SetEndOfFile(logFile)) {
+            return;
+        }
+    }
+    SYSTEMTIME ts{};
+    GetLocalTime(&ts);
+    HWND fg = GetForegroundWindow();
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(fg, &fgPid);
+    DWORD cloak = 0;
+    HRESULT hr = DwmGetWindowAttribute(frame, DWMWA_CLOAKED, &cloak, sizeof(cloak));
+    Str header = fmt("%04d-%02d-%02d %02d:%02d:%02d.%03d pid=%u tid=%u frame=%p %s wp=0x%llx ", ts.wYear, ts.wMonth,
+                     ts.wDay, ts.wHour, ts.wMinute, ts.wSecond, ts.wMilliseconds, GetCurrentProcessId(),
+                     GetCurrentThreadId(), frame, event, (u64)wp);
+    Str state = fmt("other=%p fg=%p/%u active=%p focus=%p popup=%p visible=%d enabled=%d min=%d cloak=%d\r\n",
+                    msg == WM_ACTIVATE ? (HWND)lp : nullptr, fg, fgPid, GetActiveWindow(), GetFocus(),
+                    GetLastActivePopup(frame), IsWindowVisible(frame), IsWindowEnabled(frame), IsIconic(frame),
+                    SUCCEEDED(hr) ? (int)cloak : -1);
+    file::WriteAll(logFile, str::JoinTemp(header, state));
+}
+
 static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     DpiScope dpiScope(hwnd);
     MainWindow* win = FindMainWindowByHwnd(hwnd);
+    TraceFrameActivation(hwnd, msg, wp, lp);
 
     // DbgLogMsg("frame:", hwnd, msg, wp, lp);
     // detect when an external host (e.g. Total Commander's lister) embeds us
@@ -15071,12 +15157,18 @@ static LRESULT CALLBACK WndProcSumatraFrame(HWND hwnd, UINT msg, WPARAM wp, LPAR
             break;
 
         case WM_ACTIVATE:
-            if (wp != WA_INACTIVE) {
+            if (LOWORD(wp) != WA_INACTIVE) {
                 gLastActiveFrameHwnd = hwnd;
                 GlobalHotkeysOnActivate(hwnd);
                 // restore home-page keyboard-selection tooltip if applicable
                 if (win) {
                     HomePageOnWindowActivate(win, true);
+                }
+                // Restore keyboard focus on shell activation, keeping a focused
+                // edit or other child of this frame in place.
+                HWND focus = GetFocus();
+                if (!HIWORD(wp) && GetActiveWindow() == hwnd && focus != hwnd && !IsChild(hwnd, focus)) {
+                    return DefWindowProcW(hwnd, msg, wp, lp);
                 }
             } else if (win) {
                 // hide the topmost citation-hover popup when switching to
@@ -17810,6 +17902,7 @@ int APIENTRY WinMain(_In_ HINSTANCE /*hInstance*/, _In_opt_ HINSTANCE /*hPrevIns
     // must precede InstallSumatraCrashHandler(): it needs to know whether we're
     // allowed to send the report at all
     InitializePolicies(flags.restrictedUse);
+    InitFocusTrace(flags);
     InstallSumatraCrashHandler(flags.forTesting || flags.controlPipeName);
 
     AutoOleUninitialize ole;

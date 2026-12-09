@@ -1,10 +1,10 @@
 // #6133: global shortcuts in settings, window MRU targeting, and fallback.
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IS_MAC } from "./host";
-import { ROOT, cmdId, runStandalone, tmpPath } from "./util";
+import { ROOT, cmdId, runStandalone, tmpPath, USE_NG } from "./util";
 import { FRAME_CLASS, killAndWait, launchControlled, sendCommandSync } from "./win-automation";
-import { enumWindows, getClassName, getWindowPid, isWindowVisible, sendMessage, sleep } from "./winapi";
+import { enumWindows, getClassName, getFocusedHwnd, getWindowPid, isWindowVisible, sendMessage, sleep } from "./winapi";
 
 const WM_ACTIVATE = 0x0006;
 const WA_ACTIVE = 1;
@@ -47,6 +47,9 @@ export async function testit(): Promise<void> {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "SumatraPDF-settings.txt"), settings());
+  const edition = FRAME_CLASS === "SUMATRA_TEXSTUDIO37_PDF_FRAME" ? "SumatraPDF-TeXstudio37" : "SumatraPDF";
+  const trace = join(dir, edition + "-focus.log");
+  if (!USE_NG) writeFileSync(trace, "");
 
   const { proc, client, frame } = await launchControlled(["-appdata", dir, pdf]);
   try {
@@ -79,6 +82,10 @@ export async function testit(): Promise<void> {
 
     // Activate window 2
     sendMessage(frame2, WM_ACTIVATE, WA_ACTIVE, 0);
+    if (!USE_NG) {
+      // The high word says window 1 was minimized. Its low word is WA_INACTIVE.
+      sendMessage(frame, WM_ACTIVATE, 1 << 16, frame2);
+    }
 
     // Global hotkey should target window 2 (most recently activated)
     sendMessage(frame, WM_HOTKEY, kGlobalHotkeyBaseId, 0);
@@ -102,6 +109,17 @@ export async function testit(): Promise<void> {
     const finalInfo = await client.chapterInfo();
     if (finalInfo.page !== 3) {
       throw new Error(`expected page 3 on window 1 after fallback, got ${finalInfo.page}`);
+    }
+
+    if (!USE_NG) {
+      sendCommandSync(frame, cmdId("CmdGoToPage"));
+      const edit = getFocusedHwnd(frame);
+      if (getClassName(edit) !== "Edit") throw new Error("Expected the page number edit to have focus");
+      sendMessage(frame, WM_ACTIVATE, WA_ACTIVE, 0);
+      if (getFocusedHwnd(frame) !== edit) throw new Error("Activation took the focus away from the page number edit");
+      if (!readFileSync(trace, "utf8").includes("WM_ACTIVATE wp=0x10000 ")) {
+        throw new Error("The activation trace missed the minimized window's deactivation");
+      }
     }
 
     sendCommandSync(frame, cmdId("CmdExit"));
