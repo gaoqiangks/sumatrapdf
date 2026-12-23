@@ -2,12 +2,13 @@
 //
 // Run: bun tests/background-tab-reload.ts [--no-build] [-ng]
 
-import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type ControlClient, ControlCommand } from "./control.ts";
-import { makePdf, runStandalone, tmpPath } from "./util.ts";
-import { killAndWait, launchControlled } from "./win-automation.ts";
-import { sleep } from "./winapi.ts";
+import { IS_WIN } from "./host.ts";
+import { cmdId, makePdf, pollUntil, runStandalone, USE_NG, writeAppdata } from "./util.ts";
+import { findCanvas, killAndWait, launchControlled, sendCommandSync } from "./win-automation.ts";
+import { findVisibleChildWindow, getControlText, getScrollInfo, sleep } from "./winapi.ts";
 
 async function currentTab(client: ControlClient): Promise<string> {
   const res = await client.request(ControlCommand.TestCurrentTab, []);
@@ -33,26 +34,65 @@ async function waitForLastPage(client: ControlClient, path: string, page: number
   }
 }
 
+async function checkToolbarPage(client: ControlClient, frame: number, expected: number): Promise<void> {
+  await client.waitForRenderIdle();
+  const { page } = await client.chapterInfo();
+  const toolbar = findVisibleChildWindow(frame, "SUMATRA_VIRT_TOOLBAR");
+  const edit = toolbar && findVisibleChildWindow(toolbar, "Edit");
+  const text = edit ? getControlText(edit) : "missing";
+  if (page !== expected || text !== String(page)) {
+    throw new Error(`background-tab-reload: expected page ${expected}, got page=${page} toolbar=${text}`);
+  }
+}
+
 export async function testit(): Promise<void> {
-  const dir = tmpPath("background-tab-reload");
-  rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
+  const dir = writeAppdata(
+    "background-tab-reload",
+    `ReloadModifiedDocuments = true
+ShowToolbar = true
+ShowToc = false
+DefaultDisplayMode = continuous
+DefaultZoom = fit width
+`,
+  );
   const pdfA = join(dir, "a.pdf");
   const pdfB = join(dir, "b.pdf");
   writeFileSync(pdfA, makePdf(1, 400, 0, 0), "latin1");
-  writeFileSync(pdfB, makePdf(1, 400, 0, 0), "latin1");
+  writeFileSync(pdfB, makePdf(6, 400, 0, 0), "latin1");
 
-  const { proc, client } = await launchControlled([pdfA, pdfB]);
+  const { proc, client, frame } = await launchControlled(["-appdata", dir, pdfA, pdfB]);
   try {
     await client.waitForRenderIdle();
     if (!(await currentTab(client)).includes("b.pdf")) {
       throw new Error(`background-tab-reload: b.pdf is not current: ${await currentTab(client)}`);
     }
 
+    await waitForLastPage(client, "b.pdf", 6);
     const replacement = join(dir, "replacement.pdf");
-    writeFileSync(replacement, makePdf(2, 400, 0, 0), "latin1");
+    writeFileSync(replacement, makePdf(9, 400, 0, 0), "latin1");
     copyFileSync(replacement, pdfB);
-    await waitForLastPage(client, "b.pdf", 2);
+    if (IS_WIN && !USE_NG) {
+      // Navigating again can fix a stale page edit. Observe the swap without moving the viewport.
+      await pollUntil(
+        () => client.chapterInfo(),
+        (state) => state.pageCount === 9,
+        { error: "background-tab-reload: b.pdf did not reload" },
+      );
+      await checkToolbarPage(client, frame, 6);
+
+      // The top quarter still shows page 7 (the scroll anchor), but page 8 is current.
+      const scroll = getScrollInfo(findCanvas(frame));
+      const target = Math.round(((scroll.max + 1) * 7) / 9 - scroll.page / 4);
+      await client.request(ControlCommand.TestScrollState, ["touchpad", 0, target - scroll.pos]);
+      const [, state] = await client.request(ControlCommand.TestScrollState, []);
+      if (!/page=7 .*visible=2/.test(String(state))) {
+        throw new Error(`background-tab-reload: expected the break between pages 7 and 8, got ${state}`);
+      }
+      await checkToolbarPage(client, frame, 8);
+      sendCommandSync(frame, cmdId("CmdReloadDocument"));
+      await checkToolbarPage(client, frame, 8);
+    }
+    await waitForLastPage(client, "b.pdf", 9);
 
     // a.pdf grows to 3 pages while b.pdf is shown; let the watcher see it
     writeFileSync(pdfA, makePdf(3, 400, 0, 0), "latin1");

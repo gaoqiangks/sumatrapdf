@@ -317,7 +317,12 @@ struct DisplayModel : DocController {
     void AddNavPoint(bool rememberZoom = false);
     RectF GetContentBox(int pageNo, float pad = 0) const;
     void CalcZoomReal(float zoomVirtual);
-    void GoToPage(int pageNo, int scrollY, bool addNavPt = false, int scrollX = -1);
+    enum class PageNotify {
+        Now,
+        Defer
+    };
+    void GoToPage(int pageNo, int scrollY, bool addNavPt = false, int scrollX = -1,
+                  PageNotify notify = PageNotify::Now);
     bool GoToNextPage(bool keepViewOffset);
     bool GoToPrevPage(int scrollY);
     int GetPageNextToPoint(Point pt) const;

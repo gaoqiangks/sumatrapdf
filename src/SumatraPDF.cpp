@@ -2259,6 +2259,9 @@ static void ReplaceDocumentInCurrentTab(LoadArgs* args, DocController* ctrl, Fil
     DocController* prevCtrl = win->ctrl;
     tab->ctrl = ctrl;
     win->ctrl = tab->ctrl;
+    // The toolbar reads the new controller before its scroll position is
+    // restored. The old controller's page number must not suppress that update.
+    win->currPageNo = 0;
     // a Discard answered for the previous document doesn't cover this one
     tab->askedToSaveAnnotations = false;
     // the new document paints its theme background until its first page renders
