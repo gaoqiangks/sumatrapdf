@@ -60,6 +60,7 @@ void ShowWinScrollBar(HWND hwnd, int bar, BOOL show);
 void CancelDrag(MainWindow* win);
 void NotifySessionRestoreFinished();
 bool IsSessionRestoreFinished();
+void LogFirstPageBitmap();
 bool HasPendingDocumentLoads();
 bool AreLoadThreadsActive();
 // tells the frame's virtual tree which splitters exist (they are created
@@ -68,6 +69,10 @@ void FrameSyncSplitters(MainWindow*);
 void UpdateSidebarOverlay(MainWindow*, SidebarOverlayUpdate);
 void SetSidebarTestCursor(Point pt);
 void SetAnnotCreateArgs(AnnotCreateArgs&, CustomCommand*);
+// how warm the night light makes pages, 0 when it is off
+int NightLightStrength();
+void SetInsertTextCreateArgs(AnnotCreateArgs&, CustomCommand*);
+void SetCommentHighlightArgs(AnnotCreateArgs&, CustomCommand*);
 void BeginPdfEditOperation(MainWindow*, const char* name);
 void EndPdfEditOperation(MainWindow*);
 struct NotificationWnd;
@@ -101,6 +106,7 @@ DocControllerCallback* CreateControllerCallbackHandler(MainWindow* win);
 #define gPluginMode ((bool)gPluginURL)
 
 bool SettingsUseTabs();
+void ApplyMenuBarVisibility(MainWindow* win);
 bool SettingsRememberOpenedFiles();
 
 struct Settings;
@@ -173,6 +179,13 @@ bool ToolbarModeIsHidden();
 void SetToolbarMode(int mode);
 int FullscreenToolbarModeFromPrefs();
 void SetFullscreenToolbarMode(int mode);
+void SyncLegacyToolbarSettings();
+// the modes in the order of the menu
+constexpr int kToolbarModesInMenu[] = {kToolbarShow, kToolbarOverlay, kToolbarHide};
+void CreateToolbarModeCommands();
+int ToolbarModeCmdId(int mode);
+Str ToolbarModeDisplayName(int mode);
+void RunSetToolbarModeCmd(MainWindow* win, CustomCommand* cmd);
 
 // toolbar position values: "top\0bottom\0"
 constexpr int kToolbarTop = 0;
@@ -241,8 +254,10 @@ struct LoadArgs {
     LoadArgs* CloneForAsync();
     void NotifyFinished(LoadResult);
 
-    // we don't own those values
+    // an already-open engine to show instead of loading the file. Owned:
+    // ~LoadArgs releases it unless a controller took it
     EngineBase* engine = nullptr;
+    // we don't own those values
     MainWindow* win = nullptr;
     // HWND only (not MainWindow*): password UI parent for the load thread. The
     // window may close while loading; never dereference win on the load thread.

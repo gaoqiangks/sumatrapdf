@@ -38,6 +38,7 @@
 #include "DarkMode.h"
 #include "SvgIcons.h"
 #include "PagePosition.h"
+#include "IssueReport.h"
 #include "ServerFiles.h"
 #include "HomePage.h"
 #include "HomePageCommon.h"
@@ -84,14 +85,14 @@ struct TipHookInstaller {
         gTipOpenUrl = OpenTipUrl;
         gTipCommandShortcutTemp = TipCommandShortcutTemp;
         gTipRunCommand = RunTipCommand;
+        gTipLinkTooltipTemp = LinkTooltipTemp;
     }
 };
 static TipHookInstaller gTipHookInstaller;
 
 static void ClearHomeLayoutCache(MainWindow*);
 
-// the About box: the brand over the version, the link rows, a note, then a
-// hairline over the copy link and the other software
+// the About box: the brand over the version, the link rows, and the footer
 constexpr int kAboutBoxDx = 380;
 constexpr int kAboutPadTop = 28;
 constexpr int kAboutPadSide = 32;
@@ -102,12 +103,8 @@ constexpr int kAboutLinkUnderlineDy = -1;
 constexpr int kAboutGroupGap = 22;
 constexpr int kAboutRowGap = 7;
 constexpr int kAboutColGap = 20;
-constexpr int kAboutFootGap = 18;
 constexpr int kAboutFootRowGap = 10;
 constexpr int kAboutSoftwareGap = 4;
-constexpr int kAboutNoteMarkDx = 10;
-constexpr int kAboutNoteMarkDy = 3;
-constexpr int kAboutNoteGap = 8;
 constexpr int kAboutTextFontSize = 13;
 constexpr int kAboutMetaFontSize = 12;
 
@@ -135,15 +132,15 @@ struct AboutRow {
 };
 
 static AboutRow gAboutRows[] = {
-    {StrL("manual"), StrL("SumatraPDF manual"), StrL("https://www.sumatrapdfreader.org/docs/SumatraPDF-documentation")},
-    {StrL("version history"), StrL("What's new"), StrL("https://www.sumatrapdfreader.org/docs/Version-history")},
-    {StrL("website"), StrL("SumatraPDF website"), Str(kWebsiteURL)},
-    {StrL("forums"), StrL("SumatraPDF forums"), StrL("https://github.com/sumatrapdfreader/sumatrapdf/discussions")},
-    {StrL("licenses"), StrL("Various Open Source"),
+    {TrN("manual"), TrN("SumatraPDF manual"), StrL("https://www.sumatrapdfreader.org/docs/SumatraPDF-documentation")},
+    {TrN("version history"), TrN("What's new"), StrL("https://www.sumatrapdfreader.org/docs/Version-history")},
+    {TrN("website"), TrN("SumatraPDF website"), Str(kWebsiteURL)},
+    {TrN("forums"), TrN("SumatraPDF forums"), StrL("https://github.com/sumatrapdfreader/sumatrapdf/discussions")},
+    {TrN("licenses"), TrN("Various Open Source"),
      StrL("https://github.com/sumatrapdfreader/sumatrapdf/blob/master/AUTHORS")},
     // filled in by AboutSourceRow()
-    {StrL("source"), {}, {}},
-    {StrL("more software by me"), StrL("Sumatra File Manager"), StrL("https://sumatrafilemanager.com")},
+    {TrN("source"), {}, {}},
+    {TrN("more software by me"), StrL("Sumatra File Manager"), StrL("https://sumatrafilemanager.com")},
     {{}, StrL("Sumatra File Manager Web"), StrL("https://web.sumatrafilemanager.com")},
     {{}, {}, {}}};
 
@@ -153,8 +150,7 @@ constexpr int kAboutSoftwareRow = kAboutSoftwareEnd - 2;
 constexpr int kAboutSourceRow = kAboutSoftwareRow - 1;
 
 // The About box, the same in the About window, the home page's dropdown and
-// the About page: the brand over the version line, label / link rows, the
-// build note, then a hairline over the copy link and the other software.
+// the About page, including its issue-reporting and software links.
 // Rows with a url are VirtLink (hit-testing, hand cursor, tooltip)
 static Kind kindAboutCtrl = "aboutCtrl";
 
@@ -165,9 +161,7 @@ struct AboutCtrl : VirtCtrl {
     VirtText* version = nullptr;
     Vec<VirtText*> labels;
     Vec<VirtText*> values;
-    VirtText* note = nullptr;
-    // copies version / OS / machine info for bug reports
-    VirtLink* copyLink = nullptr;
+    VirtLink* reportLinks[2]{};
     VirtText* softwareHeader = nullptr;
     Vec<VirtLink*> softwareLinks;
     // "Show frequently read", bottom right of the About page (not the window)
@@ -177,8 +171,6 @@ struct AboutCtrl : VirtCtrl {
 
     // geometry, computed by UpdateLayout()
     Rect aboutRect;
-    int hairlineY = 0;
-    Rect noteMark;
 
     AboutCtrl();
     void Sync();
@@ -265,7 +257,18 @@ static AboutCtrl* EnsureAboutCtrl(VirtRoot** rootPtr, HWND hwnd, Rect clientRc) 
 }
 
 static PlatformFont* HomePageFont(int size);
-static void OnCopyProgramInfo(VirtMouseEvent*);
+
+static void OnAboutReport(VirtMouseEvent* ev) {
+    HWND hwnd = ev->target->GetHwnd();
+    MainWindow* win = FindMainWindowByHwnd(hwnd);
+    if (!IsMainWindowValidAndNotClosing(win)) {
+        return;
+    }
+    if (hwnd == gHwndAbout) {
+        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    HwndPostCommand(win->hwndFrame, ev->target->id);
+}
 
 AboutCtrl::AboutCtrl() {
     kind = kindAboutCtrl;
@@ -274,16 +277,20 @@ AboutCtrl::AboutCtrl() {
     AddChild(logo);
     version = new VirtText({});
     AddChild(version);
-    note = new VirtText({});
-    AddChild(note);
-    copyLink = new VirtLink(Tr("Copy program and machine info"));
-    copyLink->name = StrL("aboutCopy");
-    copyLink->withUnderline = true;
-    copyLink->underlineOffsetY = kAboutLinkUnderlineDy;
-    copyLink->onClick = MkFunc1Void(OnCopyProgramInfo);
-    AddChild(copyLink);
+    auto addReportLink = [&](int cmdId, Str name) {
+        auto* link = new VirtLink(Tr(GetCommandDescription(cmdId)));
+        link->id = cmdId;
+        link->name = name;
+        link->withUnderline = true;
+        link->underlineOffsetY = kAboutLinkUnderlineDy;
+        link->onClick = MkFunc1Void(OnAboutReport);
+        AddChild(link);
+        return link;
+    };
+    reportLinks[0] = addReportLink(CmdReportBug, StrL("aboutReportBug"));
+    reportLinks[1] = addReportLink(CmdRequestFeature, StrL("aboutRequestFeature"));
     AboutRow& software = gAboutRows[kAboutSoftwareRow];
-    softwareHeader = new VirtText(software.leftTxt);
+    softwareHeader = new VirtText(Tr(software.leftTxt));
     AddChild(softwareHeader);
     for (int i = kAboutSoftwareRow; i < kAboutSoftwareEnd; i++) {
         auto* link = new VirtLink(gAboutRows[i].rightTxt);
@@ -297,7 +304,7 @@ AboutCtrl::AboutCtrl() {
     }
 }
 
-// the hairline over the footer, the note's mark and the dropdown's frame
+// the dropdown's frame
 void AboutCtrl::Paint(VirtPaintCtx& ctx) {
     Rect r = aboutRect;
     if (r.IsEmpty()) {
@@ -306,11 +313,6 @@ void AboutCtrl::Paint(VirtPaintCtx& ctx) {
     ctx.gfx->FillRect(r, ThemeMainWindowBackgroundColor());
     if (withBorder) {
         ctx.gfx->DrawRect(r, ThemeEdgeColor());
-    }
-    int padSide = DpiScale(kAboutPadSide);
-    ctx.gfx->FillRect({r.x + padSide, hairlineY, r.dx - (2 * padSide), 1}, ThemeEdgeColor());
-    if (!noteMark.IsEmpty()) {
-        ctx.gfx->FillRect(noteMark, ThemeAccentColor());
     }
 }
 
@@ -324,11 +326,11 @@ void AboutCtrl::Sync() {
         AboutSourceRow(&source->rightTxt, &source->url);
         for (int i = 0; i < n; i++) {
             AboutRow* el = &gAboutRows[i];
-            auto* label = new VirtText(el->leftTxt);
+            auto* label = new VirtText(Tr(el->leftTxt));
             label->align = VirtTextAlign::Right;
             AddChild(label);
             VecAppend(labels, label);
-            auto* link = new VirtLink(el->rightTxt);
+            auto* link = new VirtLink(el == source ? el->rightTxt : Tr(el->rightTxt));
             link->SetTarget(el->url);
             link->SetTooltip(el->url);
             link->underlineOffsetY = kAboutLinkUnderlineDy;
@@ -362,15 +364,13 @@ void AboutCtrl::Sync() {
         syncLink(values[i]);
     }
 
-    Str noteTxt = AboutNoteText();
-    note->SetText(noteTxt);
-    note->font = fontMeta;
-    note->SetColor(kColText, colMuted);
-    note->SetVisibility(len(noteTxt) > 0 ? Visibility::Visible : Visibility::Collapse);
-
-    copyLink->font = fontText;
-    copyLink->SetColor(kColText, colText);
-    copyLink->underlineColor = colMuted;
+    Visibility reportVisibility = CanReportIssue() ? Visibility::Visible : Visibility::Collapse;
+    for (VirtLink* link : reportLinks) {
+        link->font = fontText;
+        link->SetColor(kColText, colText);
+        link->underlineColor = colMuted;
+        link->SetVisibility(reportVisibility);
+    }
     softwareHeader->font = fontMeta;
     softwareHeader->SetColor(kColText, colMuted);
     for (VirtLink* link : softwareLinks) {
@@ -404,12 +404,18 @@ void AboutCtrl::UpdateLayout(Rect clientRc) {
         valueDx = std::max(valueDx, v.dx);
         rowsDy += std::max(l.dy, v.dy) + (i > 0 ? rowGap : 0);
     }
-    bool showNote = note->GetVisibility() != Visibility::Collapse;
-    note->sz = {};
-    Size noteSz = showNote ? note->GetIdealSize(true) : Size{};
-    copyLink->sz = {};
     softwareHeader->sz = {};
-    Size copySz = copyLink->GetIdealSize(true);
+    Size reportsSz{};
+    bool showReports = reportLinks[0]->GetVisibility() == Visibility::Visible;
+    if (showReports) {
+        reportsSz.dx = colGap;
+        for (VirtLink* link : reportLinks) {
+            link->sz = {};
+            Size sz = link->GetIdealSize(true);
+            reportsSz.dx += sz.dx;
+            reportsSz.dy = std::max(reportsSz.dy, sz.dy);
+        }
+    }
     Size hdrSz = softwareHeader->GetIdealSize(true);
     int linksDy = 0;
     for (VirtLink* link : softwareLinks) {
@@ -418,13 +424,14 @@ void AboutCtrl::UpdateLayout(Rect clientRc) {
     }
 
     Rect r;
-    r.dx = std::max(DpiScale(kAboutBoxDx), labelDx + colGap + valueDx + (2 * padSide));
+    int contentDx = std::max(labelDx + colGap + valueDx, reportsSz.dx);
+    contentDx = std::max(contentDx, verSz.dx);
+    r.dx = std::max(DpiScale(kAboutBoxDx), contentDx + (2 * padSide));
     r.dy = padTop + logoSz.dy + DpiScale(kAboutVersionGap) + verSz.dy + groupGap + rowsDy;
-    if (showNote) {
-        r.dy += groupGap + noteSz.dy;
+    if (showReports) {
+        r.dy += reportsSz.dy + DpiScale(kAboutFootRowGap);
     }
-    r.dy += groupGap + 1 + DpiScale(kAboutFootGap) + copySz.dy + DpiScale(kAboutFootRowGap) + hdrSz.dy + linksDy +
-            padBottom;
+    r.dy += groupGap + hdrSz.dy + linksDy + padBottom;
     r.x = clientRc.x + ((clientRc.dx - r.dx) / 2);
     r.y = clientRc.y + ((clientRc.dy - r.dy) / 2);
     aboutRect = r;
@@ -448,22 +455,16 @@ void AboutCtrl::UpdateLayout(Rect clientRc) {
     }
     y -= rowGap;
 
-    noteMark = {};
-    if (showNote) {
-        y += groupGap;
-        int markDx = DpiScale(kAboutNoteMarkDx);
-        int lineDx = markDx + DpiScale(kAboutNoteGap) + noteSz.dx;
-        int lineX = x + ((innerDx - lineDx) / 2);
-        noteMark = {lineX, y + ((noteSz.dy - DpiScale(kAboutNoteMarkDy)) / 2), markDx, DpiScale(kAboutNoteMarkDy)};
-        note->SetBounds({lineX + markDx + DpiScale(kAboutNoteGap), y, noteSz.dx, noteSz.dy});
-        y += noteSz.dy;
-    }
-
     y += groupGap;
-    hairlineY = y;
-    y += 1 + DpiScale(kAboutFootGap);
-    copyLink->SetBounds({x + ((innerDx - copySz.dx) / 2), y, copySz.dx, copySz.dy});
-    y += copySz.dy + DpiScale(kAboutFootRowGap);
+    if (showReports) {
+        int linkX = x + ((innerDx - reportsSz.dx) / 2);
+        for (VirtLink* link : reportLinks) {
+            Size sz = link->GetIdealSize(true);
+            link->SetBounds({linkX, y + ((reportsSz.dy - sz.dy) / 2), sz.dx, sz.dy});
+            linkX += sz.dx + colGap;
+        }
+        y += reportsSz.dy + DpiScale(kAboutFootRowGap);
+    }
     softwareHeader->SetBounds({x + ((innerDx - hdrSz.dx) / 2), y, hdrSz.dx, hdrSz.dy});
     y += hdrSz.dy;
     for (VirtLink* link : softwareLinks) {
@@ -551,10 +552,6 @@ static void CopyAboutInfoToClipboard() {
     info.Reserve(1024);
     AppendBugReportInfo(info);
     CopyTextToClipboard(ToStr(info));
-}
-
-static void OnCopyProgramInfo(VirtMouseEvent*) {
-    CopyAboutInfoToClipboard();
 }
 
 // prepares the About tree for hwnd and computes its geometry
@@ -719,7 +716,7 @@ void ShowAboutWindow(MainWindow* win) {
     int dx = CW_USEDEFAULT;
     int dy = CW_USEDEFAULT;
     HINSTANCE h = GetModuleHandleW(nullptr);
-    gHwndAbout = CreateWindowExW(0, kAboutClassName, title, style, x, y, dx, dy, nullptr, nullptr, h, nullptr);
+    gHwndAbout = CreateWindowExW(0, kAboutClassName, title, style, x, y, dx, dy, win->hwndFrame, nullptr, h, nullptr);
     if (!gHwndAbout) {
         return;
     }
@@ -854,18 +851,11 @@ static uint HomeColumnMask() {
     return mask;
 }
 
-static int HomeSortOrder() {
-    if (gSettings->homePageSortByFrequentlyRead) {
-        return 2;
-    }
-    return str::EqI(gSettings->homePageSortBy, StrL("closed")) ? 1 : 0;
-}
-
 static Str HomeSortLabel() {
-    switch (HomeSortOrder()) {
-        case 1:
+    switch (GetHomePageSort()) {
+        case HomePageSort::Closed:
             return Tr("Recently Closed");
-        case 2:
+        case HomePageSort::Frequency:
             return Tr("Frequently Read");
         default:
             return Tr("Recently Opened");
@@ -901,6 +891,7 @@ struct ThumbnailLayout {
 };
 
 static TempStr FileSizeForHomeListTemp(i64 size);
+static int HomeListSizeColumnDx(PlatformFont* font);
 
 // size of t's file, kSizeFetchFail if unknown or still being looked up
 static i64 HomeFileSize(ThumbnailLayout& t) {
@@ -1333,7 +1324,7 @@ struct HomePageLayoutCache {
     int scrollY = 0;
     int nFiles = 0;
     bool listView = false;
-    int sortOrder = 0;
+    HomePageSort sort = HomePageSort::Opened;
     uint columnMask = 0;
     bool showTips = false;
     bool isRtl = false;
@@ -1451,7 +1442,7 @@ static bool HomeLayoutCacheMatches(MainWindow* win, const Rect& rc, Str filterTe
     if (c.listView != HomePageIsListView()) {
         return false;
     }
-    if (c.sortOrder != HomeSortOrder() || c.columnMask != HomeColumnMask()) {
+    if (c.sort != GetHomePageSort() || c.columnMask != HomeColumnMask()) {
         return false;
     }
     if (c.showTips != (gSettings && gSettings->showTips)) {
@@ -1493,7 +1484,7 @@ static void SaveHomeLayoutCache(const HomePageLayout& l, Str filterText, int scr
     c.scrollY = scrollY;
     c.nFiles = len(l.thumbnails);
     c.listView = HomePageIsListView();
-    c.sortOrder = HomeSortOrder();
+    c.sort = GetHomePageSort();
     c.columnMask = HomeColumnMask();
     c.showTips = gSettings && gSettings->showTips;
     c.isRtl = IsUIRtl();
@@ -1587,13 +1578,7 @@ static void LayoutHomePage(HomePageLayout& l) {
     EnsureTipsParsed();
 
     Vec<FileState*> allFileStates;
-    if (gSettings->homePageSortByFrequentlyRead) {
-        FileHistoryGetFrequencyOrder(allFileStates);
-    } else if (HomeSortOrder() == 1) {
-        FileHistoryGetRecentlyClosedOrder(allFileStates);
-    } else {
-        FileHistoryGetRecentlyOpenedOrder(allFileStates);
-    }
+    FileHistoryGetHomePageOrder(allFileStates);
     auto rc = l.rc;
     auto* win = l.win;
 
@@ -1795,7 +1780,30 @@ static void LayoutHomePage(HomePageLayout& l) {
         int textX = listX + kHomeListThumbDx + kHomeListRowGapDx;
         int textDx = std::max(0, listDx - (textX - listX) - 2 * listIconDx - 2 * listIconGap);
         uint columns = HomeColumnMask();
-        const int weights[] = {220, 220, 80, 145, 145, 145, 100};
+        // Reserve enough space for sizes and page counts across the whole list.
+        // Rows share their column edges with the header, including after a scroll.
+        int fixedDx[HomeColumnCount]{};
+        // Leave at least a fifth of a narrow list for the other columns.
+        int maxNumericDx = textDx * 2 / 5;
+        if (columns & (1 << HomeSize)) {
+            fixedDx[HomeSize] = std::min(maxNumericDx, HomeListSizeColumnDx(fontText) + DpiScale(8));
+        }
+        if (columns & (1 << HomeProgress)) {
+            // Progress labels contain only digits and separators. Measure the
+            // longest one once, rather than acquiring a DC for every row.
+            Str longest;
+            for (FileState* fs : fileStates) {
+                Str progress = FormatFileStateProgressTemp(fs);
+                if (len(progress) > len(longest)) {
+                    longest = progress;
+                }
+            }
+            int progressDx = PlatformFontMeasureText(fontText, longest).dx;
+            int headerDx = PlatformFontMeasureText(HomePageFont(12), HomeColumnLabel(HomeProgress)).dx;
+            fixedDx[HomeProgress] = std::min(maxNumericDx, std::max(progressDx, headerDx) + DpiScale(12));
+        }
+        int flexDx = textDx - fixedDx[HomeSize] - fixedDx[HomeProgress];
+        const int weights[] = {220, 220, 0, 145, 145, 145, 0};
         int totalWeight = 0;
         for (int i = 0; i < HomeColumnCount; i++) {
             if (columns & (1 << i)) {
@@ -1803,13 +1811,15 @@ static void LayoutHomePage(HomePageLayout& l) {
             }
         }
         int usedWeight = 0;
+        int columnX = textX;
         for (int i = 0; i < HomeColumnCount; i++) {
             if (!(columns & (1 << i))) {
                 continue;
             }
-            int x = textX + textDx * usedWeight / totalWeight;
+            int x = columnX;
+            int dx = fixedDx[i] + flexDx * (usedWeight + weights[i]) / totalWeight - flexDx * usedWeight / totalWeight;
+            columnX += dx;
             usedWeight += weights[i];
-            int dx = textX + textDx * usedWeight / totalWeight - x;
             if (isRtl) {
                 x = rc.dx - x - dx;
             }
@@ -1951,6 +1961,13 @@ static TempStr FileSizeForHomeListTemp(i64 size) {
         return str::DupTemp(StrL(""));
     }
     return str::FormatSizeShortTemp(size, nullptr);
+}
+
+// As wide as the widest size FileSizeForHomeListTemp() makes, "1,023.99 MB" with
+// the separators of the user's locale (#6723)
+static int HomeListSizeColumnDx(PlatformFont* font) {
+    TempStr widest = FileSizeForHomeListTemp((1024 * 1024 * 1024) - (8 * 1024));
+    return PlatformFontMeasureText(font, widest).dx + DpiScale(4);
 }
 
 // light blue outline marking the keyboard-selected list row (issue #1136).
@@ -2362,6 +2379,12 @@ TempStr HomeListRowsResultTemp(int* exitCodeOut) {
         }
         out.Append(fmt("row=%d size='%s' sizeRect=%d,%d,%d,%d progress='%s' path=%s\n", i,
                        FileSizeForHomeListTemp(t.fileSize), r.x, r.y, r.dx, r.dy, progress, path));
+        // how much wider the texts are than their columns: cut off when > 0 (#6723)
+        PlatformFont* font = HomePageFont(13);
+        int sizeOver = PlatformFontMeasureText(font, FileSizeForHomeListTemp(t.fileSize)).dx - r.dx;
+        Rect rp = t.rcListProgress;
+        int progressOver = PlatformFontMeasureText(font, progress).dx - rp.dx;
+        out.Append(fmt("over=%d,%d progressRect=%d,%d,%d,%d\n", sizeOver, progressOver, rp.x, rp.y, rp.dx, rp.dy));
         // 0: not on the server, 1: same size, 2: different size
         out.Append(fmt("server=%d\n", (int)HomeServerState(t)));
         // the stored content hash: "<sha1> <size> <mtime>", empty if none
@@ -2369,7 +2392,9 @@ TempStr HomeListRowsResultTemp(int* exitCodeOut) {
     }
     Rect sort = c.rcFreqRead;
     Rect header = c.rcListHeader;
-    Str order = c.sortOrder == 2 ? StrL("frequent") : c.sortOrder == 1 ? StrL("closed") : StrL("opened");
+    Str order = c.sort == HomePageSort::Frequency ? StrL("frequent")
+                : c.sort == HomePageSort::Closed  ? StrL("closed")
+                                                  : StrL("opened");
     out.Append(fmt("home sort=%s columns=%s sortRect=%d,%d,%d,%d headerRect=%d,%d,%d,%d\n", order,
                    gSettings->homePageListColumns, sort.x, sort.y, sort.dx, sort.dy, header.x, header.y, header.dx,
                    header.dy));
@@ -2576,10 +2601,11 @@ static void HomeOptionsChanged() {
     MaybeRedrawHomePage();
 }
 
-static void SetHomeSortOrder(int order) {
-    gSettings->homePageSortByFrequentlyRead = order == 2;
-    if (order != 2) {
-        str::ReplaceWithCopy(&gSettings->homePageSortBy, order == 1 ? StrL("closed") : StrL("opened"));
+static void SetHomeSortOrder(HomePageSort order) {
+    gSettings->homePageSortByFrequentlyRead = order == HomePageSort::Frequency;
+    if (order != HomePageSort::Frequency) {
+        str::ReplaceWithCopy(&gSettings->homePageSortBy,
+                             order == HomePageSort::Closed ? StrL("closed") : StrL("opened"));
     }
     HomeOptionsChanged();
 }
@@ -2589,13 +2615,13 @@ static void HomeSortClicked(MainWindow* win, VirtMouseEvent* ev) {
     AppendMenuW(menu, MF_STRING, 1, ToWStrTemp(Tr("Recently Opened")).s);
     AppendMenuW(menu, MF_STRING, 2, ToWStrTemp(Tr("Recently Closed")).s);
     AppendMenuW(menu, MF_STRING, 3, ToWStrTemp(Tr("Frequently Read")).s);
-    CheckMenuRadioItem(menu, 1, 3, HomeSortOrder() + 1, MF_BYCOMMAND);
+    CheckMenuRadioItem(menu, 1, 3, (int)GetHomePageSort() + 1, MF_BYCOMMAND);
     Rect r = ev->target->BoundsInWindow();
     Point pt = HwndMapWindowPoint(win->hwndCanvas, HWND_DESKTOP, {r.x, r.Bottom()});
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, win->hwndFrame, nullptr);
     DestroyMenu(menu);
     if (cmd >= 1 && cmd <= 3 && IsMainWindowValidAndNotClosing(win)) {
-        SetHomeSortOrder(cmd - 1);
+        SetHomeSortOrder((HomePageSort)(cmd - 1));
     }
 }
 
@@ -2664,9 +2690,9 @@ static bool HomeHeaderMessage(MainWindow* win, UINT msg, LPARAM lp, LRESULT& res
         HomeColumnMenu(win, pt);
     } else if (msg == WM_LBUTTONUP) {
         if (c.listColumns[HomeOpened].Contains(pt)) {
-            SetHomeSortOrder(0);
+            SetHomeSortOrder(HomePageSort::Opened);
         } else if (c.listColumns[HomeClosed].Contains(pt)) {
-            SetHomeSortOrder(1);
+            SetHomeSortOrder(HomePageSort::Closed);
         }
     } else if (msg == WM_SETCURSOR) {
         bool sort = c.listColumns[HomeOpened].Contains(pt) || c.listColumns[HomeClosed].Contains(pt);
@@ -3327,7 +3353,8 @@ static void DrawHomeListHeader(Gfx* gfx, MainWindow* win) {
         r.x += DpiScale(4);
         r.dx = std::max(0, r.dx - DpiScale(8));
         Str label = HomeColumnLabel(column);
-        if ((column == HomeOpened && c.sortOrder == 0) || (column == HomeClosed && c.sortOrder == 1)) {
+        if ((column == HomeOpened && c.sort == HomePageSort::Opened) ||
+            (column == HomeClosed && c.sort == HomePageSort::Closed)) {
             label = fmt("%s \xE2\x96\xBE", label);
         }
         u32 align = isRtl ? gfxTextRight : gfxTextLeft;
@@ -3510,10 +3537,13 @@ void HomePageRelayout(MainWindow* win) {
         SaveHomeLayoutCache(l, filterText, win->homePageScrollY);
     }
     HomePageSyncChrome(l);
-    PlaceHomeSearchEdit(win, l.rcSearchBorder);
+    // show before placing: the HBox skips a hidden (collapsed) edit, which then
+    // stayed where it was created, at the canvas's 0,0 (#6694). Nothing paints
+    // between the two, so it doesn't flash there.
     if (win->homeSearch) {
         win->homeSearch->SetIsVisible(true);
     }
+    PlaceHomeSearchEdit(win, l.rcSearchBorder);
     UpdateHomeSearchCueBanner(win);
     UpdateHomeOverlayScrollbar(win);
     UpdateHomeWinScrollbar(win);

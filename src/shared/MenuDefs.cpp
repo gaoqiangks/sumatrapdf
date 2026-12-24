@@ -228,6 +228,10 @@ MenuDef menuDefFile[] = {
 //[ ACCESSKEY_GROUP Show Menu
 MenuDef menuDefShow[] = {
     {
+        TrN("&Sidebar"),
+        CmdToggleSidebar,
+    },
+    {
         TrN("&Bookmarks"),
         CmdToggleBookmarks,
     },
@@ -241,7 +245,7 @@ MenuDef menuDefShow[] = {
     },
     {
         TrN("T&oolbar"),
-        CmdToggleToolbar,
+        menuDefToolbarMode,
     },
     {
         TrN("&Menu Bar"),
@@ -260,8 +264,16 @@ MenuDef menuDefShow[] = {
         0,
     },
     {
+        TrN("Find Annotation"),
+        CmdFindAnnotation,
+    },
+    {
         TrN("&Highlight Form Fields"),
         CmdToggleHighlightFormFields,
+    },
+    {
+        TrN("Citation Hover"),
+        CmdToggleHoverPreview,
     },
     {
         TrN("Transparency Gri&d"),
@@ -304,6 +316,10 @@ MenuDef menuDefPageDisplay[] = {
     {
         TrN("Show &Pages Continuously"),
         CmdToggleContinuousView,
+    },
+    {
+        TrN("Step &One Page"),
+        CmdToggleFacingStepOne,
     },
     // TODO: "&Inverse Reading Direction" (since some Mangas might be read left-to-right)?
     {
@@ -373,9 +389,25 @@ MenuDef menuDefTrim[] = {
         CmdToggleTrimEmptyMargins,
     },
     {
+        TrN("Trim Top and &Bottom"),
+        CmdToggleTrimTopBottom,
+    },
+    {
+        TrN("Trim &Headers and Footers"),
+        CmdToggleTrimHeadersFooters,
+    },
+    {
+        TrN("Trim Headers and Footers &Manually..."),
+        CmdTrimHeadersFootersDialog,
+    },
+    {
         TrN("Trim Pages to Selection"),
         CmdTrimPagesToSelection,
     },
+    {TrN("Crop Pages to Selection..."), CmdBatchCropPages},
+    {TrN("Crop This Page to Selection"), CmdCropCurrentPage},
+    {TrN("Lock Selection Aspect Ratio"), CmdLockSelectionRatio},
+    {TrN("Preview Crops"), CmdToggleCropPreview},
     {
         TrN("Show Whole Pages"),
         CmdShowWholePages,
@@ -442,8 +474,16 @@ MenuDef menuDefView[] = {
         CmdToggleReadingBar,
     },
     {
+        TrN("Night Li&ght"),
+        CmdToggleNightLight,
+    },
+    {
         TrN("Measure"),
         CmdMeasure,
+    },
+    {
+        TrN("Mo&use Mode"),
+        menuDefMouseMode,
     },
     {
         StrL(kMenuSeparator),
@@ -515,11 +555,41 @@ MenuDef menuDefGoTo[] = {
         CmdFindFirst,
     },
     {
+        TrN("Auto OCR"),
+        CmdToggleAutoOcr,
+    },
+    {
+        TrN("Search Scanned Pages"),
+        CmdSearchScannedPages,
+    },
+    {
+        TrN("Choose OCR Language..."),
+        CmdChooseOcrLanguage,
+    },
+    {
         {},
         0,
     },
 };
 //] ACCESSKEY_GROUP GoTo Menu
+
+MenuDef menuDefOcr[] = {
+    {TrN("Auto OCR"), CmdToggleAutoOcr},
+    {TrN("Search Scanned Pages"), CmdSearchScannedPages},
+    {StrL(kMenuSeparator), 0},
+    {TrN("Copy Text from Scanned Region"), CmdCopyTextFromScannedRegion},
+    {TrN("Recognize Text on This Page"), CmdRecognizeTextOnPage},
+    {TrN("Recognize Text on Pages..."), CmdRecognizeTextRange},
+    {TrN("Redo OCR on This Page"), CmdRedoPageOcr},
+    {TrN("Cancel Page OCR"), CmdCancelPageOcr},
+    {TrN("View OCR Results..."), CmdShowOcrResults},
+    {TrN("Save as Searchable PDF..."), CmdSaveSearchablePdf},
+    {StrL(kMenuSeparator), 0},
+    {TrN("Choose OCR Language..."), CmdChooseOcrLanguage},
+    {TrN("Choose OCR Engine..."), CmdChooseOcrEngine},
+    {TrN("OCR Language Setup..."), CmdOcrLanguageSetup},
+    {{}, 0},
+};
 
 //[ ACCESSKEY_GROUP Zoom Menu
 MenuDef menuDefZoom[] = {
@@ -634,6 +704,22 @@ MenuDef menuDefThemes[] = {
     },
 };
 
+// filled with a [CmdSetMouseMode <mode>] command for each mode
+MenuDef menuDefMouseMode[] = {
+    {
+        {},
+        0,
+    },
+};
+
+// filled with a [CmdSetToolbarMode <mode>] command for each mode
+MenuDef menuDefToolbarMode[] = {
+    {
+        {},
+        0,
+    },
+};
+
 //[ ACCESSKEY_GROUP Settings Menu
 MenuDef menuDefSettings[] = {
     {
@@ -657,8 +743,24 @@ MenuDef menuDefSettings[] = {
         CmdChangeLanguage,
     },
     {
+        TrN("&Customize Toolbar..."),
+        CmdCustomizeToolbar,
+    },
+    {
+        TrN("Manage Sta&mps..."),
+        CmdManageStamps,
+    },
+    {
         TrN("&Theme"),
         menuDefThemes,
+    },
+    {
+        TrN("&Install..."),
+        CmdInstallPortable,
+    },
+    {
+        TrN("&File Associations..."),
+        CmdFileAssociations,
     },
     {
         {},
@@ -741,6 +843,10 @@ MenuDef menuDefHelp[] = {
         TrN("Check for &Updates"),
         CmdCheckUpdate,
     },
+#if !OS_WASM
+    {TrN("Report Bug"), CmdReportBug},
+    {TrN("Request Feature"), CmdRequestFeature},
+#endif
     {
         TrN("Toggle Render Queue Info"),
         CmdDebugToggleRenderInfo,
@@ -892,6 +998,10 @@ MenuDef menuDefSelection[] = {
         CmdCopySelectionAsImage,
     },
     {
+        TrN("Copy Text from Scanned Region"),
+        CmdCopyTextFromScannedRegion,
+    },
+    {
         TrN("&Save as Image..."),
         CmdSaveSelectionAsImage,
     },
@@ -911,6 +1021,9 @@ MenuDef menuDefSelection[] = {
         TrN("&Trim Pages to Selection"),
         CmdTrimPagesToSelection,
     },
+    {TrN("Crop Pages to Selection..."), CmdBatchCropPages},
+    {TrN("Crop This Page to Selection"), CmdCropCurrentPage},
+    {TrN("Lock Selection Aspect Ratio"), CmdLockSelectionRatio},
     {
         TrN("Count &Words"),
         CmdCountWords,
@@ -951,6 +1064,10 @@ MenuDef menuDefMainSelection[] = {
     {
         TrN("&Copy to Clipboard"),
         CmdCopySelection,
+    },
+    {
+        TrN("Show Selected Te&xt"),
+        CmdShowSelectedText,
     },
     {
         TrN("&Translate With"),
@@ -1010,11 +1127,144 @@ MenuDef menuDefContextReadAloud[] = {
 };
 //] ACCESSKEY_GROUP Context Menu (Read Aloud)
 
+//[ ACCESSKEY_GROUP Edit Menu (Add Annotation)
+// the annotations the context menu creates under the cursor or from the
+// selection; from the menu bar they start placing it, like the toolbar does
+MenuDef menuDefEditAddAnnot[] = {
+    {TrN("&Text"), CmdCreateAnnotText},
+    {TrN("&Free Text"), CmdCreateAnnotFreeText},
+    {TrN("Add C&omment..."), CmdAddComment},
+    {StrL(kMenuSeparator), 0},
+    {TrN("&Highlight"), CmdCreateAnnotHighlight},
+    {TrN("&Underline"), CmdCreateAnnotUnderline},
+    {TrN("&Strike Out"), CmdCreateAnnotStrikeOut},
+    {TrN("S&quiggly"), CmdCreateAnnotSquiggly},
+    {StrL(kMenuSeparator), 0},
+    {TrN("Li&ne"), CmdCreateAnnotLine},
+    {TrN("Pol&yline"), CmdCreateAnnotPolyLine},
+    {TrN("Squ&are"), CmdCreateAnnotSquare},
+    {TrN("&Circle"), CmdCreateAnnotCircle},
+    {TrN("&Polygon"), CmdCreateAnnotPolygon},
+    {StrL(kMenuSeparator), 0},
+    {TrN("&Ink"), CmdCreateAnnotInk},
+    {TrN("Hi&ghlighter"), CmdAnnotationHighlightBrush},
+    {TrN("Ink &Eraser"), CmdInkEraser},
+    {StrL(kMenuSeparator), 0},
+    {TrN("Sta&mp"), CmdCreateAnnotStamp},
+    {TrN("Caret"), CmdCreateAnnotCaret},
+    {TrN("Image from Fi&le..."), CmdInsertImage},
+    {TrN("Image from Clip&board"), CmdCreateAnnotImageFromClipboard},
+    {TrN("File Attachment"), CmdCreateAnnotFileAttachment},
+    {StrL(kMenuSeparator), 0},
+    {TrN("&Redact"), CmdCreateAnnotRedact},
+    {{}, 0},
+};
+//] ACCESSKEY_GROUP Edit Menu (Add Annotation)
+
+//[ ACCESSKEY_GROUP Edit Menu (Annotation)
+// the selected annotation, and all of them
+MenuDef menuDefEditAnnot[] = {
+    {TrN("&Edit Annotation Text"), CmdEditAnnotationText},
+    {TrN("Cu&t Annotation"), CmdCutAnnotation},
+    {TrN("&Copy Annotation"), CmdCopyAnnotation},
+    {TrN("&Paste Annotation"), CmdPasteAnnotation},
+    {TrN("&Delete Annotation"), CmdDeleteAnnotation},
+    {StrL(kMenuSeparator), 0},
+    {TrN("&Find Annotation"), CmdFindAnnotation},
+    {TrN("&Show Annotations"), CmdToggleShowAnnotations},
+    {StrL(kMenuSeparator), 0},
+    {TrN("Apply &Redactions"), CmdApplyRedactions},
+    {TrN("E&xport Annotations..."), CmdExportAnnotations},
+    {{}, 0},
+};
+//] ACCESSKEY_GROUP Edit Menu (Annotation)
+
+//[ ACCESSKEY_GROUP Edit Menu (Pages)
+MenuDef menuDefEditPages[] = {
+    {TrN("Insert &Blank Page"), CmdInsertBlankPage},
+    {TrN("&Insert Pages from PDF..."), CmdInsertPdfPages},
+    {TrN("&Extract Pages..."), CmdPdfExtractPages},
+    {TrN("&Delete Pages from PDF..."), CmdPdfDeletePages},
+    {StrL(kMenuSeparator), 0},
+    {TrN("Rotate Page &Left in PDF"), CmdRotatePdfPageLeft},
+    {TrN("Rotate Page &Right in PDF"), CmdRotatePdfPageRight},
+    {TrN("&Adjust PDF Pages..."), CmdAdjustPdfPages},
+    {StrL(kMenuSeparator), 0},
+    {TrN("&Crop This Page to Selection"), CmdCropCurrentPage},
+    {TrN("Crop &Pages to Selection..."), CmdBatchCropPages},
+    {StrL(kMenuSeparator), 0},
+    {TrN("Add Page &Numbers..."), CmdPdfAddPageNumbers},
+    {TrN("Add &Watermark..."), CmdPdfWatermark},
+    {{}, 0},
+};
+//] ACCESSKEY_GROUP Edit Menu (Pages)
+
+//[ ACCESSKEY_GROUP Edit Menu (Bookmarks)
+MenuDef menuDefEditBookmarks[] = {
+    {TrN("Add PDF &Bookmark..."), CmdAddPdfBookmark},
+    {TrN("&Generate Table of Contents"), CmdAutoGenerateTOC},
+    {{}, 0},
+};
+//] ACCESSKEY_GROUP Edit Menu (Bookmarks)
+
+//[ ACCESSKEY_GROUP Edit Menu (Sign)
+MenuDef menuDefEditSign[] = {
+    {TrN("&Sign Document..."), CmdSignDocument},
+    {TrN("Sign with &Image"), CmdSignWithImage},
+    {TrN("Show Si&gnatures"), CmdShowSignatures},
+    {{}, 0},
+};
+//] ACCESSKEY_GROUP Edit Menu (Sign)
+
+//[ ACCESSKEY_GROUP Edit Menu (Document)
+// what changes the whole file
+MenuDef menuDefEditDocument[] = {
+    {TrN("&Merge PDF..."), CmdMergePDF},
+    {TrN("&Compress PDF..."), CmdPdfCompress},
+    {TrN("&Decompress PDF..."), CmdPdfDecompress},
+    {TrN("&Encrypt PDF..."), CmdPdfEncrypt},
+    {TrN("Decr&ypt PDF..."), CmdPdfDecrypt},
+    {TrN("&Bake PDF..."), CmdPdfBake},
+    {StrL(kMenuSeparator), 0},
+    {TrN("Save as Searc&hable PDF..."), CmdSaveSearchablePdf},
+    {TrN("&Run PDF Script..."), CmdRunPDFScript},
+    {{}, 0},
+};
+//] ACCESSKEY_GROUP Edit Menu (Document)
+
+//[ ACCESSKEY_GROUP Edit Menu
+// the menu bar's Edit menu: editing a PDF in one place (only shown for PDFs)
+MenuDef menuDefEdit[] = {
+    {TrN("&Undo"), CmdUndo},
+    {TrN("&Redo"), CmdRedo},
+    {StrL(kMenuSeparator), 0},
+    {TrN("&Edit PDF"), CmdToggleEditPDF},
+    {TrN("Edit Page &Content"), CmdToggleEditContent},
+    {StrL(kMenuSeparator), 0},
+    {TrN("&Add Annotation"), menuDefEditAddAnnot},
+    {TrN("A&nnotation"), menuDefEditAnnot},
+    {StrL(kMenuSeparator), 0},
+    {TrN("&Pages"), menuDefEditPages},
+    {TrN("&Bookmarks"), menuDefEditBookmarks},
+    {TrN("S&ign"), menuDefEditSign},
+    {TrN("&Document"), menuDefEditDocument},
+    {StrL(kMenuSeparator), 0},
+    {TrN("&Save Changes"), CmdSaveAnnotations},
+    {TrN("Save &to New File..."), CmdSaveAnnotationsNewFile},
+    {TrN("Discard &Changes"), CmdDiscardChanges},
+    {{}, 0},
+};
+//] ACCESSKEY_GROUP Edit Menu
+
 //[ ACCESSKEY_GROUP Menubar
 MenuDef menuDefMenubar[] = {
     {
         TrN("&File"),
         menuDefFile,
+    },
+    {
+        TrN("&Edit"),
+        menuDefEdit,
     },
     {
         TrN("&View"),
@@ -1029,7 +1279,7 @@ MenuDef menuDefMenubar[] = {
         menuDefZoom,
     },
     {
-        TrN("S&election"),
+        TrN("Se&lection"),
         menuDefMainSelection,
     },
     {
@@ -1092,6 +1342,10 @@ MenuDef menuDefCreateAnnotFromSelection[] = {
 // everything annotation-related in the page context menu lives here, so the
 // menu itself stays short
 MenuDef menuDefContextAnnotations[] = {
+    {
+        TrN("Find"),
+        CmdFindAnnotation,
+    },
     {
         TrN("Create from Selection"),
         menuDefCreateAnnotFromSelection,
@@ -1304,6 +1558,26 @@ MenuDef menuDefDocumentOperations[] = {
         CmdPdfAddPageNumbers,
     },
     {
+        TrN("Adjust PDF Pages..."),
+        CmdAdjustPdfPages,
+    },
+    {
+        TrN("Insert Blank Page"),
+        CmdInsertBlankPage,
+    },
+    {
+        TrN("Insert Pages from PDF..."),
+        CmdInsertPdfPages,
+    },
+    {
+        TrN("Rotate Page Left in PDF"),
+        CmdRotatePdfPageLeft,
+    },
+    {
+        TrN("Rotate Page Right in PDF"),
+        CmdRotatePdfPageRight,
+    },
+    {
         TrN("Insert Image..."),
         CmdInsertImage,
     },
@@ -1347,6 +1621,10 @@ MenuDef menuDefContextStart[] = {
     {
         TrN("&Open Document"),
         CmdOpenSelectedDocument,
+    },
+    {
+        TrN("Open Another &Copy"),
+        CmdOpenSelectedDocumentNewCopy,
     },
     {
         TrN("Show in Folder"),
@@ -1569,6 +1847,16 @@ MenuDef menuDefContextToc[] = {
         StrL("Remove from favorites"),
         CmdFavoriteDel,
     },
+    {StrL(kMenuSeparator), 0},
+    {TrN("Add PDF Bookmark..."), CmdAddPdfBookmark},
+    {TrN("Add Child Bookmark..."), CmdAddPdfBookmarkChild},
+    {TrN("Rename Bookmark..."), CmdRenamePdfBookmark},
+    {TrN("Set Bookmark to Current Page"), CmdSetPdfBookmarkPage},
+    {TrN("Move Bookmark Up"), CmdMovePdfBookmarkUp},
+    {TrN("Move Bookmark Down"), CmdMovePdfBookmarkDown},
+    {TrN("Indent Bookmark"), CmdIndentPdfBookmark},
+    {TrN("Outdent Bookmark"), CmdOutdentPdfBookmark},
+    {TrN("Delete Bookmark"), CmdDeletePdfBookmark},
     {
         {},
         0,

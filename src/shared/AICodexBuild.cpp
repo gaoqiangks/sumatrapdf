@@ -34,17 +34,28 @@ static TempStr FindCodexExecutableTemp() {
     }
     gCodexExecutableSearched = true;
 
+    if (TempStr path = AIChatCliPathOverrideTemp(StrL("CODEX_CLI_PATH"))) {
+        gCodexExecutablePath = str::Dup(path);
+        return gCodexExecutablePath;
+    }
+
     StrVec candidates;
     TempStr userProfile = GetHomeDirTemp();
     if (len(userProfile) > 0) {
 #if OS_WIN
         candidates.Append(fmt("%s\\.codex\\bin\\codex.exe", userProfile));
         candidates.Append(fmt("%s\\.local\\bin\\codex.exe", userProfile));
+        // the Codex desktop app's installer
+        candidates.Append(fmt("%s\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe", userProfile));
 #else
         candidates.Append(path::JoinTemp(userProfile, StrL(".codex/bin/codex")));
         candidates.Append(path::JoinTemp(userProfile, StrL(".local/bin/codex")));
 #endif
     }
+#if OS_DARWIN
+    candidates.Append(str::DupTemp(StrL("/opt/homebrew/bin/codex")));
+    candidates.Append(str::DupTemp(StrL("/Applications/Codex.app/Contents/Resources/codex")));
+#endif
     gCodexExecutablePath = str::Dup(AIChatFindExecutableTemp(candidates, StrL("codex.exe"), StrL("codex")));
     return gCodexExecutablePath;
 }
@@ -111,7 +122,7 @@ static bool QueryCodexModels(Str exePath, StrVec& models) {
     si.dwFlags = STARTF_USESTDHANDLES;
 
     PROCESS_INFORMATION pi = {};
-    TempStr cmdLine = fmt("%s app-server --stdio", QuoteCmdLineArgTemp(exePath));
+    TempStr cmdLine = fmt("%s app-server --stdio", AIChatExeCmdTemp(exePath));
     if (!CreateProcessW(nullptr, CWStrTemp(cmdLine), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
                         &pi)) {
         closeHandle(hStdinRead);
@@ -255,7 +266,7 @@ static TempStr CodexErrorMessageTemp(Str line) {
         }
     }
     if (len(message) == 0) {
-        return str::DupTemp(StrL("Codex failed without an error message"));
+        return str::DupTemp(Tr("Codex failed without an error message"));
     }
     return message;
 }
@@ -506,10 +517,11 @@ struct CodexBuildProvider : AIChatProvider {
         webViewDataDirPrefix = StrL("CodexWebView");
         docUri = StrL("/AI-Chat-with-document#openai-codex");
         defaultModel = StrL("gpt-5.5");
-        optionItems = "Read-only\0Workspace write\0Full access\0";
-        optionCount = 3;
+        static const Str options[] = {TrN("Read-only"), TrN("Workspace write"), TrN("Full access")};
+        optionItems = options;
+        optionCount = dimofi(options);
         optionDefault = 1;
-        checkboxLabel = StrL("Skip Sandbox");
+        checkboxLabel = TrN("Skip Sandbox");
     }
 
     TempStr TitleTemp() override { return str::DupTemp(Tr("Codex chat")); }
@@ -564,26 +576,17 @@ struct CodexBuildProvider : AIChatProvider {
 
     TempStr BuildCmdLineTemp(const AIChatCmdArgs& args) override {
         Str sandboxes[] = {StrL("read-only"), StrL("workspace-write"), StrL("danger-full-access")};
-        Str skipFlag = args.flag ? StrL("--dangerously-bypass-approvals-and-sandbox") : Str{};
+        // -s belongs to exec, so it must precede the resume subcommand.
+        TempStr policy =
+            args.flag ? StrL("--dangerously-bypass-approvals-and-sandbox") : fmt("-s %s", sandboxes[args.option]);
         // Codex has no system-prompt flag; fold file context into the prompt,
         // then quote the whole prompt as one Windows argv element.
         TempStr prompt = fmt("The user is currently reading the file: %s\n\n%s", args.filePath, args.escapedInput);
         if (args.isNewSession) {
-            if (skipFlag) {
-                return fmt("%s exec --json -C %s --skip-git-repo-check -m %s -s %s %s %s",
-                           QuoteCmdLineArgTemp(args.exePath), QuoteCmdLineArgTemp(args.dir),
-                           QuoteCmdLineArgTemp(args.model), sandboxes[args.option], skipFlag,
-                           QuoteCmdLineArgTemp(prompt));
-            }
-            return fmt("%s exec --json -C %s --skip-git-repo-check -m %s -s %s %s", QuoteCmdLineArgTemp(args.exePath),
-                       QuoteCmdLineArgTemp(args.dir), QuoteCmdLineArgTemp(args.model), sandboxes[args.option],
-                       QuoteCmdLineArgTemp(prompt));
+            return fmt("%s exec %s --json -C %s --skip-git-repo-check -m %s %s", AIChatExeCmdTemp(args.exePath), policy,
+                       QuoteCmdLineArgTemp(args.dir), QuoteCmdLineArgTemp(args.model), QuoteCmdLineArgTemp(prompt));
         }
-        if (skipFlag) {
-            return fmt("%s exec resume --json --skip-git-repo-check -m %s %s %s %s", QuoteCmdLineArgTemp(args.exePath),
-                       QuoteCmdLineArgTemp(args.model), skipFlag, args.sessionId, QuoteCmdLineArgTemp(prompt));
-        }
-        return fmt("%s exec resume --json --skip-git-repo-check -m %s %s %s", QuoteCmdLineArgTemp(args.exePath),
+        return fmt("%s exec %s resume --json --skip-git-repo-check -m %s %s %s", AIChatExeCmdTemp(args.exePath), policy,
                    QuoteCmdLineArgTemp(args.model), args.sessionId, QuoteCmdLineArgTemp(prompt));
     }
 
@@ -594,7 +597,10 @@ struct CodexBuildProvider : AIChatProvider {
         }
         // stderr, e.g. "error: unexpected argument" from an older CLI
         if (line.s[0] != '{') {
-            if (str::StartsWithI(line, StrL("error:"))) {
+            // "Error: thread/resume: ... no rollout found for thread id <id>"
+            if (str::Contains(line, StrL("no rollout found"))) {
+                AIChatPostSessionLost(ctx, line);
+            } else if (str::StartsWithI(line, StrL("error:"))) {
                 AIChatPostUpdate(
                     ctx, AIChatUpdateType::Error,
                     fmt("%s\nCheck that the installed Codex CLI supports the selected model and command options.",
@@ -607,8 +613,11 @@ struct CodexBuildProvider : AIChatProvider {
         // "error" also reports retries ("Reconnecting... 2/5"), so only the last counts
         if (eventType && str::Eq(eventType, StrL("turn.failed"))) {
             TempStr message = CodexErrorMessageTemp(line);
-            AIChatPostUpdate(ctx, AIChatUpdateType::Error,
-                             fmt("%s\nCheck that the installed Codex CLI supports the selected model.", message));
+            // the hint only helps when the model is the problem, not e.g. a usage limit
+            if (str::ContainsI(message, StrL("model"))) {
+                message = fmt("%s\nCheck that the installed Codex CLI supports the selected model.", message);
+            }
+            AIChatPostUpdate(ctx, AIChatUpdateType::Error, message);
             return;
         }
 

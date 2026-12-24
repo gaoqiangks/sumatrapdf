@@ -612,7 +612,8 @@ struct Tooltip : ControlBase {
     int SetSingle(Str s, const Rect& rc, bool multiline);
     // Track-mode tip at an absolute screen position (e.g. keyboard nav), not the cursor.
     // If maxRightScreen > 0, shifts left so the bubble stays left of that x.
-    int SetSingleAt(Str s, const Rect& rc, Point screenPos, bool multiline, int maxRightScreen = 0);
+    // Text longer than maxLen is shortened in the middle.
+    int SetSingleAt(Str s, const Rect& rc, Point screenPos, bool multiline, int maxRightScreen = 0, int maxLen = 256);
 
     int Count();
 
@@ -686,6 +687,8 @@ struct Edit : ControlBase {
         // center the text vertically when the control is taller than one line
         // (single-line only; no-op if the box is just one line tall)
         bool centerTextVert = true;
+        // false: created hidden, for a caller that positions it and then shows it
+        bool visible = true;
         PlatformFont* font = nullptr;
         bool isRtl = false;
     };
@@ -746,6 +749,7 @@ struct Edit : ControlBase {
     void SetCursorId(LPWSTR);
     bool HasBorder();
     void ApplyTextPadding();
+    void ScrollToFitAfterResize();
 };
 
 //--- CheckboxCtrl
@@ -837,6 +841,8 @@ struct DropDown : ControlBase {
         bool isEditable = false;
         // draw a color swatch to the left of each item (annotation color lists)
         bool colorSwatches = false;
+        // false: created hidden, for a caller that positions it and then shows it
+        bool visible = true;
         // TODO: model or items
     };
 

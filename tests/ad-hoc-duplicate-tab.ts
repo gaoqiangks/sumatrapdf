@@ -266,8 +266,8 @@ async function runScenario(
       ) {
         fail(`${name}: navigating the copy changed the original: ${JSON.stringify(moved)}`);
       }
-      // The copy is appended, so wrapping forward returns to the source.
-      sendCommandSync(frame, cmdId("CmdNextTab"));
+      // The copy is immediately after the source, even when duplicating a background tab.
+      sendCommandSync(frame, cmdId("CmdPrevTab"));
       await client.waitForRenderIdle();
       if (current(await tabs(client)).file !== source || (await view(client)) !== sourceView) {
         fail(`${name}: switching back did not preserve the original view`);

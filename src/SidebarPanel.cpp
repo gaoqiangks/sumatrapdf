@@ -29,6 +29,7 @@
 #include "Favorites.h"
 #include "PageThumbnails.h"
 #include "TableOfContents.h"
+#include "TableOfContentsCommon.h"
 #include "SignatureUICommon.h"
 #include "SignatureUI.h"
 #include "LayersUI.h"
@@ -119,7 +120,7 @@ static int ViewControls(MainWindow* win, SidebarView v, ControlBase* out[2]) {
 bool IsSidebarViewAvailable(MainWindow* win, SidebarView v) {
     switch (v) {
         case SidebarView::Bookmarks:
-            return win->IsDocLoaded() && win->ctrl && win->ctrl->HasToc();
+            return win->IsDocLoaded() && HasTocForTab(win->CurrentTab());
         case SidebarView::Thumbnails:
             return CanShowThumbnails(win->CurrentTab());
         case SidebarView::Signatures:
@@ -150,6 +151,22 @@ SidebarPanel* SidebarPanelShowing(MainWindow* win, SidebarView v) {
 
 bool IsSidebarViewShown(MainWindow* win, SidebarView v) {
     return SidebarPanelShowing(win, v) != nullptr;
+}
+
+bool IsSidebarVisible(MainWindow* win) {
+    return win->uiState.sidebarTopVisible || win->uiState.sidebarBottomVisible;
+}
+
+void ShowSidebarForToggle(MainWindow* win) {
+    if (!IsSidebarVisible(win)) {
+        SidebarView view =
+            IsSidebarViewAvailable(win, SidebarView::Bookmarks) ? SidebarView::Bookmarks : SidebarView::Thumbnails;
+        ShowSidebarView(win, view);
+        return;
+    }
+    if (gSettings->sidebarAutoHide) {
+        FocusSidebarPanel(win->uiState.sidebarTopVisible ? win->sidebarTop : win->sidebarBottom);
+    }
 }
 
 static void SaveSidebarViews(MainWindow* win) {
@@ -223,6 +240,7 @@ void ShowSidebarView(MainWindow* win, SidebarView v) {
     if (!IsSidebarViewAvailable(win, v)) {
         return;
     }
+    RestoreHiddenSidebar(win);
     // about this document only, so only the panel that belongs to the document
     if (IsDocumentOnlyView(v)) {
         OnViewClick(win->sidebarTop, v);

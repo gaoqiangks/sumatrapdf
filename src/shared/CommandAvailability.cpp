@@ -24,7 +24,13 @@
 #include "FileHistory.h"
 #include "Favorites.h"
 #include "UpdateCheck.h"
+#if OS_WIN
+#include "Installer.h"
+#endif
 #include "CommandAvailability.h"
+#if OS_DARWIN && defined(SUMATRA_NG)
+#include "FileAssociations.h"
+#endif
 
 // clang-format off
 
@@ -37,15 +43,23 @@ static const i32 gNoDocWhitelist[] = {
     CmdToggleBoolSetting,
     CmdNavigateFilesInFolder,
     CmdExit,
+    CmdDefaultEsc,
     CmdNewWindow,
     CmdContributeTranslation,
     CmdOptions,
+    CmdInstallPortable,
+    CmdFileAssociations,
     CmdSetInverseSearch,
     CmdAdvancedSettings,
     CmdOpenSettingsFile,
     CmdConfigureRestrictedUse,
     CmdChangeLanguage,
+    CmdCustomizeToolbar,
+    CmdManageStamps,
+    CmdChooseOcrEngine,
+    CmdOcrLanguageSetup,
     CmdChangeTheme,
+    CmdSetMouseMode,
     CmdCheckUpdate,
     CmdHelpOpenManual,
     CmdHelpOpenManualOnWebsite,
@@ -53,6 +67,8 @@ static const i32 gNoDocWhitelist[] = {
     CmdToggleKeyboardHelp,
     CmdHelpVisitWebsite,
     CmdHelpAbout,
+    CmdReportBug,
+    CmdRequestFeature,
     CmdDebugShowNotif,
     CmdDebugStartStressTest,
     CmdDebugTogglePredictiveRender,
@@ -64,6 +80,7 @@ static const i32 gNoDocWhitelist[] = {
     CmdToggleFullscreen,
     CmdToggleMenuBar,
     CmdToggleToolbar,
+    CmdSetToolbarMode,
     CmdToggleCaption,
     CmdToggleInverseSearch,
     CmdToggleDisableLinks,
@@ -72,6 +89,7 @@ static const i32 gNoDocWhitelist[] = {
     CmdToggleWindowsSearchFilter,
     CmdInvertColors,
     CmdToggleGrayscale,
+    CmdToggleNightLight,
     CmdToggleLineWeights,
     CmdFavoriteToggle,
     CmdFavoriteShowInTab,
@@ -129,6 +147,8 @@ static const i32 gHiddenOnWasm[] = {
     CmdFixDefaultApp,
     CmdCreateShortcutToFile,
     CmdOpenSettingsFile,
+    CmdChooseOcrEngine,
+    CmdOcrLanguageSetup,
     CmdDebugShowCrashMiniDumps,
     CmdConfigureRestrictedUse,
     // there's one file picker here, the browser's
@@ -159,6 +179,7 @@ uintptr_t disableIfNoSelection[] = {
     CmdFindNextSel,
     CmdFindPrevSel,
     CmdTranslateSelection,
+    CmdTranslateSelectionTooltip,
     CmdTranslateSelectionWithDeepL,
     CmdTranslateSelectionWithGoogle,
     CmdTranslateSelectionWithGrokBuild,
@@ -172,14 +193,14 @@ uintptr_t disableIfNoSelection[] = {
     0,
 };
 
-// Needs extracted text. A comic, an image folder or a single image never has
-// any, so these stay out of the menu instead of sitting disabled.
+// Needs extracted text. Hide these for images whose text has not been recognized.
 static const i32 removeIfNoExtractedText[] = {
     CmdSelectCurrentPage,
     CmdShowSelectedText,
     CmdFindNextSel,
     CmdFindPrevSel,
     CmdTranslateSelection,
+    CmdTranslateSelectionTooltip,
     CmdTranslateSelectionWithGoogle,
     CmdTranslateSelectionWithDeepL,
     CmdTranslateSelectionWithGrokBuild,
@@ -205,6 +226,8 @@ static const i32 createAnnotFromSelection[] = {
 
 static const i32 removeIfNoInternetPerms[] = {
     CmdCheckUpdate,
+    CmdReportBug,
+    CmdRequestFeature,
     CmdTranslateSelectionWithGoogle,
     CmdTranslateSelectionWithDeepL,
     CmdSearchSelectionWithGoogle,
@@ -234,6 +257,9 @@ static const i32 removeIfNoFullscreenPerms[] = {
 
 static const i32 removeIfNoPrefsPerms[] = {
     CmdOptions,
+    CmdCustomizeToolbar,
+    CmdManageStamps,
+    CmdChooseOcrEngine,
     CmdSetInverseSearch,
     CmdAdvancedSettings,
     CmdOpenSettingsFile,
@@ -254,7 +280,9 @@ static const i32 removeIfNoPrefsPerms[] = {
 
 static const i32 removeIfNoCopyPerms[] = {
     CmdTranslateSelection,
+    CmdTranslateSelectionTooltip,
     CmdShowSelectedText,
+    CmdShowScannedRegionText,
     CmdTranslateSelectionWithGoogle,
     CmdTranslateSelectionWithDeepL,
     CmdSearchSelectionWithGoogle,
@@ -268,6 +296,13 @@ static const i32 removeIfNoCopyPerms[] = {
     CmdCopyComment,
     CmdCopyImage,
     CmdCopySelectionAsImage,
+    CmdCopyTextFromScannedRegion,
+    CmdToggleAutoOcr,
+    CmdRecognizeTextOnPage,
+    CmdRedoPageOcr,
+    CmdRecognizeTextRange,
+    CmdShowOcrResults,
+    CmdSearchScannedPages,
     CmdSaveSelectionAsImage,
     CmdSearchGoogleLens,
     CmdSearchGoogleLensPage,
@@ -310,6 +345,7 @@ static const i32 removeIfNoDiskAccessPerm[] = {
     CmdEditFavorites,
     CmdToggleFavoritesSort,
     CmdOpenSelectedDocument,
+    CmdOpenSelectedDocumentNewCopy,
     CmdPinSelectedDocument,
     CmdForgetSelectedDocument,
     CmdInvokeInverseSearch,
@@ -338,18 +374,25 @@ static const i32 removeIfAnnotsNotSupported[] = {
     CmdHideAnnotations,
     CmdToggleShowAnnotations,
     CmdToggleEditPDF,
+    CmdToggleEditContent,
     // added past the CmdCreateAnnotFirst..CmdCreateAnnotLast range, so the
     // range check doesn't catch it
     CmdCreateAnnotImageFromClipboard,
     CmdInsertImage,
     CmdSignWithImage,
     CmdAnnotationHighlightBrush,
+    CmdInkEraser,
+    CmdInsertBlankPage,
+    CmdRotatePdfPageLeft,
+    CmdRotatePdfPageRight,
+    CmdInsertPdfPages,
     CmdFindAnnotation,
     CmdCutAnnotation,
     CmdCopyAnnotation,
     CmdPasteAnnotation,
     CmdUndo,
     CmdRedo,
+    CmdAddComment,
     0,
 };
 
@@ -387,11 +430,14 @@ static const i32 gBlacklistCommandsFromPalette[] = {
     CmdNavigateFavorites,
     CmdNavigateTabs,
     CmdNavigateHistory,
+    CmdNavigateAnnotations,
     CmdQuickEditSettings,
     CmdNextTabSmart,
     CmdPrevTabSmart,
     CmdSetTheme,
+    CmdSetToolbarMode,
     CmdOpenSelectedDocument,
+    CmdOpenSelectedDocumentNewCopy,
     CmdPinSelectedDocument,
     CmdForgetSelectedDocument,
     CmdExpandAll,
@@ -475,6 +521,28 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (cmdId <= CmdFirst) {
         return CommandVisibility::Hide;
     }
+    if (cmdId == CmdInstallPortable) {
+#if OS_WIN
+        if (!CanInstallPortable()) {
+            return CommandVisibility::Hide;
+        }
+#else
+        return CommandVisibility::Hide;
+#endif
+    }
+    if (cmdId == CmdFileAssociations) {
+#if (OS_WIN && !defined(SUMATRA_NG)) || (OS_DARWIN && defined(SUMATRA_NG))
+        if (!CanConfigureFileAssociations()) {
+            return CommandVisibility::Hide;
+        }
+#else
+        return CommandVisibility::Hide;
+#endif
+    }
+    if ((cmdId == CmdReportBug || cmdId == CmdRequestFeature) &&
+        (OS_WASM || !HasPermission(Perm::CrashReports | Perm::DiskAccess))) {
+        return CommandVisibility::Hide;
+    }
 
     // sumatrapdfrestrict.ini wins over every rule below (e.g. the no-document whitelist)
     if (!HasPermission(Perm::InternetAccess) && CmdIdInList(cmdId, removeIfNoInternetPerms)) {
@@ -521,7 +589,7 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         return CommandVisibility::Show;
     }
 
-    if (cmdId == CmdInsertTextSnippet) {
+    if (cmdId == CmdInsertTextSnippet || cmdId == CmdInsertTextStamp) {
         return CommandVisibility::Hide;
     }
     if (cmdId == CmdToggleLayers && !ctx.hasLayers) {
@@ -540,7 +608,7 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         }
 #endif
     }
-    if (origCmdId == CmdInsertTextSnippet && !ctx.supportsAnnots) {
+    if ((origCmdId == CmdInsertTextSnippet || origCmdId == CmdInsertTextStamp) && !ctx.supportsAnnots) {
         return CommandVisibility::Hide;
     }
 
@@ -553,6 +621,15 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         // empty and dropped for unsupported types (images, comics, DjVu, …).
         if (!ctx.aiChatSupported) {
             return CommandVisibility::Hide;
+        }
+    }
+    // the toolbar button: greyed out, not removed, where chat is not supported
+    if (cmdId == CmdToggleAIChat) {
+        if (!ctx.aiChatAvailable) {
+            return CommandVisibility::Hide;
+        }
+        if (!ctx.aiChatSupported) {
+            return MapForSurface(CommandVisibility::Disable, surface);
         }
     }
     if (cmdId == CmdTranslateSelectionWithGrokBuild && !ctx.grokInstalled) {
@@ -646,11 +723,12 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         return CommandVisibility::Hide;
     }
 
+    bool imageWithoutText = ctx.isImageCollection && !ctx.hasRecognizedImageText;
     if (cmdId == CmdStopReadAloud) {
         if (!ctx.ttsAvailable) {
             return CommandVisibility::Hide;
         }
-        if (ctx.isImageCollection) {
+        if (imageWithoutText) {
             return CommandVisibility::Hide;
         }
         // listed while a session is active (speaking or paused) so speech can be
@@ -699,8 +777,8 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (cmdId == CmdToggleHighlightFormFields && !ctx.isPdf) {
         return CommandVisibility::Hide;
     }
-    if (ctx.isImageCollection && (CmdIdInList(cmdId, removeIfNoExtractedText) || cmdId == CmdSelectionHandler ||
-                                  origCmdId == CmdSelectionHandler)) {
+    if (imageWithoutText && (CmdIdInList(cmdId, removeIfNoExtractedText) || cmdId == CmdSelectionHandler ||
+                             origCmdId == CmdSelectionHandler)) {
         return CommandVisibility::Hide;
     }
     // selects the page's text; CHM / markdown use their own select-all
@@ -708,7 +786,7 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         return CommandVisibility::Hide;
     }
     // search has nothing to scan; the item stays, greyed, as in the Go To menu
-    if ((cmdId == CmdFindFirst || cmdId == CmdFindHistory) && ctx.isImageCollection) {
+    if ((cmdId == CmdFindFirst || cmdId == CmdFindHistory) && imageWithoutText && !ctx.ocrSearchEnabled) {
         return MapForSurface(CommandVisibility::Disable, surface);
     }
 
@@ -790,9 +868,10 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (!ctx.isPdf) {
         if (cmdId == CmdPdfShowInfo || cmdId == CmdPdfBake || cmdId == CmdPdfCompress || cmdId == CmdPdfDecompress ||
             cmdId == CmdPdfEncrypt || cmdId == CmdPdfDecrypt || cmdId == CmdPdfDeletePages ||
-            cmdId == CmdTogglePageBoxes || cmdId == CmdToggleEditPDF || cmdId == CmdMergePDF ||
-            cmdId == CmdRunPDFScript || cmdId == CmdSaveTrimmedPagesAs || cmdId == CmdPdfWatermark ||
-            cmdId == CmdPdfAddPageNumbers) {
+            cmdId == CmdTogglePageBoxes || cmdId == CmdToggleEditPDF || cmdId == CmdToggleEditContent ||
+            cmdId == CmdMergePDF || cmdId == CmdRunPDFScript || cmdId == CmdSaveTrimmedPagesAs ||
+            cmdId == CmdPdfWatermark || cmdId == CmdPdfAddPageNumbers || cmdId == CmdInsertBlankPage ||
+            cmdId == CmdRotatePdfPageLeft || cmdId == CmdRotatePdfPageRight || cmdId == CmdInsertPdfPages) {
             return CommandVisibility::Hide;
         }
         // XPS, EPUB, ... (anything MuPDF opened) extract to a new PDF (#6509)
@@ -831,7 +910,7 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
 
     if (cmdId == CmdDocumentExtractText) {
         bool canExtract = ctx.engineKind == kindEngineMupdf || ctx.engineKind == kindEngineDjVu;
-        if (!canExtract || ctx.isImageCollection) {
+        if (ctx.isImageCollection ? !ctx.canRecognizePages : !canExtract) {
             return CommandVisibility::Hide;
         }
     }
@@ -857,9 +936,8 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
                            cmdId == CmdExtendSelectionCharLeft || cmdId == CmdExtendSelectionCharRight ||
                            cmdId == CmdExtendSelectionWordLeft || cmdId == CmdExtendSelectionWordRight;
     if (isTextSelectCmd) {
-        // needs a fixed-page engine with extractable text: image collections
-        // have none and CHM / markdown do their own selection (#4684, #4116)
-        if (ctx.isImageCollection || ctx.isChm || !ctx.engineKind) {
+        // CHM and Markdown do their own selection (#4684, #4116).
+        if (imageWithoutText || ctx.isChm || !ctx.engineKind) {
             return CommandVisibility::Hide;
         }
     }
@@ -888,8 +966,10 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         return CommandVisibility::Hide;
     }
 
-    if ((cmdId == CmdToggleTrimEmptyMargins || cmdId == CmdTrimPagesToSelection || cmdId == CmdShowWholePages ||
-         cmdId == CmdToggleReadColumns || cmdId == CmdToggleColumnsWholePage) &&
+    if ((cmdId == CmdToggleTrimEmptyMargins || cmdId == CmdToggleTrimTopBottom ||
+         cmdId == CmdToggleTrimHeadersFooters || cmdId == CmdTrimHeadersFootersDialog ||
+         cmdId == CmdTrimPagesToSelection || cmdId == CmdShowWholePages || cmdId == CmdToggleReadColumns ||
+         cmdId == CmdToggleColumnsWholePage) &&
         !ctx.isFixedPage) {
         return CommandVisibility::Hide;
     }
@@ -972,6 +1052,33 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (cmdId == CmdSaveTrimmedPagesAs) {
         return ctx.hasTrimmedPages ? CommandVisibility::Show : MapForSurface(CommandVisibility::Disable, surface);
     }
+    if (cmdId == CmdInsertPdfPages && !HasPermission(Perm::DiskAccess)) {
+        return CommandVisibility::Hide;
+    }
+    if (cmdId == CmdAdjustPdfPages) {
+        return ctx.isPdf && HasPermission(Perm::DiskAccess) ? CommandVisibility::Show : CommandVisibility::Hide;
+    }
+    if (cmdId == CmdSaveSearchablePdf) {
+        bool supported = ctx.isPdf || (ctx.isImageCollection && ctx.canRecognizePages);
+        bool available = supported && HasPermission(Perm::DiskAccess) && !OS_WASM;
+        return available ? CommandVisibility::Show : CommandVisibility::Hide;
+    }
+    if (cmdId == CmdToggleCropPreview) {
+        return ctx.isPdf && ctx.hasManualCrop ? CommandVisibility::Show
+                                              : MapForSurface(CommandVisibility::Disable, surface);
+    }
+    if ((cmdId >= CmdAddPdfBookmark && cmdId <= CmdMovePdfBookmarkDown) || cmdId == CmdIndentPdfBookmark ||
+        cmdId == CmdOutdentPdfBookmark) {
+        return cmdId == CmdAddPdfBookmark && ctx.isPdf && HasPermission(Perm::DiskAccess) ? CommandVisibility::Show
+                                                                                          : CommandVisibility::Hide;
+    }
+    if (cmdId == CmdBatchCropPages || cmdId == CmdCropCurrentPage || cmdId == CmdLockSelectionRatio) {
+        if (!ctx.isPdf) {
+            return CommandVisibility::Hide;
+        }
+        bool can = ctx.hasSelection && !ctx.hasTextSelection;
+        return can ? CommandVisibility::Show : MapForSurface(CommandVisibility::Disable, surface);
+    }
 
     if ((cmdId == CmdSaveAnnotations) || (cmdId == CmdSaveAnnotationsNewFile) || (cmdId == CmdDiscardChanges)) {
         return ctx.hasUnsavedAnnotations ? CommandVisibility::Show : MapForSurface(CommandVisibility::Disable, surface);
@@ -1016,6 +1123,15 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (!ctx.cursorOnComment && (cmdId == CmdCopyComment || cmdId == CmdShowAnnotationText)) {
         return CommandVisibility::Hide;
     }
+    // highlights the text selection and comments it, or comments the
+    // annotation under the cursor (the selected one from the palette)
+    if (cmdId == CmdAddComment) {
+        Annotation* annot = ctx.annotationUnderCursor ? ctx.annotationUnderCursor : ctx.selectedAnnotation;
+        bool canComment = AnnotationIsLive(annot) && annot->type != AnnotationType::Widget;
+        if (!ctx.hasTextSelection && !canComment) {
+            return CommandVisibility::Hide;
+        }
+    }
     if (!ctx.cursorOnImage && cmdId == CmdCopyImage) {
         return CommandVisibility::Hide;
     }
@@ -1029,6 +1145,27 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
     if (cmdId == CmdCopySelectionAsImage || cmdId == CmdSaveSelectionAsImage) {
         bool isRect = ctx.hasSelection && !ctx.hasTextSelection;
         return isRect ? CommandVisibility::Show : CommandVisibility::Hide;
+    }
+    if (cmdId == CmdCopyTextFromScannedRegion) {
+        return !OS_WASM && ctx.isFixedPage && ctx.hasDrawnRectSelection ? CommandVisibility::Show
+                                                                        : CommandVisibility::Hide;
+    }
+    if (cmdId == CmdToggleAutoOcr || cmdId == CmdRecognizeTextOnPage || cmdId == CmdRedoPageOcr ||
+        cmdId == CmdRecognizeTextRange || cmdId == CmdSearchScannedPages) {
+        bool supported = ctx.isPdf || ctx.isImageCollection;
+        return !OS_WASM && supported && ctx.isFixedPage ? CommandVisibility::Show : CommandVisibility::Hide;
+    }
+    if (cmdId == CmdChooseOcrLanguage) {
+        return !OS_WASM && ctx.isFixedPage ? CommandVisibility::Show : CommandVisibility::Hide;
+    }
+    if (cmdId == CmdCancelPageOcr) {
+        return ctx.pageOcrRunning ? CommandVisibility::Show : CommandVisibility::Hide;
+    }
+    if (cmdId == CmdShowOcrResults) {
+        return ctx.hasOcrReport ? CommandVisibility::Show : CommandVisibility::Hide;
+    }
+    if (cmdId == CmdShowScannedRegionText) {
+        return ctx.hasScannedRegionText ? CommandVisibility::Show : CommandVisibility::Hide;
     }
     if (cmdId == CmdSearchGoogleLens) {
         bool can = ctx.isFixedPage && ctx.hasSelection;
@@ -1044,21 +1181,24 @@ CommandVisibility GetCommandVisibility(int cmdId, const AppCommandCtx& ctx, Comm
         bool onImage = ctx.cursorOnImage || ctx.engineKind == kindEngineImage;
         return onImage ? CommandVisibility::Show : CommandVisibility::Hide;
     }
-    if ((cmdId == CmdToggleBookmarks) || (cmdId == CmdToggleTableOfContents)) {
-        return ctx.hasToc ? CommandVisibility::Show : CommandVisibility::Hide;
+    if (groupCmdId == CmdToggleBookmarks || groupCmdId == CmdToggleTableOfContents) {
+        return ctx.hasSidebarToc ? CommandVisibility::Show : MapForSurface(CommandVisibility::Disable, surface);
+    }
+    if (groupCmdId == CmdToggleSidebar) {
+        return (ctx.hasSidebarToc || ctx.isFixedPage) ? CommandVisibility::Show
+                                                      : MapForSurface(CommandVisibility::Disable, surface);
     }
 
     if (cmdId == CmdToggleToolbarShowReadAloud && !ctx.ttsAvailable) {
         return CommandVisibility::Hide;
     }
 
-    // No extractable text on comics, image folders, or single images.
     if (cmdId == CmdToggleReadAloud || cmdId == CmdReadAloudFromTopPage || cmdId == CmdReadAloudSelection ||
         cmdId == CmdReadAloudFromCursorPosition || cmdId == CmdPauseReadAloud || cmdId == CmdContinueReadAloud) {
         if (!ctx.ttsAvailable) {
             return CommandVisibility::Hide;
         }
-        if (ctx.isImageCollection) {
+        if (imageWithoutText) {
             return CommandVisibility::Hide;
         }
     }

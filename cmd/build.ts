@@ -49,7 +49,10 @@ General options:
   -32                     Select Win32 (valid only with Windows -rel)
 
 Both editions are built: out/<config>/SumatraPDF.exe and
-out/<config>/texstudio37/SumatraPDF3.7.exe (with -static for static targets).`;
+out/<config>/texstudio37/SumatraPDF3.7.exe (with -static for static targets).
+
+MSBuild accepts the optional SENDMEAFILE_UPLOAD_KEY_XOR define in SumatraBuildDefines.
+Pass the key bytes XORed with 0x5a and hex encoded.`;
 
 class CliError extends Error {}
 

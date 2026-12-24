@@ -14,6 +14,7 @@
 #include "gui/Gfx.h"
 #include "gui/VirtCtrl.h"
 #include "gui/win/WinGui.h"
+#include "gui/win/WebView.h"
 #include "gui/win/TabsCtrl.h"
 
 #include "Settings.h"
@@ -59,10 +60,14 @@
 #include "HomePage.h"
 #include "Notifications.h"
 #include "AIChatCommon.h"
+#include "AIChatPanelCommon.h"
 #include "SumatraDialogs.h"
+#include "SumatraConfig.h"
+#include "IssueReport.h"
 #include "TabGroupsManage.h"
 #include "PageGridDialogCommon.h"
 #include "AnnotEditToolbar.h"
+#include "AnnotTextPopup.h"
 #include "AnnotFilterToolbar.h"
 #include "Annotation.h"
 #include "Menu.h"
@@ -195,6 +200,7 @@ void AddFavoriteSilent(MainWindow* win, int pageNo) {
         fn->scrollPos = PointF((float)ss.x, (float)ss.y);
     }
     VecAppend(*fs->favorites, fn);
+    UpdateFavoritesTreeForAllWindows();
 }
 
 // Drive favorites on the already-open document for tests/issue-3744.ts.
@@ -419,7 +425,7 @@ static TempStr MarkupAnnotsResultTemp(Str action, int x, int y, int* exitCodeOut
         bool isMarkup = tp == AnnotationType::Highlight || tp == AnnotationType::Underline ||
                         tp == AnnotationType::Squiggly || tp == AnnotationType::StrikeOut;
         bool isShape = tp == AnnotationType::Square || tp == AnnotationType::Circle || tp == AnnotationType::Polygon ||
-                       tp == AnnotationType::PolyLine || tp == AnnotationType::Ink;
+                       tp == AnnotationType::PolyLine || tp == AnnotationType::Ink || tp == AnnotationType::Line;
         bool isStamp = tp == AnnotationType::Stamp;
         bool isRedact = tp == AnnotationType::Redact;
         bool isFileAttachment = tp == AnnotationType::FileAttachment;
@@ -444,6 +450,8 @@ static TempStr MarkupAnnotsResultTemp(Str action, int x, int y, int* exitCodeOut
             typeName = StrL("Polygon");
         } else if (tp == AnnotationType::PolyLine) {
             typeName = StrL("PolyLine");
+        } else if (tp == AnnotationType::Line) {
+            typeName = StrL("Line");
         } else if (tp == AnnotationType::Ink) {
             typeName = StrL("Ink");
         } else if (tp == AnnotationType::Stamp) {
@@ -1011,8 +1019,11 @@ static void ExecuteControlRequest(ControlRequest* req) {
         case ControlCmd::TestScrollToLink: {
             i32 minDelta = 50;
             IntArg(req, 0, minDelta);
+            // optional zoom in percent; -1 for Fit Page
+            i32 zoom = 200;
+            IntArg(req, 1, zoom);
             int exitCode = 0;
-            Str res = ScrollToLinkResultTemp(minDelta, &exitCode);
+            Str res = ScrollToLinkResultTemp(minDelta, &exitCode, zoom == -1 ? kZoomFitPage : (float)zoom);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -1252,6 +1263,13 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestTocEditBookmark: {
+            int exitCode = 0;
+            Str res = TocEditBookmarkResultTemp(StringArg(req, 0), StringArg(req, 1), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         case ControlCmd::TestTocRows: {
             int exitCode = 0;
             Str res = TocRowsResultTemp(&exitCode);
@@ -1263,6 +1281,47 @@ static void ExecuteControlRequest(ControlRequest* req) {
             int exitCode = 0;
             Str res = SelectedTextResultTemp(&exitCode);
             AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestIssueReport: {
+            Str res;
+            if (gForTesting) {
+                res = IssueReportDialogTestTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2),
+                                                StringArg(req, 3));
+            }
+            AppendTestResult(req, gForTesting ? 0 : 1, res);
+            break;
+        }
+
+        case ControlCmd::TestCustomizeToolbar: {
+            i32 arg = -1;
+            IntArg(req, 1, arg);
+            AppendTestResult(req, 0, CustomizeToolbarDialogTestTemp(StringArg(req, 0), arg));
+            break;
+        }
+
+        case ControlCmd::TestCommentEdit: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, CommentEditTestTemp(win, StringArg(req, 0), StringArg(req, 1)));
+            break;
+        }
+
+        case ControlCmd::TestCommentHover: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, CommentHoverTestTemp(win, StringArg(req, 0), StringArg(req, 1)));
+            break;
+        }
+
+        case ControlCmd::TestAnnotMark: {
+            MainWindow* win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+            AppendTestResult(req, 0, AnnotMarkTestTemp(win, StringArg(req, 0)));
+            break;
+        }
+
+        case ControlCmd::TestManageStamps: {
+            AppendTestResult(req, 0,
+                             ManageStampsDialogTestTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2)));
             break;
         }
 
@@ -1423,8 +1482,16 @@ static void ExecuteControlRequest(ControlRequest* req) {
         case ControlCmd::TestDocumentProperties: {
             int exitCode = 0;
             Str action = StringArg(req, 0);
-            Str res = str::Eq(action, StrL("buttons")) ? PropertiesDialogButtonsTemp(&exitCode)
-                                                       : DocumentPropertiesResultTemp(&exitCode);
+            Str res;
+            if (str::Eq(action, StrL("buttons"))) {
+                res = PropertiesDialogButtonsTemp(&exitCode);
+            } else if (str::Eq(action, StrL("update-eutl"))) {
+                res = PropertiesDialogClickUpdateEutlTemp(&exitCode);
+            } else if (str::Eq(action, StrL("cancel-eutl"))) {
+                res = PropertiesDialogClickCancelEutlTemp(&exitCode);
+            } else {
+                res = DocumentPropertiesResultTemp(&exitCode);
+            }
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -1504,8 +1571,24 @@ static void ExecuteControlRequest(ControlRequest* req) {
         }
 
         case ControlCmd::TestSelectWordEdges: {
+            int pageNo = 1;
+            IntArg(req, 1, pageNo);
             int exitCode = 0;
-            Str res = SelectWordEdgesResultTemp(StringArg(req, 0), &exitCode);
+            Str res = SelectWordEdgesResultTemp(StringArg(req, 0), pageNo, &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestCtrlDoubleClickWords: {
+            int exitCode = 0;
+            Str res = CtrlDoubleClickWordsResultTemp(StringArg(req, 0), StringArg(req, 1), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestTranslateTip: {
+            int exitCode = 0;
+            Str res = TranslateTipTestResultTemp(StringArg(req, 0), &exitCode);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -1516,8 +1599,11 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 AppendError(req, StrL("TestRotatedTextMouseDrag expects string word"));
                 break;
             }
+            // 1: any text, not only rotated
+            int anyText = 0;
+            IntArg(req, 1, anyText);
             int exitCode = 0;
-            Str res = RotatedTextMouseDragResultTemp(word, &exitCode);
+            Str res = RotatedTextMouseDragResultTemp(word, &exitCode, anyText != 0);
             AppendTestResult(req, exitCode, res);
             break;
         }
@@ -1813,6 +1899,13 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestPdfAdjustment:
+            TestPdfAdjustment(req);
+            break;
+        case ControlCmd::TestDocumentText:
+            SetTestDocumentText(StringArg(req, 0));
+            AppendTestResult(req, 0, StrL("OK"));
+            break;
         case ControlCmd::TestSaveFileName: {
             SetTestSaveFileName(StringArg(req, 0));
             AppendTestResult(req, 0, StrL("OK"));
@@ -1967,6 +2060,14 @@ static void ExecuteControlRequest(ControlRequest* req) {
                 PaintAnnotFilterWindow(win);
             } else if (str::EqI(action, StrL("note"))) {
                 ToggleAnnotFilterNote(win);
+            } else if (str::EqI(action, StrL("expand"))) {
+                ToggleAnnotFilterExpanded(win);
+            } else if (str::EqI(action, StrL("follow"))) {
+                ToggleAnnotFilterFollow(win);
+            } else if (str::EqI(action, StrL("editfield"))) {
+                i32 field = 0;
+                IntArg(req, 1, field);
+                AnnotFilterStartFieldEdit(win, field);
             }
             AppendTestResult(req, 0, AnnotFilterToolbarStateTemp(win));
             break;
@@ -2162,6 +2263,28 @@ static void ExecuteControlRequest(ControlRequest* req) {
             break;
         }
 
+        case ControlCmd::TestTrim: {
+            int exitCode = 0;
+            Str res = TrimTestResultTemp(StringArg(req, 0), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestTrimDialog: {
+            int exitCode = 0;
+            Str res = TrimDialogTestResultTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
+        case ControlCmd::TestContentEdit: {
+            int exitCode = 0;
+            Str res = ContentEditTestResultTemp(StringArg(req, 0), StringArg(req, 1), StringArg(req, 2),
+                                                StringArg(req, 3), StringArg(req, 4), &exitCode);
+            AppendTestResult(req, exitCode, res);
+            break;
+        }
+
         case ControlCmd::TestFavoriteNav: {
             Str action = StringArg(req, 0);
             i32 pageNo = 0;
@@ -2214,6 +2337,47 @@ static void ExecuteControlRequest(ControlRequest* req) {
         case ControlCmd::TestAIChatReplay: {
             Str userMsg = StringArg(req, 0);
             Str response = StringArg(req, 1);
+            Str action = StringArg(req, 2);
+            if (gForTesting && len(action)) {
+                MainWindow* win = len(gWindows) ? gWindows[0] : nullptr;
+                if (!win || !win->aiChatWebViewReady || !win->aiChatWebView) {
+                    AppendTestResult(req, 2, StrL("Waiting for chat"));
+                    break;
+                }
+                if (str::Eq(action, StrL("dom"))) {
+                    // WebView2 delivers the snapshot asynchronously. Poll on the next request.
+                    static str::Builder snapshot;
+                    if (len(snapshot)) {
+                        AppendTestResult(req, 0, str::DupTemp(ToStr(snapshot)));
+                        snapshot.Reset();
+                        break;
+                    }
+                    auto* view = win->aiChatWebView;
+                    view->events.jsNotify = [](void*, Str method, Str params) {
+                        if (str::Eq(method, StrL("chatDOM"))) {
+                            snapshot.Reset();
+                            snapshot.Append(params);
+                        }
+                    };
+                    view->Eval(
+                        StrL("window.__sumatra__.notify('chatDOM', "
+                             "document.querySelector('#chat .assistant:last-child')?.innerHTML || '', "
+                             "!!document.querySelector('link[href=\"temml.css\"]')?.sheet)"));
+                    AppendTestResult(req, 2, StrL("Waiting for snapshot"));
+                    break;
+                }
+                if (str::Eq(action, StrL("stream")) || str::Eq(action, StrL("finish"))) {
+                    if (len(userMsg)) {
+                        WebViewAddUser(win, userMsg);
+                    }
+                    WebViewAppendText(win, response);
+                    if (str::Eq(action, StrL("finish"))) {
+                        WebViewFlushBlock(win);
+                    }
+                    AppendTestResult(req, 0, StrL("OK"));
+                    break;
+                }
+            }
             if (len(userMsg) == 0 || len(response) == 0) {
                 AppendError(req, StrL("TestAIChatReplay expects string userMsg, string response"));
                 break;
@@ -2371,6 +2535,15 @@ void SnapshotRenderIdle(ControlRequest* req) {
         UpdateWindow(win->hwndCanvas);
     }
     uitask::DrainQueue();
+    // a drained task can swap the document (ReloadDocumentAsyncFinish) or
+    // close the window, which frees the DisplayModel taken above
+    win = len(gWindows) > 0 ? gWindows[0] : nullptr;
+    dm = win && win->IsDocLoaded() ? win->AsFixed() : nullptr;
+    if (!dm) {
+        str::BufSet(Str(req->idleInfo, dimof(req->idleInfo)), StrL("doc-changed"));
+        req->done.Set();
+        return;
+    }
     if (win->hwndCanvas) {
         InvalidateRect(win->hwndCanvas, nullptr, FALSE);
         UpdateWindow(win->hwndCanvas);

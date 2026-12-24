@@ -17,6 +17,7 @@
 #include "base/Win.h"
 #include "base/Launch.h"
 #include "base/Http.h"
+#include "base/Dict.h"
 #include "base/Archive.h"
 #include "base/Timer.h"
 #include "base/CmdLineArgs.h"
@@ -51,9 +52,11 @@
 #include "TextSearch.h"
 #include "Notifications.h"
 #include "MainWindow.h"
+#include "ContentEditCommon.h"
 #include "AnnotPlacement.h"
 #include "AIChatTypes.h"
 #include "WindowTab.h"
+#include "PdfToolsCommon.h"
 #include "UpdateCheck.h"
 #include "Commands.h"
 #include "Flags.h"
@@ -115,6 +118,8 @@
 #include "SumatraPDF.h"
 #include "PerfLog.h"
 #include "SumatraPDFCommon.h"
+#include "MouseMode.h"
+#include "ToolbarCommon.h"
 #include "RestrictedUseConfig.h"
 #include "VirtualDesktop.h"
 
@@ -125,7 +130,9 @@ Kind kNotifThumbnailProgress = "thumbnailProgress";
 
 #include "SumatraLog.h"
 
-static void CreateThumbnailFromFileAsync(FileState* ds, EngineBase* engine);
+static void CreateThumbnailFromFileAsync(FileState* ds, EngineBase* engine, int pageNo);
+static void RememberThumbnailPage(Str path, int pageNo);
+static int ThumbnailPageOf(Str path);
 
 // in restricted mode, some features can be disabled (such as
 // opening files, printing, following URLs), so that SumatraPDF
@@ -165,6 +172,11 @@ FileEBookUI* GetFileEBookUI(Str filePath) {
     return fs ? fs->eBookUI : nullptr;
 }
 
+static void TranslateMouseModeCommandNames();
+static void TranslateToolbarModeCommandNames();
+static void SetToolbarModeForWindow(MainWindow* win, int mode);
+static TempStr ToolbarModeCommandNameTemp(int mode);
+
 void SetCurrentLang(Str langCode) {
     if (len(langCode) == 0) {
         return;
@@ -172,6 +184,10 @@ void SetCurrentLang(Str langCode) {
     str::ReplaceWithCopy(&gSettings->uiLanguage, langCode);
     trans::SetCurrentLangByCode(gSettings->uiLanguage);
     SetGuiFontLang(gSettings->uiLanguage);
+    // their names are made when the settings load (#6713)
+    TranslateThemeCommandNames();
+    TranslateMouseModeCommandNames();
+    TranslateToolbarModeCommandNames();
 }
 
 void InitializePolicies(bool restrict) {
@@ -290,7 +306,7 @@ bool IsUIRtl() {
     return trans::IsCurrLangRtl();
 }
 
-bool ShouldSaveThumbnail(FileState* ds) {
+static bool ShouldSaveThumbnailImpl(FileState* ds, bool ifHasThumbnail) {
     // don't create thumbnails if we won't be needing them at all
     if (!HasPermission(Perm::SavePreferences)) {
         return false;
@@ -306,20 +322,26 @@ bool ShouldSaveThumbnail(FileState* ds) {
 
     // don't create thumbnails for files that won't need them anytime soon
     Vec<FileState*> list;
-    if (gSettings->homePageSortByFrequentlyRead) {
-        FileHistoryGetFrequencyOrder(list);
-    } else {
-        FileHistoryGetRecentlyOpenedOrder(list);
-    }
+    FileHistoryGetHomePageOrder(list);
     int idx = VecFind(list, ds);
     if (idx < 0) {
         return false;
     }
 
-    if (HasThumbnail(ds)) {
+    if (!ifHasThumbnail && HasThumbnail(ds)) {
         return false;
     }
     return true;
+}
+
+bool ShouldSaveThumbnail(FileState* ds) {
+    return ShouldSaveThumbnailImpl(ds, false);
+}
+
+// like ShouldSaveThumbnail but true also when there already is a thumbnail:
+// ThumbnailsType lastread replaces it when a document is closed
+static bool ShouldRefreshThumbnail(FileState* ds) {
+    return ShouldSaveThumbnailImpl(ds, true);
 }
 
 bool ScrollbarsAreHidden() {
@@ -335,11 +357,7 @@ SeqStrings gToolbarModeNames = "show\0hide\0overlay\0";
 
 int ToolbarModeFromPrefs() {
     int idx = SeqStrIndexIS(gToolbarModeNames, gSettings->toolbar);
-    if (idx < 0) {
-        // not set / invalid: derive from the legacy showToolbar bool
-        idx = gSettings->showToolbar ? kToolbarShow : kToolbarHide;
-    }
-    return idx;
+    return idx < 0 ? kToolbarShow : idx;
 }
 
 bool ToolbarModeIsHidden() {
@@ -359,11 +377,13 @@ void SetToolbarMode(int mode) {
 
 int FullscreenToolbarModeFromPrefs() {
     int idx = SeqStrIndexIS(gToolbarModeNames, gSettings->fullscreen.toolbar);
-    if (idx < 0) {
-        // not set / invalid: derive from the legacy Fullscreen.ShowToolbar bool
-        idx = gSettings->fullscreen.showToolbar ? kToolbarShow : kToolbarHide;
-    }
-    return idx;
+    return idx < 0 ? kToolbarHide : idx;
+}
+
+// the ShowToolbar bools are what 3.6 reads: keep them the same as the modes
+void SyncLegacyToolbarSettings() {
+    gSettings->showToolbar = ToolbarModeFromPrefs() != kToolbarHide;
+    gSettings->fullscreen.showToolbar = FullscreenToolbarModeFromPrefs() != kToolbarHide;
 }
 
 void SetFullscreenToolbarMode(int mode) {
@@ -955,12 +975,14 @@ bool AppendFileFilterForDoc(DocController* ctrl, str::Builder& fileFilter) {
     auto ext = ctrl->GetDefaultFileExt();
     if (str::EqI(ext, StrL(".xps"))) {
         fileFilter.Append(Tr("XPS documents"));
-    } else if (str::EqI(ext, StrL(".docx"))) {
+    } else if (str::EqI(ext, StrL(".docx")) || str::EqI(ext, StrL(".doc")) || str::EqI(ext, StrL(".wps"))) {
         fileFilter.Append(Tr("Word documents"));
     } else if (str::EqI(ext, StrL(".xlsx"))) {
         fileFilter.Append(Tr("Excel workbooks"));
-    } else if (str::EqI(ext, StrL(".pptx"))) {
+    } else if (str::EqI(ext, StrL(".pptx")) || str::EqI(ext, StrL(".ppt")) || str::EqI(ext, StrL(".dps"))) {
         fileFilter.Append(Tr("PowerPoint presentations"));
+    } else if (str::EqI(ext, StrL(".hwpx"))) {
+        fileFilter.Append(Tr("Hancom Word documents"));
     } else if (str::EqI(ext, StrL(".epub"))) { // NOLINT(bugprone-branch-clone): see kindEngineEpub below
         // .epub can be handled by kindEngineMupdf
         fileFilter.Append(Tr("EPUB ebooks"));
@@ -1107,30 +1129,6 @@ bool IsAtDocumentBottom(MainWindow* win) {
     return false;
 }
 
-// A command that goes on (next page, Page Down, Space, ...) at the end of the
-// document while the next-file hint shows opens that file, as the hint offers:
-// the first going on shows it, the second takes it. The wheel doesn't come
-// here, so a burst of notches can't open a file. True when it opened.
-bool GoOnToNextFile(MainWindow* win, int cmdId) {
-    bool goesOn = cmdId == CmdGoToNextPage || cmdId == CmdScrollDown || cmdId == CmdScrollDownHalfPage ||
-                  cmdId == CmdScrollDownPage;
-    DisplayModel* dm = win ? win->AsFixed() : nullptr;
-    if ((cmdId == CmdScrollRight || cmdId == CmdScrollLeft) && dm && !dm->NeedHScroll()) {
-        // manga (R2L): Left goes on
-        goesOn = (cmdId == CmdScrollRight) != dm->GetDisplayR2L();
-    }
-    if (!goesOn || !IsMainWindowValidAndNotClosing(win) || !win->IsDocLoaded() || win->IsCurrentTabAbout()) {
-        return false;
-    }
-    NotificationWnd* hint = GetNotificationForGroup(win, kNotifNextFileHint);
-    if (!hint || NotificationTab(hint) != win->CurrentTab() || !IsAtDocumentBottom(win)) {
-        return false;
-    }
-    DismissNextFileScrollHint(win);
-    OpenNextPrevFileInFolder(win, true);
-    return true;
-}
-
 void OnNextFileHintClosed(NotificationClosedEvent* ev) {
     RemoveNotification(ev->wnd);
     if (ev->reason != NotifCloseReason::User) {
@@ -1240,11 +1238,10 @@ static void OnWordCountNotifClosed(NotificationClosedEvent* ev) {
     RemoveNotification(ev->wnd);
 }
 
-static Kind kNotifSelectedText = "notifSelectedText";
-constexpr int kSelectedTextMaxChars = 1000;
-
 // CmdShowSelectedText (#6496): the selection's text exactly as the document
-// has it, to check its text layer without pasting it somewhere
+// has it, to check its text layer without pasting it somewhere. In a text
+// window, not a notification: a page of it scrolls, and a part of it can be
+// selected and copied (#6668)
 void ShowSelectedText(MainWindow* win) {
     WindowTab* tab = win->CurrentTab();
     bool isTextOnly = false;
@@ -1252,28 +1249,7 @@ void ShowSelectedText(MainWindow* win) {
     if (len(text) == 0) {
         return;
     }
-    int nChars = Utf8CodepointCount(text);
-    if (nChars > kSelectedTextMaxChars) {
-        Str start = Utf8SliceByCodepoints(text, 0, kSelectedTextMaxChars);
-        TempStr note =
-            fmt(Tr("(the first %d of %d characters; Copy gets all of them)").s, kSelectedTextMaxChars, nChars);
-        text = fmt("%s\xE2\x80\xA6\n\n%s", start, note);
-    }
-    RemoveNotificationsForGroup(win, kNotifSelectedText);
-    NotificationCreateArgs args;
-    args.win = win;
-    args.tab = tab;
-    args.groupId = kNotifSelectedText;
-    args.timeoutMs = kNotifNoTimeout;
-    // the document's text: shown verbatim, never parsed as markup
-    args.plainText = true;
-    args.msg = text;
-    ShowNotification(args);
-}
-
-TempStr SelectedTextNotifMsgTemp(MainWindow* win) {
-    NotificationWnd* wnd = GetNotificationForGroup(win, kNotifSelectedText);
-    return wnd ? NotificationGetMessageTemp(wnd) : TempStr{};
+    ShowSelectedTextWindow(win, Tr("Selected Text"), text);
 }
 
 // the word count notification's text, for tests
@@ -1639,6 +1615,11 @@ static void SetAnnotCreateArgsFromCommand(AnnotCreateArgs& args, CustomCommand* 
     }
 }
 
+int NightLightStrength() {
+    auto& ui = gSettings->fixedPageUI;
+    return ui.nightLight ? std::clamp(ui.nightLightStrength, 0, 100) : 0;
+}
+
 void SetAnnotCreateArgs(AnnotCreateArgs& args, CustomCommand* cmd) {
     auto& a = gSettings->annotations;
     ParsedColor* col = nullptr;
@@ -1703,6 +1684,37 @@ void SetAnnotCreateArgs(AnnotCreateArgs& args, CustomCommand* cmd) {
     }
 }
 
+// Add Comment's highlight: in CommentColor (unset: HighlightColor), unless the
+// command gives a color
+void SetCommentHighlightArgs(AnnotCreateArgs& args, CustomCommand* cmd) {
+    args.annotType = AnnotationType::Highlight;
+    SetAnnotCreateArgs(args, cmd);
+    ParsedColor* col = GetParsedColor(gSettings->annotations.commentColor);
+    if (col && col->parsedOk && !GetCommandArg(cmd, kCmdArgColor)) {
+        args.col = *col;
+    }
+}
+
+// CmdInsertTextSnippet makes a free text box, CmdInsertTextStamp a custom
+// text stamp (Settings > Stamps) in the stamp's color
+void SetInsertTextCreateArgs(AnnotCreateArgs& args, CustomCommand* cmd) {
+    bool isStamp = cmd && cmd->origId == CmdInsertTextStamp;
+    args.annotType = isStamp ? AnnotationType::Stamp : AnnotationType::FreeText;
+    SetAnnotCreateArgs(args, isStamp ? nullptr : cmd);
+    args.content = GetCommandStringArg(cmd, kCmdArgText, {});
+    if (!isStamp) {
+        return;
+    }
+    Str col = GetCommandStringArg(cmd, kCmdArgColor, {});
+    if (!str::IsEmptyOrWhiteSpace(col)) {
+        ParsedColor pc;
+        ParseColor(pc, col);
+        if (pc.parsedOk) {
+            args.col = pc;
+        }
+    }
+}
+
 void TocItemToText(str::Builder& s, TocItem* item, int level) {
     while (item) {
         if (item->title) {
@@ -1742,6 +1754,9 @@ bool ToggleCmdState(MainWindow* win, CustomCommand* cmd, int cmdId, bool& on) {
         case CmdToggleCaption:
             on = gSettings->showCaption;
             return true;
+        case CmdToggleAIChat:
+            on = AIChatGetTabPanelOpen(tab) != AIChatBackend::None;
+            return true;
         case CmdToggleSidebarAutoHide:
             on = gSettings->sidebarAutoHide;
             return true;
@@ -1762,6 +1777,9 @@ bool ToggleCmdState(MainWindow* win, CustomCommand* cmd, int cmdId, bool& on) {
             return true;
         case CmdToggleGrayscale:
             on = gSettings->fixedPageUI.grayscale;
+            return true;
+        case CmdToggleNightLight:
+            on = gSettings->fixedPageUI.nightLight;
             return true;
         case CmdToggleLineWeights:
             on = gSettings->showLineWeights;
@@ -1791,8 +1809,11 @@ bool ToggleCmdState(MainWindow* win, CustomCommand* cmd, int cmdId, bool& on) {
             on = IsKeyboardHelpVisible();
             return true;
         case CmdToggleReadAloud:
-            on = TtsIsSpeaking();
+            on = ReadAloudIsPlaying();
             return true;
+        case CmdToggleAutoOcr:
+            on = tab && tab->autoOcr;
+            return dm != nullptr;
         case CmdFindToggleMatchCase:
             on = win->findMatchCase;
             return true;
@@ -1807,6 +1828,9 @@ bool ToggleCmdState(MainWindow* win, CustomCommand* cmd, int cmdId, bool& on) {
             return true;
         case CmdToggleEditPDF:
             on = win->pdfAnnotationsToolbarEnabled;
+            return true;
+        case CmdToggleEditContent:
+            on = IsContentEditOn(win);
             return true;
         case CmdToggleKeyboardLinkFollowing:
             on = win->linkFollowActive;
@@ -1848,6 +1872,18 @@ bool ToggleCmdState(MainWindow* win, CustomCommand* cmd, int cmdId, bool& on) {
             return true;
         case CmdToggleTrimEmptyMargins:
             on = dm->GetTrimEmptyMargins();
+            return true;
+        case CmdToggleTrimTopBottom:
+            on = dm->GetTrimTopBottom();
+            return true;
+        case CmdToggleTrimHeadersFooters:
+            on = dm->GetTrimHeadersFooters();
+            return true;
+        case CmdLockSelectionRatio:
+            on = win->lockSelectionRatio;
+            return true;
+        case CmdToggleCropPreview:
+            on = dm->HasUserCrop() && dm->GetCropPreview();
             return true;
         case CmdToggleFreePan:
             on = dm->GetFreePan();
@@ -1892,6 +1928,199 @@ bool RunDocColorsFollowThemeCmd(CustomCommand* cmd) {
     UpdateDocumentColors();
     ScheduleSaveSettings();
     return true;
+}
+
+// --- MouseMode ---
+
+static const Str kMouseModeNames[] = {StrL("default"), StrL("select"), StrL("hand"), StrL("zoom")};
+constexpr int kMouseModeCount = dimofi(kMouseModeNames);
+
+// the mode in effect: MouseMode from the settings, or zoom until the app
+// closes (CmdSetMouseMode doesn't save zoom)
+static MouseMode gMouseMode = MouseMode::Default;
+// [CmdSetMouseMode <mode>] for each mode, in MouseMode order
+static int gMouseModeCmdIds[kMouseModeCount];
+
+static MouseMode MouseModeFromStr(Str s, bool* ok = nullptr) {
+    for (int i = 0; i < kMouseModeCount; i++) {
+        if (str::EqI(s, kMouseModeNames[i])) {
+            if (ok) {
+                *ok = true;
+            }
+            return (MouseMode)i;
+        }
+    }
+    if (ok) {
+        *ok = false;
+    }
+    return MouseMode::Default;
+}
+
+static Str MouseModeToStr(MouseMode mode) {
+    return kMouseModeNames[(int)mode];
+}
+
+static Str MouseModeDisplayName(MouseMode mode) {
+    switch (mode) {
+        case MouseMode::Select:
+            return Tr("Select Text");
+        case MouseMode::Hand:
+            return Tr("Hand");
+        case MouseMode::Zoom:
+            return Tr("Marquee Zoom");
+        default:
+            return Tr("Default");
+    }
+}
+
+MouseMode GetMouseMode() {
+    return gMouseMode;
+}
+
+static bool CanPanPage(DisplayModel* dm) {
+    return dm->CanScrollLeft() || dm->CanScrollRight() || dm->CanScrollUp() || dm->CanScrollDown();
+}
+
+bool ShowDragHand(MainWindow* win) {
+    DisplayModel* dm = win->AsFixed();
+    return win->annotationBeingDragged || (dm && CanPanPage(dm));
+}
+
+// Called after links, annotations and other tools have had first pick.
+PageCursor GetPageCursor(DisplayModel* dm, Point pt, int pageNo) {
+    MouseMode mode = GetMouseMode();
+    if (mode == MouseMode::Zoom) {
+        return PageCursor::Zoom;
+    }
+    if (!dm->ValidPageNo(pageNo)) {
+        return PageCursor::Arrow;
+    }
+    if (mode == MouseMode::Select || (mode == MouseMode::Default && dm->IsOverText(pt))) {
+        return PageCursor::Text;
+    }
+    return CanPanPage(dm) ? PageCursor::OpenHand : PageCursor::Arrow;
+}
+
+void SetMouseMode(MouseMode mode) {
+    gMouseMode = mode;
+    if (mode == MouseMode::Zoom) {
+        return;
+    }
+    Str s = MouseModeToStr(mode);
+    if (!str::Eq(gSettings->mouseMode, s)) {
+        str::ReplaceWithCopy(&gSettings->mouseMode, s);
+        ScheduleSaveSettings();
+    }
+}
+
+static TempStr MouseModeCommandNameTemp(MouseMode mode) {
+    return fmt(Tr("Mouse Mode: %s").s, MouseModeDisplayName(mode));
+}
+
+// the UI language changed
+static void TranslateMouseModeCommandNames() {
+    for (int i = 0; i < kMouseModeCount; i++) {
+        if (CustomCommand* cmd = FindCustomCommand(gMouseModeCmdIds[i])) {
+            SetCustomCommandName(cmd, MouseModeCommandNameTemp((MouseMode)i));
+        }
+    }
+}
+
+// the settings were (re)loaded: they decide the mode again
+void CreateMouseModeCommands() {
+    gMouseMode = MouseModeFromStr(gSettings->mouseMode);
+    for (int i = 0; i < kMouseModeCount; i++) {
+        MouseMode mode = (MouseMode)i;
+        auto* args = NewStringArg(kCmdArgMode, MouseModeToStr(mode));
+        // with the mode: a plain CmdSetMouseMode in Shortcuts goes to the next
+        // mode and must not find one of these by its definition
+        TempStr definition = str::JoinTemp(StrL("CmdSetMouseMode "), MouseModeToStr(mode));
+        TempStr name = MouseModeCommandNameTemp(mode);
+        gMouseModeCmdIds[i] = CreateCustomCommand(definition, CmdSetMouseMode, args, name)->id;
+    }
+}
+
+int MouseModeCmdId(MouseMode mode) {
+    return gMouseModeCmdIds[(int)mode];
+}
+
+// [CmdSetMouseMode hand] sets the mode, without an argument it goes to the next one
+void RunSetMouseModeCmd(MainWindow* win, CustomCommand* cmd) {
+    Str s = GetCommandStringArg(cmd, kCmdArgMode, {});
+    MouseMode mode = (MouseMode)(((int)gMouseMode + 1) % kMouseModeCount);
+    if (len(s) > 0) {
+        bool ok = false;
+        mode = MouseModeFromStr(s, &ok);
+        if (!ok) {
+            MaybeDelayedWarningNotification(
+                fmt("CmdSetMouseMode: unknown mode '%s', use default, select, hand or zoom", s));
+            return;
+        }
+    }
+    SetMouseMode(mode);
+    if (win) {
+        ShowTemporaryNotification(win, fmt(Tr("Mouse mode: %s").s, MouseModeDisplayName(mode)));
+    }
+}
+
+// --- toolbar mode ---
+
+// [CmdSetToolbarMode <mode>] for each kToolbar* mode
+static int gToolbarModeCmdIds[dimofi(kToolbarModesInMenu)];
+
+Str ToolbarModeDisplayName(int mode) {
+    switch (mode) {
+        case kToolbarOverlay:
+            return Tr("Overlay");
+        case kToolbarHide:
+            return Tr("Hide");
+        default:
+            return Tr("Show");
+    }
+}
+
+static TempStr ToolbarModeCommandNameTemp(int mode) {
+    return fmt(Tr("Toolbar: %s").s, ToolbarModeDisplayName(mode));
+}
+
+// the UI language changed
+static void TranslateToolbarModeCommandNames() {
+    for (int mode : kToolbarModesInMenu) {
+        if (CustomCommand* cmd = FindCustomCommand(gToolbarModeCmdIds[mode])) {
+            SetCustomCommandName(cmd, ToolbarModeCommandNameTemp(mode));
+        }
+    }
+}
+
+// in the order of the menu: it checks a range of these ids
+void CreateToolbarModeCommands() {
+    for (int mode : kToolbarModesInMenu) {
+        Str modeStr = SeqStrByIndex(gToolbarModeNames, mode);
+        auto* args = NewStringArg(kCmdArgMode, modeStr);
+        TempStr definition = str::JoinTemp(StrL("CmdSetToolbarMode "), modeStr);
+        TempStr name = ToolbarModeCommandNameTemp(mode);
+        gToolbarModeCmdIds[mode] = CreateCustomCommand(definition, CmdSetToolbarMode, args, name)->id;
+    }
+}
+
+int ToolbarModeCmdId(int mode) {
+    return gToolbarModeCmdIds[mode];
+}
+
+// [CmdSetToolbarMode overlay] sets the mode (in fullscreen that of fullscreen),
+// without an argument it goes to the next one
+void RunSetToolbarModeCmd(MainWindow* win, CustomCommand* cmd) {
+    Str s = GetCommandStringArg(cmd, kCmdArgMode, {});
+    if (len(s) == 0) {
+        OnMenuViewShowHideToolbar(win);
+        return;
+    }
+    int mode = SeqStrIndexIS(gToolbarModeNames, s);
+    if (mode < 0) {
+        MaybeDelayedWarningNotification(fmt("CmdSetToolbarMode: unknown mode '%s', use show, overlay or hide", s));
+        return;
+    }
+    SetToolbarModeForWindow(win, mode);
 }
 
 // A toggle command given the state it is already in, e.g. [CmdToggleToolbar off]
@@ -2162,6 +2391,32 @@ void ShowZoomNotification(MainWindow* win, float zoomLevel) {
     ShowNotification(args);
 }
 
+void ShowTrimScanProgress(MainWindow* win, int done, int total) {
+    NotificationWnd* wnd = GetNotificationForGroup(win, kNotifTrimScan);
+    if (total <= 0 || done >= total) {
+        if (wnd) {
+            RemoveNotificationsForGroup(win, kNotifTrimScan);
+        }
+        return;
+    }
+    int perc = CalcPerc(done, total);
+    TempStr msg = fmt(Tr("Finding page margins (%d%%)").s, perc);
+    if (!wnd) {
+        NotificationCreateArgs args;
+        args.groupId = kNotifTrimScan;
+        args.timeoutMs = kNotifNoTimeout;
+        args.win = win;
+        // only shown with the tab that is being scanned, gone when it closes
+        args.tab = win->CurrentTab();
+        args.msg = msg;
+        args.plainText = true;
+        wnd = ShowNotification(args);
+    }
+    if (wnd) {
+        UpdateNotificationProgress(wnd, msg, perc);
+    }
+}
+
 void ShowViewModeNotification(MainWindow* win, int cmdId) {
     NotificationWnd* wnd = GetNotificationForGroup(win, kNotifPageInfo);
     if (wnd) {
@@ -2186,10 +2441,69 @@ void ShowViewModeNotification(MainWindow* win, int cmdId) {
     ShowNotification(args);
 }
 
+// Zoom so that <pageRect> on <pageNo> (<screenRect> on the screen now) fills
+// the window, and centre it. A navigation point is added first so Back returns
+// to the view you zoomed from (issue #1699).
+static void ZoomToPageRect(MainWindow* win, DisplayModel* dm, int pageNo, RectF pageRect, Rect screenRect) {
+    Rect viewPort = dm->GetViewPort();
+    if (screenRect.dx <= 0 || screenRect.dy <= 0 || viewPort.dx <= 0 || viewPort.dy <= 0) {
+        return;
+    }
+
+    float fx = (float)viewPort.dx / (float)screenRect.dx;
+    float fy = (float)viewPort.dy / (float)screenRect.dy;
+    float newZoom = dm->GetZoomVirtual(true) * std::min(fx, fy);
+    newZoom = limitValue(newZoom, kZoomMin, kZoomMax);
+
+    // remember the zoom too, so Back undoes the whole zoom
+    dm->AddNavPoint(true);
+    SmartZoom(win, newZoom, nullptr, false);
+
+    // put the middle of the rectangle in the middle of the window
+    Rect rc = dm->CvtToScreen(pageNo, pageRect);
+    viewPort = dm->GetViewPort();
+    // the rectangle can already be centered on either axis, in which case
+    // there's nothing to scroll (ScrollYBy asserts on a 0 delta)
+    int dx = rc.x + (rc.dx / 2) - (viewPort.dx / 2);
+    int dy = rc.y + (rc.dy / 2) - (viewPort.dy / 2);
+    if (0 != dx) {
+        dm->ScrollXBy(dx);
+    }
+    if (0 != dy) {
+        dm->ScrollYBy(dy, false);
+    }
+}
+
+// MouseMode zoom: zoom to a rectangle dragged on the canvas
+void ZoomToScreenRect(MainWindow* win, Rect screenRect) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm || screenRect.IsEmpty()) {
+        return;
+    }
+    Point center(screenRect.x + screenRect.dx / 2, screenRect.y + screenRect.dy / 2);
+    int pageNo = dm->GetPageNoByPoint(center);
+    if (!dm->ValidPageNo(pageNo)) {
+        pageNo = dm->GetPageNextToPoint(center);
+    }
+    if (!dm->ValidPageNo(pageNo)) {
+        return;
+    }
+    ZoomToPageRect(win, dm, pageNo, dm->CvtFromScreen(screenRect, pageNo), screenRect);
+}
+
+// MouseMode zoom: a click zooms one step in (or out), keeping the clicked
+// point under the mouse
+void ZoomStepAtPoint(MainWindow* win, Point pt, bool zoomOut) {
+    if (!win->ctrl) {
+        return;
+    }
+    float newZoom = win->ctrl->GetNextZoomStep(zoomOut ? kZoomMin : kZoomMax);
+    SmartZoom(win, newZoom, &pt, false);
+}
+
 // Zoom so that the current selection (Ctrl + drag rectangle or selected text)
 // fills the window, and centre it. The selection itself is left alone so it can
-// still be copied afterwards, and a navigation point is added first so Back
-// returns to the view you zoomed from (issue #1699).
+// still be copied afterwards.
 void ZoomToSelection(MainWindow* win) {
     DisplayModel* dm = win->AsFixed();
     WindowTab* tab = win->CurrentTab();
@@ -2220,33 +2534,10 @@ void ZoomToSelection(MainWindow* win) {
             selPage = selPage.Union(sel.rect);
         }
     }
-    Rect viewPort = dm->GetViewPort();
-    if (isFirst || selScreen.dx <= 0 || selScreen.dy <= 0 || viewPort.dx <= 0 || viewPort.dy <= 0) {
+    if (isFirst) {
         return;
     }
-
-    float fx = (float)viewPort.dx / (float)selScreen.dx;
-    float fy = (float)viewPort.dy / (float)selScreen.dy;
-    float newZoom = dm->GetZoomVirtual(true) * std::min(fx, fy);
-    newZoom = limitValue(newZoom, kZoomMin, kZoomMax);
-
-    // remember the zoom too, so Back undoes the whole "zoom to selection"
-    dm->AddNavPoint(true);
-    SmartZoom(win, newZoom, nullptr, false);
-
-    // put the middle of the selection in the middle of the window
-    Rect rc = dm->CvtToScreen(pageNo, selPage);
-    viewPort = dm->GetViewPort();
-    // the selection can already be centered on either axis, in which case
-    // there's nothing to scroll (ScrollYBy asserts on a 0 delta)
-    int dx = rc.x + (rc.dx / 2) - (viewPort.dx / 2);
-    int dy = rc.y + (rc.dy / 2) - (viewPort.dy / 2);
-    if (0 != dx) {
-        dm->ScrollXBy(dx);
-    }
-    if (0 != dy) {
-        dm->ScrollYBy(dy, false);
-    }
+    ZoomToPageRect(win, dm, pageNo, selPage, selScreen);
 }
 
 // Show on every page only the part the selection covers on its first page,
@@ -2274,6 +2565,63 @@ void TrimPagesToSelection(MainWindow* win) {
     dm->GoToPage(pageNo, false);
 }
 
+struct BatchCropInput {
+    WindowTab* tab = nullptr;
+    EngineBase* engine = nullptr;
+    RectF crop;
+    int previewPage = 0;
+    ~BatchCropInput() { SafeEngineRelease(&engine); }
+};
+
+static void ApplyBatchCrop(BatchCropInput* data, Str range) {
+    AutoDelete cleanup(data);
+    WindowTab* tab = data->tab;
+    if (len(range) == 0 || !IsWindowTabValid(tab) || !tab->win || tab != tab->win->CurrentTab() ||
+        tab->GetEngine() != data->engine) {
+        return;
+    }
+    Vec<int> pages;
+    if (!ParseDeletePages(range, data->engine->PageCount(), pages)) {
+        ShowTemporaryNotification(tab->win, Tr("Invalid page range"), kNotif5SecsTimeOut);
+        return;
+    }
+    DisplayModel* dm = tab->AsFixed();
+    if (!dm->SetBatchCrop(pages, data->crop)) {
+        ShowTemporaryNotification(tab->win, Tr("The selection does not fit every page in the range"),
+                                  kNotif5SecsTimeOut);
+        return;
+    }
+    DeleteOldSelectionInfo(tab->win, true);
+    dm->GoToPage(VecContains(pages, data->previewPage) ? data->previewPage : pages[0], false);
+}
+
+void CropPagesToSelection(MainWindow* win, CropSelectionScope scope) {
+    DisplayModel* dm = win->AsFixed();
+    WindowTab* tab = win->CurrentTab();
+    if (!dm || !tab || !EngineMupdfIsPdf(dm->GetEngine()) || !IsDrawnRectSelection(win) || !tab->selectionOnPage ||
+        len(*tab->selectionOnPage) == 0) {
+        return;
+    }
+    const auto& selection = (*tab->selectionOnPage)[0];
+    int page = selection.pageNo;
+    RectF box = dm->GetEngine()->PageMediabox(page);
+    RectF rect = selection.rect.Intersect(box);
+    if (rect.IsEmpty() || box.IsEmpty()) {
+        return;
+    }
+    RectF crop(rect.x - box.x, rect.y - box.y, rect.dx, rect.dy);
+    if (scope == CropSelectionScope::CurrentPage) {
+        DeleteOldSelectionInfo(win, true);
+        dm->SetPageCrop(page, {crop.x / box.dx, crop.y / box.dy, crop.dx / box.dx, crop.dy / box.dy});
+        dm->GoToPage(page, false);
+        return;
+    }
+    auto* data = new BatchCropInput{tab, dm->GetEngine(), crop, page};
+    data->engine->AddRef();
+    ShowDocumentTextDialog(win, Tr("Crop pages to selection"), Tr("Pages"), fmt("1-%d", dm->PageCount()),
+                           MkFunc1(ApplyBatchCrop, data));
+}
+
 // Read Columns reads one page at a time or pages shown continuously; two pages
 // side by side switch to continuous
 void ToggleReadColumns(MainWindow* win) {
@@ -2296,13 +2644,13 @@ void ToggleReadColumns(MainWindow* win) {
     }
 }
 
-// a PDF shown trimmed, by Trim Pages To Selection or Trim Empty Margins
+// a PDF shown trimmed, by Trim Pages to Selection or Trim Empty Margins
 bool CanSaveTrimmedPages(MainWindow* win) {
     DisplayModel* dm = win ? win->AsFixed() : nullptr;
     if (!dm || !EngineMupdfIsPdf(dm->GetEngine())) {
         return false;
     }
-    return !dm->GetUserCrop().IsEmpty() || dm->GetTrimEmptyMargins();
+    return dm->HasSaveableTrim();
 }
 
 // "foo.pdf" => "foo trimmed.pdf", next to it
@@ -2319,13 +2667,19 @@ bool SaveTrimmedPages(MainWindow* win, Str dstPath) {
     }
     DisplayModel* dm = win->AsFixed();
     EngineBase* engine = dm->GetEngine();
-    RectF userCrop = dm->GetUserCrop();
     Vec<RectF> boxes;
     for (int pageNo = 1; pageNo <= engine->PageCount(); pageNo++) {
         RectF mb = engine->PageMediabox(pageNo);
+        RectF userCrop = dm->GetPageCrop(pageNo);
         RectF box;
-        if (userCrop.IsEmpty()) {
-            box = engine->PageContentBox(pageNo).Intersect(mb);
+        if (dm->HasVerticalTrim()) {
+            // the top / bottom trims, with the user crop and given-back edges
+            // of the upright page: the view's rotation doesn't change the file
+            box = dm->PageVerticalTrimBox(pageNo, 0).Intersect(mb);
+        } else if (userCrop.IsEmpty()) {
+            if (dm->GetTrimEmptyMargins()) {
+                box = engine->PageContentBox(pageNo).Intersect(mb);
+            }
         } else {
             box = {mb.x + userCrop.x * mb.dx, mb.y + userCrop.y * mb.dy, userCrop.dx * mb.dx, userCrop.dy * mb.dy};
         }
@@ -2346,6 +2700,32 @@ void ShowWholePages(MainWindow* win) {
     ScrollState state = dm->GetScrollState();
     dm->SetUserCrop({});
     dm->SetScrollState(state);
+}
+
+void ToggleCropPreview(MainWindow* win) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm || !dm->HasUserCrop()) {
+        return;
+    }
+    ScrollState state = dm->GetScrollState();
+    dm->SetCropPreview(!dm->GetCropPreview());
+    dm->SetScrollState(state);
+}
+
+static Str gTestDocumentText;
+
+void SetTestDocumentText(Str text) {
+    str::ReplaceWithCopy(&gTestDocumentText, text);
+}
+
+bool TakeTestDocumentText(Str& text) {
+    if (len(gTestDocumentText) == 0) {
+        return false;
+    }
+    text = str::DupTemp(gTestDocumentText);
+    str::Free(gTestDocumentText);
+    gTestDocumentText = {};
+    return true;
 }
 
 // what CmdToggleCursorPosition would switch to. The tip cycles pt -> mm -> in
@@ -3026,6 +3406,31 @@ bool OpenFileExternally(Str path) {
     return LaunchFileShell(path);
 }
 
+// the page each file's thumbnail was made from in this run, to not make it
+// again when a document is closed where it was; only touched on the UI thread
+static Vec<Str> gThumbnailPagePaths;
+static Vec<int> gThumbnailPages;
+
+static int ThumbnailPageOf(Str path) {
+    for (int i = 0; i < len(gThumbnailPagePaths); i++) {
+        if (str::EqI(gThumbnailPagePaths[i], path)) {
+            return gThumbnailPages[i];
+        }
+    }
+    return 0;
+}
+
+static void RememberThumbnailPage(Str path, int pageNo) {
+    for (int i = 0; i < len(gThumbnailPagePaths); i++) {
+        if (str::EqI(gThumbnailPagePaths[i], path)) {
+            gThumbnailPages[i] = pageNo;
+            return;
+        }
+    }
+    VecAppend(gThumbnailPagePaths, str::Dup(path));
+    VecAppend(gThumbnailPages, pageNo);
+}
+
 void CreateThumbnailForFile(MainWindow* win, FileState* ds) {
     if (!ds || !ShouldSaveThumbnail(ds) || IsBrowserCapturedThumbnail(ds->filePath)) {
         return;
@@ -3061,7 +3466,50 @@ void CreateThumbnailForFile(MainWindow* win, FileState* ds) {
         engine->AddRef();
         shared = engine;
     }
-    CreateThumbnailFromFileAsync(ds, shared);
+    CreateThumbnailFromFileAsync(ds, shared, ThumbnailPageForFileState(ds));
+}
+
+// ThumbnailsType lastread: the page of the file history entry, 1 for a
+// bookmark of a reflowable document (its pages depend on the layout)
+int ThumbnailPageForFileState(FileState* fs) {
+    if (!fs || !ThumbnailsShowLastRead()) {
+        return 1;
+    }
+    StoredPagePos pos = ParseStoredPagePos(fs->pageNo);
+    return len(pos.bookmark) > 0 ? 1 : std::max(pos.pageNo, 1);
+}
+
+// A document is being closed and ThumbnailsType is lastread: make its thumbnail
+// from the page it was left at. Called before the controller is deleted. The
+// engine is ref'd for the thumbnail thread. Not when the app is exiting: the
+// process is going away, the next open of the file makes it again
+void RefreshThumbnailOnClose(DocController* ctrl, bool skipHistory) {
+    if (!ctrl || skipHistory || gAppQuitting || gDontSaveSettings || !ThumbnailsShowLastRead() ||
+        !gSettings->showStartPage) {
+        return;
+    }
+    DisplayModel* dm = ctrl->AsFixed();
+    EngineBase* engine = dm ? dm->GetEngine() : nullptr;
+    if (!engine || ctrl->HasChapters()) {
+        return;
+    }
+    FileState* fs = FileHistoryFindByPath(ctrl->GetFilePath());
+    if (!fs || !str::Eq(engine->FilePath(), fs->filePath) || !ShouldRefreshThumbnail(fs) ||
+        IsBrowserCapturedThumbnail(fs->filePath)) {
+        return;
+    }
+    if (engine->isPasswordProtected && len(engine->decryptionKey) == 0) {
+        return;
+    }
+    int pageNo = std::clamp(ctrl->CurrentPageNo(), 1, std::max(engine->PageCount(), 1));
+    if (pageNo == ThumbnailPageOf(fs->filePath)) {
+        return;
+    }
+    if (len(engine->decryptionKey) > 0 && !str::Eq(fs->decryptionKey, engine->decryptionKey)) {
+        str::ReplaceWithCopy(&fs->decryptionKey, engine->decryptionKey);
+    }
+    engine->AddRef();
+    CreateThumbnailFromFileAsync(fs, engine, pageNo);
 }
 
 void DeleteCurrentFileAndOpenNext(MainWindow* win) {
@@ -3078,33 +3526,40 @@ void DeleteCurrentFileAndOpenNext(MainWindow* win) {
     str::Free(path);
 }
 
-void OnMenuViewShowHideToolbar(MainWindow* win) {
+// fullscreen has a mode of its own
+static void SetToolbarModeForWindow(MainWindow* win, int mode) {
     if (win->IsFullScreen()) {
-        int mode = FullscreenToolbarModeFromPrefs();
-        int next = kToolbarShow;
-        if (mode == kToolbarShow) {
-            next = kToolbarOverlay;
-        } else if (mode == kToolbarOverlay) {
-            next = kToolbarHide;
-        }
-        SetFullscreenToolbarMode(next);
-    } else if (win->IsCurrentTabAbout()) {
-        int mode = ToolbarModeFromPrefs();
-        SetToolbarMode(mode == kToolbarHide ? kToolbarShow : kToolbarHide);
+        SetFullscreenToolbarMode(mode);
     } else {
-        int mode = ToolbarModeFromPrefs();
-        int next = kToolbarShow;
-        if (mode == kToolbarShow) {
-            next = kToolbarOverlay;
-        } else if (mode == kToolbarOverlay) {
-            next = kToolbarHide;
-        }
-        SetToolbarMode(next);
+        SetToolbarMode(mode);
     }
     for (MainWindow* w : gWindows) {
         ShowOrHideToolbar(w);
         ToolbarModeApplied(w);
     }
+    // overlay looks like hide until the mouse goes to the top (#6714); a
+    // second change replaces it, like a change of zoom or view
+    NotificationCreateArgs args;
+    args.groupId = kNotifZoomOrView;
+    args.timeoutMs = 2000;
+    args.win = win;
+    args.msg = ToolbarModeCommandNameTemp(mode);
+    ShowNotification(args);
+    ScheduleSaveSettings();
+}
+
+void OnMenuViewShowHideToolbar(MainWindow* win) {
+    int mode = ToolbarModeForWindow(win);
+    int next = kToolbarShow;
+    if (!win->IsFullScreen() && win->IsCurrentTabAbout()) {
+        // overlay looks like hide there
+        next = mode == kToolbarHide ? kToolbarShow : kToolbarHide;
+    } else if (mode == kToolbarShow) {
+        next = kToolbarOverlay;
+    } else if (mode == kToolbarOverlay) {
+        next = kToolbarHide;
+    }
+    SetToolbarModeForWindow(win, next);
 }
 
 // Unconditionally delete all local copies of comic-book archives that were
@@ -3152,6 +3607,125 @@ void DeleteCachedFiles(MainWindow* win) {
     ShowTemporaryNotification(win, msg, kNotif5SecsTimeOut);
 }
 
+// Before pages are inserted or removed in place: drop the selection and stop
+// renders and searches, which hold page numbers
+static void StopPageNumberUsers(WindowTab* tab) {
+    MainWindow* win = tab->win;
+    DeleteOldSelectionInfo(win, true);
+    AbortFinding(win, true);
+    if (gRenderCache) {
+        gRenderCache->CancelRenderingBlocking(tab->AsFixed());
+    }
+}
+
+// also finish the edits under way: they write to the pages
+static void PreparePageCountChange(WindowTab* tab) {
+    MainWindow* win = tab->win;
+    EndFreeTextInPlaceEdit(true);
+    CommitFormFieldEdit(true);
+    CancelAnnotationPlacement(win);
+    CancelDrag(win);
+    // page numbers and content the edit mode found are about to change
+    ContentEditForgetPages(win);
+    SetSelectedAnnotation(tab, nullptr);
+    StopPageNumberUsers(tab);
+}
+
+// After: lay out the pages again, scrolled to ss (taken before the change), and
+// show the new numbering everywhere
+static void FinishPageCountChange(WindowTab* tab, const ScrollState& ss) {
+    DisplayModel* dm = tab->AsFixed();
+    if (gRenderCache) {
+        gRenderCache->CancelRenderingBlocking(dm);
+        gRenderCache->FreeForDisplayModel(dm);
+    }
+    dm->ReloadPages(ss);
+    ContentEditForgetPages(tab->win);
+    // the pages measured are not the pages there are
+    dm->RestartTrimScanIfNeeded(true);
+    // bookmarks moved with their pages
+    dm->cb->TocChanged(dm);
+    RefreshAnnotationLists(tab);
+    NotifyAnnotationsChanged(tab);
+}
+
+// A blank page after the current one, as big as it. Undo takes it out
+void InsertBlankPageInTab(WindowTab* tab) {
+    DisplayModel* dm = tab && tab->win ? tab->AsFixed() : nullptr;
+    EngineBase* engine = dm ? dm->GetEngine() : nullptr;
+    if (!engine || !EngineMupdfIsPdf(engine) || !EngineSupportsAnnotations(engine)) {
+        return;
+    }
+    MainWindow* win = tab->win;
+    int pageNo = dm->CurrentPageNo();
+    PreparePageCountChange(tab);
+    ScrollState ss = dm->GetScrollState();
+    if (!EngineMupdfInsertBlankPage(engine, pageNo)) {
+        ShowWarningNotification(win, Tr("Failed to insert a page"), kNotif5SecsTimeOut);
+        MainWindowRerender(win);
+        return;
+    }
+    FinishPageCountChange(tab, ss);
+    dm->GoToPage(pageNo + 1, true);
+    ToolbarUpdateStateForWindow(win, true);
+    MainWindowRerender(win, true);
+}
+
+// The pages of the PDF at path, after the current page. Undo takes them out
+void InsertPdfPagesInTab(WindowTab* tab, Str path) {
+    DisplayModel* dm = tab && tab->win ? tab->AsFixed() : nullptr;
+    EngineBase* engine = dm ? dm->GetEngine() : nullptr;
+    if (!engine || !EngineMupdfIsPdf(engine) || !EngineSupportsAnnotations(engine) || len(path) == 0) {
+        return;
+    }
+    MainWindow* win = tab->win;
+    int pageNo = dm->CurrentPageNo();
+    PreparePageCountChange(tab);
+    ScrollState ss = dm->GetScrollState();
+    bool needsPassword = false;
+    int n = EngineMupdfInsertPdfPages(engine, pageNo, path, &needsPassword);
+    if (n == 0) {
+        Str fileName = path::GetBaseNameTemp(path);
+        TempStr msg = needsPassword ? fmt(Tr("Can't insert pages from '%s': it is password protected").s, fileName)
+                                    : fmt(Tr("Can't insert pages from '%s'").s, fileName);
+        ShowWarningNotification(win, msg, kNotif5SecsTimeOut);
+        MainWindowRerender(win);
+        return;
+    }
+    FinishPageCountChange(tab, ss);
+    dm->GoToPage(pageNo + 1, true);
+    ToolbarUpdateStateForWindow(win, true);
+    MainWindowRerender(win, true);
+}
+
+// Turns the current page by degrees (positive: clockwise) in the PDF, not just
+// in the view. Undo turns it back
+void RotatePageInTab(WindowTab* tab, int degrees) {
+    DisplayModel* dm = tab && tab->win ? tab->AsFixed() : nullptr;
+    EngineBase* engine = dm ? dm->GetEngine() : nullptr;
+    if (!engine || !EngineMupdfIsPdf(engine) || !EngineSupportsAnnotations(engine)) {
+        return;
+    }
+    MainWindow* win = tab->win;
+    int pageNo = dm->CurrentPageNo();
+    PreparePageCountChange(tab);
+    ScrollState ss = dm->GetScrollState();
+    Vec<Annotation*> removed;
+    bool ok = EngineMupdfRotatePage(engine, pageNo, degrees, removed);
+    for (Annotation* a : removed) {
+        DeleteAnnotationFromUI(a);
+    }
+    if (!ok) {
+        ShowWarningNotification(win, Tr("Failed to rotate the page"), kNotif5SecsTimeOut);
+        MainWindowRerender(win);
+        return;
+    }
+    FinishPageCountChange(tab, ss);
+    dm->GoToPage(pageNo, true);
+    ToolbarUpdateStateForWindow(win, true);
+    MainWindowRerender(win, true);
+}
+
 void UndoRedoInTab(WindowTab* tab, bool redo) {
     if (!tab) {
         return;
@@ -3172,12 +3746,24 @@ void UndoRedoInTab(WindowTab* tab, bool redo) {
         return;
     }
 
-    // an in-flight placement or drag would write to what we are about to undo
-    CancelAnnotationPlacement(win);
+    // an in-flight placement or drag would write to what we are about to undo.
+    // Between drags the eraser has nothing in flight: it stays on until Esc
+    if (!IsPlacingEraser(win) || win->annotPlacement.erasing) {
+        CancelAnnotationPlacement(win);
+    }
     CancelDrag(win);
+    // the page content the edit mode found is about to change
+    ContentEditForgetPages(win);
     SetSelectedAnnotation(tab, nullptr);
     if (gRenderCache) {
         gRenderCache->AbortRendering(dm);
+    }
+    // the step may insert or remove pages
+    bool pagesMayMove = EngineMupdfPageTreeEdited(engine);
+    ScrollState ss = dm->GetScrollState();
+    if (pagesMayMove) {
+        // not PreparePageCountChange(): finishing an edit would add a step to undo
+        StopPageNumberUsers(tab);
     }
 
     Vec<Annotation*> removed;
@@ -3185,8 +3771,16 @@ void UndoRedoInTab(WindowTab* tab, bool redo) {
     for (Annotation* a : removed) {
         DeleteAnnotationFromUI(a);
     }
+    if (pagesMayMove) {
+        // pages may also have turned, which changes their size
+        FinishPageCountChange(tab, ss);
+    }
     // the wrapper deletes above mark the document modified; the journal knows better
     EngineMupdfRefreshModifiedState(engine);
+    if (ok) {
+        auto notify = [](DisplayModel* controller) { controller->cb->TocChanged(controller); };
+        EngineRefreshPdfBookmarks(engine, MkFunc0<DisplayModel>(notify, dm));
+    }
     DeleteOldSelectionInfo(win, true);
     RefreshAnnotationLists(tab);
     NotifyAnnotationsChanged(tab);
@@ -3195,6 +3789,92 @@ void UndoRedoInTab(WindowTab* tab, bool redo) {
     if (!ok) {
         ShowWarningNotification(win, redo ? Tr("Nothing to redo") : Tr("Nothing to undo"), kNotif5SecsTimeOut);
     }
+}
+
+// the tab's document is going away (tab or window closed, another document
+// loaded into the tab, exit): remember when, for HomePageSortBy = closed
+void MarkTabDocumentClosed(WindowTab* tab) {
+    if (!tab || tab->IsNonDocumentTab() || tab->skipHistory || !SettingsRememberOpenedFiles()) {
+        return;
+    }
+    Str path = tab->filePath;
+    if (len(path) == 0 || IsOpenCachePath(path) || path::IsEphemeralHostFile(path)) {
+        return;
+    }
+    FileHistoryMarkFileClosed(path);
+    ScheduleSaveSettings();
+}
+
+void MarkAllDocumentsClosed() {
+    for (MainWindow* win : gWindows) {
+        for (WindowTab* tab : win->Tabs()) {
+            MarkTabDocumentClosed(tab);
+        }
+    }
+}
+
+bool HasSettingsFlags(const Flags& flags) {
+    return len(flags.inverseSearchCmdLine) > 0 || flags.invertColors || len(flags.globalPrefArgs) > 0 ||
+           len(flags.lang) > 0;
+}
+
+// the settings options of flags as command-line arguments, for a running
+// instance to parse: ng off Windows hands it these instead of a command line
+void SettingsFlagsToArgs(const Flags& flags, StrVec& args) {
+    if (len(flags.inverseSearchCmdLine) > 0) {
+        args.Append(StrL("-inverse-search"));
+        args.Append(flags.inverseSearchCmdLine);
+    }
+    if (flags.invertColors) {
+        args.Append(StrL("-invert-colors"));
+    }
+    if (len(flags.lang) > 0) {
+        args.Append(StrL("-lang"));
+        args.Append(flags.lang);
+    }
+    // the option names with their values, as given
+    for (Str arg : flags.globalPrefArgs) {
+        args.Append(arg);
+    }
+}
+
+// a launch that handed off to us (ReuseInstance, -reuse-instance) sends its
+// settings options here, so -inverse-search etc. aren't lost with it
+static void ApplySettingsFlags(Flags& flags) {
+    // -pos is for the window the launch would have created, not ours
+    flags.windowPos = {};
+    if (!HasSettingsFlags(flags)) {
+        return;
+    }
+    UpdateSettings(flags);
+    SetCurrentLanguageAndRefreshUI(flags.lang);
+    UpdateDocumentColors();
+    for (MainWindow* win : gWindows) {
+        MainWindowRerender(win, true);
+    }
+    ScheduleSaveSettings();
+}
+
+#if OS_WIN
+void ApplySettingsFlagsFromCmdLine(WStr cmdLine) {
+    logf("ApplySettingsFlagsFromCmdLine: '%s'\n", CommandLineForLog(ToUtf8Temp(cmdLine)));
+    Flags flags;
+    ParseFlags(GetTempArena(), cmdLine, flags);
+    ApplySettingsFlags(flags);
+}
+#endif
+
+// args as made by SettingsFlagsToArgs()
+void ApplySettingsFlagsFromArgs(const StrVec& args) {
+    Vec<char*> argv;
+    // argv[0], the executable, is skipped
+    VecAppend(argv, (char*)"SumatraPDF");
+    for (Str arg : args) {
+        VecAppend(argv, (char*)CStrTemp(arg));
+    }
+    Flags flags;
+    ParseFlagsArgv(GetTempArena(), len(argv), argv.els, flags);
+    ApplySettingsFlags(flags);
 }
 
 void UpdateSettings(const Flags& i) {
@@ -3419,6 +4099,8 @@ void ApplyRedactionsInTab(WindowTab* tab) {
         gRenderCache->AbortRendering(dm);
     }
     SetSelectedAnnotation(tab, nullptr);
+    // redaction rewrites the page content
+    ContentEditForgetPages(win);
 
     Vec<Annotation*> deleted;
     bool ok = EngineMupdfApplyRedactions(engine, deleted);
@@ -3536,7 +4218,7 @@ bool SetupPluginMode(Flags& i) {
     // don't allow tabbed navigation
     gSettings->useTabs = false;
     // always display the toolbar when embedded (as there's no menubar in that case)
-    gSettings->showToolbar = true;
+    SetToolbarMode(kToolbarShow);
     // never allow esc as a shortcut to quit
     gSettings->escToExit = false;
     // never show the sidebar by default
@@ -3609,14 +4291,16 @@ void OnFrameKeyB(MainWindow* win, bool isShift) {
     }
 }
 
-// page 1 as the home page shows it: ThumbnailsType legacy is the top of the
-// page as wide as the frame, full the whole page scaled to fit the frame
-static Pixmap* RenderEngineThumbnail(EngineBase* engine) {
-    RectF pageRect = engine->PageMediabox(1);
+// a page (1 is the first) as the home page shows it: ThumbnailsType legacy is
+// the top of the page as wide as the frame, full and lastread the whole page
+// scaled to fit the frame
+static Pixmap* RenderEngineThumbnail(EngineBase* engine, int pageNo = 1) {
+    pageNo = std::clamp(pageNo, 1, std::max(engine->PageCount(), 1));
+    RectF pageRect = engine->PageMediabox(pageNo);
     if (pageRect.IsEmpty()) {
         return nullptr;
     }
-    pageRect = engine->Transform(pageRect, 1, 1.0f, 0);
+    pageRect = engine->Transform(pageRect, pageNo, 1.0f, 0);
     Size frame = ThumbnailFrameSize();
     float zoom = (float)frame.dx / pageRect.dx;
     if (ThumbnailsAreFullPage()) {
@@ -3624,19 +4308,21 @@ static Pixmap* RenderEngineThumbnail(EngineBase* engine) {
     } else {
         pageRect.dy = std::min(pageRect.dy, (float)frame.dy / zoom);
     }
-    pageRect = engine->Transform(pageRect, 1, 1.0f, 0, true);
-    RenderPageArgs args(1, zoom, 0, &pageRect);
+    pageRect = engine->Transform(pageRect, pageNo, 1.0f, 0, true);
+    RenderPageArgs args(pageNo, zoom, 0, &pageRect);
     return engine->RenderPage(args);
 }
 
-// the cover, or else the first page, of d->filePath. Releases d->engine
+// the cover, or else the first page, of d->filePath; with d->pageNo > 1 that
+// page of it. Releases d->engine
 static Pixmap* RenderFileThumbnail(CreateThumbnailFromFileData* d) {
     if (IsBrowserCapturedThumbnail(d->filePath)) {
         SafeEngineRelease(&d->engine);
         return nullptr;
     }
     EngineBase* engine = d->engine;
-    TempStr cover = FindCoverImageTemp(d->filePath);
+    bool wantsCover = d->pageNo <= 1;
+    TempStr cover = wantsCover ? FindCoverImageTemp(d->filePath) : TempStr();
     if (len(cover) > 0) {
         SafeEngineRelease(&d->engine);
         engine = CreateEngineForThumbnail(cover);
@@ -3644,7 +4330,7 @@ static Pixmap* RenderFileThumbnail(CreateThumbnailFromFileData* d) {
     // the cover the book itself declares, which isn't always page 1 of the
     // loaded engine (d->engine)
     bool noSiblingCover = len(cover) == 0;
-    if (noSiblingCover && GuessFileTypeFromName(d->filePath, true) == FileType::Epub) {
+    if (wantsCover && noSiblingCover && GuessFileTypeFromName(d->filePath, true) == FileType::Epub) {
         Str coverData = EpubCoverImageData(d->filePath);
         EngineBase* coverEngine = len(coverData) > 0 ? CreateEngineImageFromData(coverData) : nullptr;
         str::Free(coverData);
@@ -3661,7 +4347,7 @@ static Pixmap* RenderFileThumbnail(CreateThumbnailFromFileData* d) {
     if (!engine) {
         return nullptr;
     }
-    Pixmap* bmp = RenderEngineThumbnail(engine);
+    Pixmap* bmp = RenderEngineThumbnail(engine, d->pageNo);
     engine->Release();
     d->engine = nullptr;
     return bmp;
@@ -3717,10 +4403,11 @@ static void CreateThumbnailFromFileThread(CreateThumbnailFromFileData* d) {
 
 // create a thumbnail by loading the file with a temporary engine
 // used for lazy-loaded files that don't have a loaded controller
-static void CreateThumbnailFromFileAsync(FileState* ds, EngineBase* engine) {
+static void CreateThumbnailFromFileAsync(FileState* ds, EngineBase* engine, int pageNo) {
     auto* d = new CreateThumbnailFromFileData();
     d->filePath = str::Dup(ds->filePath);
     d->engine = engine;
+    d->pageNo = pageNo;
     d->fileEBookUI = CopyFileEBookUI(ds->eBookUI);
     auto fn = MkFunc0<CreateThumbnailFromFileData>(CreateThumbnailFromFileThread, d);
     ThumbnailThreadStarted();
@@ -3731,6 +4418,7 @@ static CreateThumbnailFromFileData* NewThumbnailData(FileState* fs) {
     auto* d = new CreateThumbnailFromFileData();
     d->filePath = str::Dup(fs->filePath);
     d->fileEBookUI = CopyFileEBookUI(fs->eBookUI);
+    d->pageNo = ThumbnailPageForFileState(fs);
     return d;
 }
 
@@ -3758,26 +4446,33 @@ static bool IsThumbnailBatchStale(int gen) {
 // a network share that's away waits out a network timeout (#6474)
 static RegenerateThumbnailsData* NewRegenerateThumbnailsData(ThumbnailsToMake which) {
     Vec<FileState*> all;
-    if (gSettings->homePageSortByFrequentlyRead) {
-        FileHistoryGetFrequencyOrder(all);
-    } else {
-        FileHistoryGetRecentlyOpenedOrder(all);
-    }
-    // The open tab makes its own thumbnail. Match history paths in memory:
-    // FindMainWindowByFile resolves file identities and can block on a share.
-    StrVec openPaths;
+    LOG_UI_BLOCKING_OP("NewRegenerateThumbnailsData (%d history files)", len(all));
+    FileHistoryGetHomePageOrder(all);
+    auto* data = new RegenerateThumbnailsData();
+    data->which = which;
+    // an open document's load makes its own thumbnail (CreateThumbnailForFile).
+    // The open paths are compared as strings: tabs and history keep a path as it
+    // was loaded. FindMainWindowByFile would call path::IsSame, which opens both
+    // files, for every history entry and tab: 30 s with 216 tabs and 682 history
+    // entries (#6669)
+    dict::StrToInt openPaths;
     if (which == ThumbnailsToMake::Missing && gSettings->showStartPage) {
         for (MainWindow* win : gWindows) {
             for (WindowTab* tab : win->Tabs()) {
-                openPaths.AppendNonEmpty(tab->filePath);
+                if (len(tab->filePath) > 0) {
+                    openPaths.Insert(str::ToLowerInPlace(str::DupTemp(tab->filePath)), 1);
+                }
             }
         }
     }
-    auto* data = new RegenerateThumbnailsData();
-    data->which = which;
     for (FileState* fs : all) {
-        int openIdx = OS_WIN ? openPaths.FindI(fs->filePath) : openPaths.Find(fs->filePath);
-        if (len(fs->filePath) == 0 || openIdx >= 0) {
+        if (len(fs->filePath) == 0) {
+            continue;
+        }
+        int unused;
+        bool openElsewhere =
+            openPaths.Count() > 0 && openPaths.Get(str::ToLowerInPlace(str::DupTemp(fs->filePath)), &unused);
+        if (openElsewhere) {
             continue;
         }
         VecAppend(data->files, NewThumbnailData(fs));
@@ -3894,6 +4589,12 @@ static void StartRegenerateThumbnails(RegenerateThumbnailsData* data) {
 // re-create those of the files that still exist on a background thread
 void OnThumbnailsTypeChanged() {
     logf("OnThumbnailsTypeChanged: '%s'\n", gSettings->thumbnailsType);
+    // full and lastread make the same size of png: the cache is emptied anyway
+    for (Str p : gThumbnailPagePaths) {
+        str::Free(p);
+    }
+    VecReset(gThumbnailPagePaths);
+    VecReset(gThumbnailPages);
     Vec<FileState*>* states = FileHistoryStates();
     if (states) {
         for (FileState* fs : *states) {
@@ -3993,6 +4694,7 @@ void CreateThumbnailFromFileFinish(CreateThumbnailFromFileData* d) {
         FileState* fs = FileHistoryFindByPath(d->filePath);
         SetThumbnail(fs, d->bmp);
         d->bmp = nullptr;
+        RememberThumbnailPage(d->filePath, d->pageNo);
         MaybeRedrawHomePage();
     }
     delete d;

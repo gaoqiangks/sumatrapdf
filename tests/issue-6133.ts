@@ -2,7 +2,7 @@
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IS_MAC } from "./host";
-import { ROOT, cmdId, runStandalone, tmpPath, USE_NG } from "./util";
+import { ROOT, cmdId, pollUntil, runStandalone, tmpPath, USE_NG } from "./util";
 import { FRAME_CLASS, killAndWait, launchControlled, sendCommandSync } from "./win-automation";
 import { enumWindows, getClassName, getFocusedHwnd, getWindowPid, isWindowVisible, sendMessage, sleep } from "./winapi";
 
@@ -62,10 +62,13 @@ export async function testit(): Promise<void> {
     // Trigger global hotkey
     sendMessage(frame, WM_HOTKEY, kGlobalHotkeyBaseId, 0);
 
-    const afterInfo = await client.chapterInfo();
-    if (afterInfo.page !== 2) {
-      throw new Error(`expected page 2 after global hotkey, got ${afterInfo.page}`);
-    }
+    await pollUntil(
+      () => client.chapterInfo(),
+      (info) => info.page === 2,
+      {
+        error: (info) => `expected page 2 after global hotkey, got ${info.page}`,
+      },
+    );
 
     // Duplicate window to create a second window
     sendCommandSync(frame, cmdId("CmdDuplicateInNewWindow"));
@@ -106,10 +109,13 @@ export async function testit(): Promise<void> {
     // Global hotkey should fall back to window 1
     sendMessage(frame, WM_HOTKEY, kGlobalHotkeyBaseId, 0);
 
-    const finalInfo = await client.chapterInfo();
-    if (finalInfo.page !== 3) {
-      throw new Error(`expected page 3 on window 1 after fallback, got ${finalInfo.page}`);
-    }
+    await pollUntil(
+      () => client.chapterInfo(),
+      (info) => info.page === 3,
+      {
+        error: (info) => `expected page 3 on window 1 after fallback, got ${info.page}`,
+      },
+    );
 
     if (!USE_NG) {
       sendCommandSync(frame, cmdId("CmdGoToPage"));

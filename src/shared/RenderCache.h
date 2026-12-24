@@ -22,6 +22,8 @@ constexpr int kRenderCacheAllPages = -1;
 
 struct PageInfo;
 struct Pixmap;
+struct RenderPageArgs;
+class EngineBase;
 
 namespace gpui {
 struct PaintCtx;
@@ -192,6 +194,8 @@ struct RenderCache {
     Color backgroundColor = 0;
     Color linkColor = 0;
     AtomicBool grayscalePageColors = 0;
+    // the night light's strength (FixedPageUI.NightLightStrength), 0 when off
+    AtomicInt nightLight = 0;
     // bumped by UpdateDocumentColors when page render colors / the PDF
     // document color mode change; renders started under an older epoch are
     // discarded instead of cached. Render threads read it: change it through
@@ -242,6 +246,8 @@ struct RenderCache {
     // no-op when there are threads; see the pump comment above
     void SchedulePump();
     void Add(PageRenderRequest& req, Pixmap* bmp);
+    // a page, uncached, in the colors the view shows it in (e.g. a thumbnail)
+    Pixmap* RenderInViewColors(EngineBase* engine, RenderPageArgs& args);
 
     u16 GetTileRes(DisplayModel* dm, int pageNo) const;
     u16 GetMaxTileRes(DisplayModel* dm, int pageNo, int rotation);

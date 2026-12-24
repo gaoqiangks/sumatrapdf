@@ -269,16 +269,17 @@ constexpr int kAboutCommitDigits = 6;
 void AboutSourceRow(Str* text, Str* url) {
     static Str gText;
     static Str gUrl;
-    if (str::IsNull(gText)) {
+    if (str::IsNull(gUrl)) {
         if (len(gitCommitId) > 0) {
             gText = str::Dup(Str(gitCommitId.s, std::min(len(gitCommitId), kAboutCommitDigits)));
             gUrl = str::Dup(fmt("https://github.com/sumatrapdfreader/sumatrapdf/commit/%s", gitCommitId));
         } else {
-            gText = str::Dup(StrL("local build"));
+            gText = {};
             gUrl = str::Dup(StrL("https://github.com/sumatrapdfreader/sumatrapdf"));
         }
     }
-    *text = gText;
+    // translated on each call: the UI language can change
+    *text = len(gText) == 0 ? Tr("local build") : gText;
     *url = gUrl;
 }
 
@@ -286,13 +287,7 @@ void AboutSourceRow(Str* text, Str* url) {
 // the history files the home page shows, in its sort order, matching searchQuery
 void CollectHomePageFiles(Str searchQuery, Vec<FileState*>& fileStates, StrVec& filterWords) {
     Vec<FileState*> allFileStates;
-    if (gSettings->homePageSortByFrequentlyRead) {
-        FileHistoryGetFrequencyOrder(allFileStates);
-    } else if (str::EqI(gSettings->homePageSortBy, StrL("closed"))) {
-        FileHistoryGetRecentlyClosedOrder(allFileStates);
-    } else {
-        FileHistoryGetRecentlyOpenedOrder(allFileStates);
-    }
+    FileHistoryGetHomePageOrder(allFileStates);
 
     bool hasFilter = len(searchQuery) > 0;
     if (hasFilter) {
@@ -316,13 +311,7 @@ void CollectHomePageFiles(Str searchQuery, Vec<FileState*>& fileStates, StrVec& 
 
 int CountHomePageFiles() {
     Vec<FileState*> all;
-    if (gSettings && gSettings->homePageSortByFrequentlyRead) {
-        FileHistoryGetFrequencyOrder(all);
-    } else if (gSettings && str::EqI(gSettings->homePageSortBy, StrL("closed"))) {
-        FileHistoryGetRecentlyClosedOrder(all);
-    } else {
-        FileHistoryGetRecentlyOpenedOrder(all);
-    }
+    FileHistoryGetHomePageOrder(all);
     int n = 0;
     for (FileState* fs : all) {
         if (fs && len(fs->filePath) > 0) {
@@ -629,21 +618,12 @@ TempStr GetAppVersionTemp() {
     return s;
 }
 
-// "3.7 64-bit, built Oct 14 2026 01:46"
+// "3.7 pre-release debug 64-bit, built Oct 14 2026 01:46"
 TempStr AboutVersionLineTemp() {
     Str built = StrL(__DATE__ " " __TIME__);
     // without the seconds
     built.len = std::max(0, len(built) - 3);
-    return fmt("%s %s, built %s", currentVersion, BitnessStr(), built);
-}
-
-// the line under the rows that says this isn't a release build
-Str AboutNoteText() {
-#if defined(PRE_RELEASE_VER)
-    return StrL("pre-release build");
-#elif IS_DEBUG
-    return StrL("debug build, for testing only");
-#else
-    return {};
-#endif
+    Str channel = gIsPreReleaseBuild ? StrL(" pre-release") : StrL("");
+    Str debug = gIsDebugBuild ? StrL(" debug") : StrL("");
+    return fmt(Tr("%s%s%s %s, built %s").s, currentVersion, channel, debug, BitnessStr(), built);
 }

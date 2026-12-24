@@ -90,7 +90,6 @@ void ClearPendingNextPrevNav();
 void DeferNextPrevNav(MainWindow* win, WindowTab* tab, bool forward, Str pathToDelete);
 void ReplayPendingNextPrevNav();
 bool IsAtDocumentBottom(MainWindow* win);
-bool GoOnToNextFile(MainWindow* win, int cmdId);
 void OnNextFileHintClosed(NotificationClosedEvent* ev);
 void ToggleMangaMode(MainWindow* win);
 void ToggleFacingStepOne(MainWindow* win);
@@ -98,7 +97,10 @@ void ToggleMirror(MainWindow* win);
 void CountWordsInDoc(MainWindow* win);
 TempStr WordCountNotifMsgTemp(MainWindow* win);
 void ShowSelectedText(MainWindow* win);
-TempStr SelectedTextNotifMsgTemp(MainWindow* win);
+// implemented by each app: the Show Selected Text window, opened or updated
+void ShowSelectedTextWindow(MainWindow* win, Str title, Str text);
+// what it shows, empty when it isn't open (for tests)
+TempStr SelectedTextWindowTextTemp();
 void ToggleAutoRotateWidePages();
 void OnMenuZoom(MainWindow* win, int menuId);
 void TogglePresentationMode(MainWindow* win);
@@ -124,9 +126,17 @@ extern MeasurementUnit cursorPosUnit;
 extern Kind kNotifNextFileHint;
 void ToggleContinuousView(MainWindow* win);
 void ShowZoomNotification(MainWindow* win, float zoomLevel);
+// "Finding page margins (37%)" while the trim scan runs; done >= total removes it
+void ShowTrimScanProgress(MainWindow* win, int done, int total);
 void ShowViewModeNotification(MainWindow* win, int cmdId);
 void ZoomToSelection(MainWindow* win);
 void TrimPagesToSelection(MainWindow* win);
+enum class CropSelectionScope {
+    Batch,
+    CurrentPage
+};
+void CropPagesToSelection(MainWindow* win, CropSelectionScope);
+void ToggleCropPreview(MainWindow*);
 void ShowWholePages(MainWindow* win);
 bool CanSaveTrimmedPages(MainWindow* win);
 TempStr TrimmedPagesPathTemp(Str srcPath);
@@ -171,6 +181,8 @@ struct CreateThumbnailFromFileData {
     FileEBookUI* fileEBookUI = nullptr;
     // the regenerate batch it came from, 0 for a single thumbnail
     int batchGen = 0;
+    // the page to render, 1 is the first (or the cover); see ThumbnailsShowLastRead
+    int pageNo = 1;
     ~CreateThumbnailFromFileData() {
         str::Free(filePath);
         SafeEngineRelease(&engine);
@@ -200,7 +212,17 @@ void DeleteCurrentFileAndOpenNext(MainWindow* win);
 void OnMenuViewShowHideToolbar(MainWindow* win);
 void DeleteCachedFiles(MainWindow* win);
 void UndoRedoInTab(WindowTab* tab, bool redo);
+void InsertBlankPageInTab(WindowTab* tab);
+void RotatePageInTab(WindowTab* tab, int degrees);
+void InsertPdfPagesInTab(WindowTab* tab, Str path);
 void UpdateSettings(const Flags& i);
+// FileStates' LastClosedTime, for HomePageSortBy = closed
+void MarkTabDocumentClosed(WindowTab* tab);
+void MarkAllDocumentsClosed();
+// -inverse-search, -bg-color, -lang, ...: options a reused instance must apply
+bool HasSettingsFlags(const Flags& flags);
+void SettingsFlagsToArgs(const Flags& flags, StrVec& args);
+void ApplySettingsFlagsFromArgs(const StrVec& args);
 void CancelDrag(MainWindow* win);
 
 Annotation* MakeAnnotationsFromSelection(WindowTab* tab, AnnotCreateArgs* args);

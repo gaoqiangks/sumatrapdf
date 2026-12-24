@@ -1,4 +1,5 @@
-// #6614: TeX math in Markdown is typeset with KaTeX.
+// #6614: TeX math in Markdown ($...$, $$...$$, ```math, and LaTeX's own
+// delimiters) is typeset with KaTeX.
 // The page's resource requests show katex.min.js, katex.css and math-run.js
 // loaded, which also means the CSP allowed them. A page without math loads
 // none of them. The markdown parsing is covered by MarkdownToc_UnitTestMath.
@@ -23,6 +24,15 @@ V_{sphere} = \\frac{4}{3}\\pi r^3
 const LATEX_MD =
   "# LaTeX delimiters\n\nMath in text \\(f(x)=x^2\\).\n\n\\[\n\\begin{aligned}\n x &= 1 \\\\\n y &= 2\n\\end{aligned}\n\\]";
 const EQUATION_MD = "# Equation environment\n\n\\begin{equation*}\n u = \\frac{1}{2}\n\\end{equation*}";
+const ALIGN_MD = `# LaTeX math
+
+Inline \\(f(x) = \\frac{1}{2}\\) here.
+
+\\begin{align}
+a &= b \\\\
+c &= d
+\\end{align}
+`;
 const NO_MATH_MD =
   "# No math\n\nCosts $5 and $10. An escaped \\$x\\$ and \\\\(x\\\\).\n\n`\\(x\\) $y$`.\n\n```tex\n\\(x\\)\n\\begin{equation}\nx\n\\end{equation}\n```";
 
@@ -58,6 +68,7 @@ export async function testit(): Promise<void> {
     ["math.md", MD],
     ["latex.md", LATEX_MD],
     ["equation.markdown", EQUATION_MD],
+    ["latex-math.md", ALIGN_MD],
   ] as const) {
     const path = join(dir, name);
     writeFileSync(path, markdown);

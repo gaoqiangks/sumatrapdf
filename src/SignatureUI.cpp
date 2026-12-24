@@ -73,7 +73,7 @@ struct SignaturesCtrl : VirtListBox {
 
     void DrawRow(DrawItemEvent* ev);
     void OnSelected();
-    void OnOpen();
+    void OnOpen(Point);
 };
 
 void SignaturesCtrl::DrawRow(DrawItemEvent* ev) {
@@ -98,7 +98,7 @@ void SignaturesCtrl::DrawRow(DrawItemEvent* ev) {
     Color col = GetColor(kColListText);
     gfx->DrawText(len(e->signer) > 0 ? e->signer : Tr("Unknown signer"), rcText, gfxTextEllipsis | gfxTextVCenter, font,
                   col);
-    gfx->DrawText(e->status, rcStatus, gfxTextEllipsis | gfxTextVCenter, font, AccentColor(col, 40));
+    gfx->DrawText(Tr(e->status), rcStatus, gfxTextEllipsis | gfxTextVCenter, font, AccentColor(col, 40));
 }
 
 void SignaturesCtrl::OnSelected() {
@@ -109,7 +109,7 @@ void SignaturesCtrl::OnSelected() {
     }
 }
 
-void SignaturesCtrl::OnOpen() {
+void SignaturesCtrl::OnOpen(Point) {
     int i = GetCurrentSelection();
     if (i >= 0) {
         ShowSignatureDialog(win, i);
@@ -124,7 +124,7 @@ void CreateSignaturesCtrl(MainWindow* win) {
     c->SetModel(c->rows);
     c->onDrawItem = MkMethod1<SignaturesCtrl, VirtListBox::DrawItemEvent*, &SignaturesCtrl::DrawRow>(c);
     c->onSelectionChanged = MkMethod0<SignaturesCtrl, &SignaturesCtrl::OnSelected>(c);
-    c->onDoubleClick = MkMethod0<SignaturesCtrl, &SignaturesCtrl::OnOpen>(c);
+    c->onDoubleClick = MkMethod1<SignaturesCtrl, Point, &SignaturesCtrl::OnOpen>(c);
     c->SetIsVisible(false);
     win->signaturesCtrl = c;
     SignaturesCtrlColorsAndDpi(win, DpiGetForHwnd(win->hwndFrame));
@@ -361,7 +361,7 @@ bool SignatureWnd::Create(MainWindow* w, const PdfSigEntry* e) {
     auto* icon = new VirtIconButton();
     icon->pixmap = VerdictPixmap(e->verdict, DpiScale(kSigBarIconDx + 6));
     head->AddChild(icon);
-    head->AddChild(NewSigCaption(e->status, DlgUiFont(kSigStatusFontPx), SigVerdictColor(e->verdict)), 1);
+    head->AddChild(NewSigCaption(Tr(e->status), DlgUiFont(kSigStatusFontPx), SigVerdictColor(e->verdict)), 1);
     vbox->AddChild(new Padding(head, DpiScaledInsets(12, kToolDlgPadDx, 0, kToolDlgPadDx)));
 
     Edit::CreateArgs editArgs;

@@ -69,7 +69,9 @@ void GoToTocLink(GoToTocLinkData* d) {
     // isn't unselected in UpdateTocSelection right again
     win->tocKeepSelection = true;
     if (d->dest) {
-        ctrl->HandleLink(d->dest, win->linkHandler);
+        if (!FollowTocFavorite(win, d->dest)) {
+            ctrl->HandleLink(d->dest, win->linkHandler);
+        }
     } else if (d->pageNo > 0) {
         ctrl->GoToPage(d->pageNo, true);
     }
@@ -131,7 +133,7 @@ void ClearTocBox(MainWindow* win) {
 
     win->tocLoaded = false;
 
-    SidebarSetTocSelection(win, nullptr);
+    SidebarClearTocItems(win);
     VecReset(win->tocMatchingItems);
 
     // clear filter state
@@ -403,6 +405,12 @@ MenuModel* BuildTocContextMenu(MainWindow* win, TocItem* dti) {
         pageNo = PageDestGetPageNo(dest);
     }
     MenuModel* popup = BuildMenuFromDef(menuDefContextToc, nullptr);
+    for (int i = 0; i < gPdfBookmarkCmdsCount; i++) {
+        int cmd = gPdfBookmarkCmds[i];
+        if (!CanEditPdfBookmark(win, dti, cmd)) {
+            MenuRemove(popup, cmd);
+        }
+    }
     if (!dti || !dti->child) {
         MenuRemove(popup, CmdTocExpandChapter);
         MenuRemove(popup, CmdTocCollapseChapter);
@@ -506,6 +514,10 @@ static void SaveEmbeddedFile(WindowTab* tab, IPageDestination* dest) {
 }
 
 void TocContextMenuCommand(MainWindow* win, TocItem* dti, int cmd) {
+    if (IsPdfBookmarkCommand(cmd)) {
+        RunPdfBookmarkCommand(win, dti, cmd);
+        return;
+    }
     logf("TocContextMenuCommand: %d (%s) on '%s'\n", cmd, GetCommandName(cmd), dti ? dti->title : Str{});
     Str filePath = win->ctrl ? win->ctrl->GetFilePath() : Str{};
     int pageNo = 0;
@@ -585,7 +597,7 @@ void LoadTocTree(MainWindow* win) {
     tab->currToc = nullptr;
     SidebarSetTocFilterText(win, StrL(""));
 
-    auto* tocTree = tab->ctrl->GetToc();
+    auto* tocTree = LoadSidebarToc(tab);
     if (!tocTree || !tocTree->root) {
         return;
     }
@@ -596,11 +608,13 @@ void LoadTocTree(MainWindow* win) {
     // consider a ToC tree right-to-left if a more than half of the
     // alphabetic characters are in a right-to-left script
     int l2r = 0, r2l = 0;
-    GetLeftRightCounts(tocTree->root, l2r, r2l);
+    TocItem* first = tocTree->root->child;
+    TocItem* outline = HasTocFavoritesGroup(tocTree) ? first->next : first;
+    GetLeftRightCounts(outline ? outline : first, l2r, r2l);
     SidebarSetTocRtl(win, r2l > l2r);
 
     SetInitialExpandState(tocTree->root, tab->tocState);
-    AutoExpandTopLevelItems(tocTree->root->child);
+    AutoExpandTopLevelItems(outline);
 }
 
 // The controller swapped in a different TocTree (the markdown / html TOC is
@@ -631,6 +645,7 @@ void ReloadTocTree(WindowTab* tab) {
     int currPageNo = win->currPageNo;
 
     ClearTocBox(win);
+    win->currPageNo = currPageNo;
     LoadTocTree(win);
 
     if (!tab->currToc) {
@@ -647,6 +662,25 @@ void ReloadTocTree(WindowTab* tab) {
     }
     // nothing matched (or nothing was selected): fall back to the current page
     UpdateTocSelection(win, currPageNo);
+}
+
+void RefreshTocFavorites(MainWindow* win) {
+    WindowTab* tab = win->CurrentTab();
+    if (!tab || !tab->ctrl || !win->tocLoaded) {
+        return;
+    }
+    FileState* fs = GetFavByFilePath(tab->ctrl->GetFilePath());
+    if (!HasTocFavoritesGroup(tab->sidebarToc) && (!fs || len(*fs->favorites) == 0)) {
+        return;
+    }
+    UpdateTocExpansionState(tab->tocState, win, tab->currToc);
+    TempStr filter = str::DupTemp(SidebarTocFilterTextTemp(win));
+    ReloadTocTree(tab);
+    if (len(filter)) {
+        SidebarSetTocFilterText(win, filter);
+        TocFilterChanged(win);
+    }
+    AppShellInvalidate(win);
 }
 
 // --- the bookmark filter ----------------------------------------------------

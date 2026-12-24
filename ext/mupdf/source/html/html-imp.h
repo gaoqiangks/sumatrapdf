@@ -567,6 +567,9 @@ enum
 	FLOW_ANCHOR = 6
 };
 
+/* SumatraPDF: SVG preserveAspectRatio */
+enum { FIT_STRETCH, FIT_MEET, FIT_SLICE };
+
 struct fz_html_flow_s
 {
 	/* What type of node */
@@ -589,6 +592,12 @@ struct fz_html_flow_s
 
 	/* The script detected by the bidi code. */
 	unsigned int script : 8;
+
+	/* SumatraPDF: how an inline <svg> sits in its CSS box (#6725): one of
+	 * FIT_*, and where the free space goes (0: after, 1: both sides, 2: before) */
+	unsigned int fit : 2;
+	unsigned int fit_x : 2;
+	unsigned int fit_y : 2;
 
 	/* Whether the markup specifies a given language. */
 	unsigned short markup_lang;
@@ -640,6 +649,8 @@ void fz_drop_html_font_set(fz_context *ctx, fz_html_font_set *htx);
 void fz_add_css_font_faces(fz_context *ctx, fz_html_font_set *set, fz_archive *dir, const char *base_uri, fz_css *css, int tainted);
 
 void fz_layout_html(fz_context *ctx, fz_html *html, float w, float h, float em);
+/* SumatraPDF: pages the laid-out html fills, not counting trailing margins */
+int fz_html_count_laid_out_pages(fz_html *html);
 /* SumatraPDF: cookie (may be NULL) aborts the drawing */
 void fz_draw_html(fz_context *ctx, fz_device *dev, fz_matrix ctm, fz_html *html, int page, fz_cookie *cookie);
 fz_outline *fz_load_html_outline(fz_context *ctx, fz_html *node);

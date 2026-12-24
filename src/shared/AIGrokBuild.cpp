@@ -34,6 +34,11 @@ static TempStr FindGrokExecutableTemp() {
     }
     gGrokExecutableSearched = true;
 
+    if (TempStr path = AIChatCliPathOverrideTemp(StrL("GROK_CLI_PATH"))) {
+        gGrokExecutablePath = str::Dup(path);
+        return gGrokExecutablePath;
+    }
+
     StrVec candidates;
     TempStr userProfile = GetHomeDirTemp();
     if (len(userProfile) > 0) {
@@ -82,7 +87,7 @@ static bool ParseGrokModelsOutput(Str output, StrVec& models) {
 // `grok models` reports the catalog available to the current Grok login.
 // Cache it for this app session; old CLIs and all other failures use the built-in model.
 static bool QueryGrokModels(Str exePath, StrVec& models) {
-    TempStr cmdLine = fmt("%s models", QuoteCmdLineArgTemp(exePath));
+    TempStr cmdLine = fmt("%s --no-auto-update models", AIChatExeCmdTemp(exePath));
     str::Builder output;
     if (!AIChatRunCapture(cmdLine, 3000, output)) {
         return false;
@@ -316,10 +321,11 @@ struct GrokBuildProvider : AIChatProvider {
         webViewDataDirPrefix = StrL("GrokWebView");
         docUri = StrL("/AI-Chat-with-document#grok-build");
         defaultModel = StrL("grok-4.5");
-        optionItems = "Low\0Medium\0High\0XHigh\0Max\0";
-        optionCount = 5;
+        static const Str options[] = {TrN("Low"), TrN("Medium"), TrN("High"), TrN("XHigh"), TrN("Max")};
+        optionItems = options;
+        optionCount = dimofi(options);
         optionDefault = 1;
-        checkboxLabel = StrL("Always Approve");
+        checkboxLabel = TrN("Always Approve");
     }
 
     TempStr TitleTemp() override { return str::DupTemp(Tr("Grok chat")); }
@@ -367,15 +373,18 @@ struct GrokBuildProvider : AIChatProvider {
         Str permsFlag = args.flag ? StrL("--always-approve") : Str{};
         TempStr rules = fmt("The user is currently reading the file: %s", args.filePath);
         if (args.isNewSession) {
-            return fmt("%s -p %s --cwd %s --output-format streaming-json --model %s --effort %s %s --rules %s",
-                       QuoteCmdLineArgTemp(args.exePath), QuoteCmdLineArgTemp(args.escapedInput),
-                       QuoteCmdLineArgTemp(args.dir), QuoteCmdLineArgTemp(args.model), efforts[args.option], permsFlag,
-                       QuoteCmdLineArgTemp(rules));
+            return fmt(
+                "%s --no-auto-update -p %s --cwd %s --output-format streaming-json --model %s --effort %s %s --rules "
+                "%s",
+                AIChatExeCmdTemp(args.exePath), QuoteCmdLineArgTemp(args.escapedInput), QuoteCmdLineArgTemp(args.dir),
+                QuoteCmdLineArgTemp(args.model), efforts[args.option], permsFlag, QuoteCmdLineArgTemp(rules));
         }
-        return fmt("%s -p %s --cwd %s --output-format streaming-json --model %s --effort %s %s -r %s --rules %s",
-                   QuoteCmdLineArgTemp(args.exePath), QuoteCmdLineArgTemp(args.escapedInput),
-                   QuoteCmdLineArgTemp(args.dir), QuoteCmdLineArgTemp(args.model), efforts[args.option], permsFlag,
-                   QuoteCmdLineArgTemp(args.sessionId), QuoteCmdLineArgTemp(rules));
+        return fmt(
+            "%s --no-auto-update -p %s --cwd %s --output-format streaming-json --model %s --effort %s %s -r %s --rules "
+            "%s",
+            AIChatExeCmdTemp(args.exePath), QuoteCmdLineArgTemp(args.escapedInput), QuoteCmdLineArgTemp(args.dir),
+            QuoteCmdLineArgTemp(args.model), efforts[args.option], permsFlag, QuoteCmdLineArgTemp(args.sessionId),
+            QuoteCmdLineArgTemp(rules));
     }
 
     void ParseStreamLine(Str line, AIChatStreamCtx* ctx) override {
@@ -396,7 +405,10 @@ struct GrokBuildProvider : AIChatProvider {
             if (len(err) == 0) {
                 err = AIChatJsonStrTemp(line, StrL("message"));
             }
-            if (err) {
+            // "No saved copy of session <id> was found remotely. ..."
+            if (err && str::Contains(err, StrL("No saved copy of session"))) {
+                AIChatPostSessionLost(ctx, err);
+            } else if (err) {
                 AIChatPostUpdate(ctx, AIChatUpdateType::Error, err);
             }
         } else if (eventType && str::Eq(eventType, StrL("end"))) {

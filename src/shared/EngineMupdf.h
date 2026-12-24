@@ -20,6 +20,10 @@ struct FitzPageImageInfo {
 struct FzPageInfo {
     int pageNo = 0; // 1-based, may shift when an earlier chapter is laid out
     Location loc;   // chapter-aware address; stable across shifts
+    // number of the PDF page object; tells pages apart after pages were inserted
+    int objNum = 0;
+    // the page's /Rotate; -1 until read. Tells which pages an undo rotated
+    int pdfRotate = -1;
     fz_page* page = nullptr;
 
     // each containz fz_link for this page
@@ -82,6 +86,7 @@ class EngineMupdf : public EngineBase {
 
     RectF PageMediabox(int pageNo) override;
     RectF PageContentBox(int pageNo, RenderTarget target = RenderTarget::View) override;
+    RectF PageContentBoxWithin(int pageNo, RectF region) override;
     void GetPdfPageBoxes(int pageNo, Vec<PdfPageBox>& out) override;
 
     Pixmap* RenderPage(RenderPageArgs& args) override;
@@ -190,6 +195,8 @@ class EngineMupdf : public EngineBase {
     AtomicInt renderPalettized = 0;
     fz_document* _doc = nullptr;
     pdf_document* pdfdoc = nullptr;
+    // EPLAN link highlights: 0 not checked yet, 1 the document defines highlight(), -1 not
+    int eplanHighlightChecked = 0;
     // chapter-major page info; index [chapter - 1] is that chapter's pages
     // (index [page - 1] within). An unlaid chapter has a single placeholder
     // entry; LayOutChapter() appends the rest once the real count is known.
@@ -201,6 +208,8 @@ class EngineMupdf : public EngineBase {
     // HTML, FB2, MOBI, Markdown, text: mupdf's html-doc, which resolves its
     // outline at layout (not EPUB, which resolves an entry when asked)
     bool isHtmlDoc = false;
+    bool isOfficePreview = false;
+    int pdfBookmarkRevision = 0;
     Vec<u8> chapterBoxMeasured; // 1 once that chapter's box came from fz_bound_page
     fz_outline* outline = nullptr;
     fz_outline* attachments = nullptr;
@@ -248,6 +257,11 @@ class EngineMupdf : public EngineBase {
     int journalNesting = 0;
     // position in the undo history the file was last saved at
     int savedUndoPos = 0;
+    // pages were inserted, so undo / redo must rebuild the page table
+    bool pageTreeEdited = false;
+    // page tables replaced by a rebuild: PageMediabox() reads the table without
+    // a lock, so the old one lives as long as the engine
+    Vec<Vec<FzPageInfo*>*> retiredPages;
 
     // The whole file, once the document reads from memory (a small file at
     // load, a big one after its first change). Saving then never re-reads the
@@ -332,6 +346,12 @@ Annotation* MakeAnnotationWrapper(EngineMupdf* engine, pdf_annot* annot, int pag
 int EngineMupdfUndoPos(EngineMupdf* e, int* stepsOut);
 void EngineMupdfBeginOperation(EngineBase*, const char* name);
 void EngineMupdfEndOperation(EngineBase*);
+
+// Runs fn on a PDF page under the engine's locks; see EngineMupdf.cpp. Edits
+// (undoName given) are one undo step and mark the document changed.
+struct pdf_page;
+typedef bool (*EnginePdfPageFn)(fz_context* ctx, pdf_page* page, void* arg);
+bool EngineMupdfWithPdfPage(EngineBase*, int pageNo, const char* undoName, EnginePdfPageFn fn, void* arg);
 
 // Everything changed while this is alive becomes one undo step. Use it for a
 // gesture that makes several changes (creating an annotation sets its geometry,

@@ -32,7 +32,12 @@
 #include "AIChatTypes.h"
 #include "AIChatCommon.h"
 #include "HexViewCommon.h"
+#include "PdfTools.h"
+#if OS_WIN && !defined(SUMATRA_NG)
+#include "SumatraCrashCommon.h"
+#endif
 #include "WindowTab.h"
+#include "FileThumbnails.h"
 
 WindowTab::WindowTab(MainWindow* win) {
     static u64 nextLifetimeId = 0;
@@ -57,6 +62,9 @@ static void DeleteOpenCacheCopyOf(WindowTab* self, Str path) {
 }
 
 void WindowTab::SetFilePath(Str path) {
+#if OS_WIN && !defined(SUMATRA_NG)
+    crashOpenFile = TrackCrashOpenFile(crashOpenFile, path);
+#endif
     type = Type::Document;
     isExtraHome = false;
     bool changed = filePath && !path::IsSame(filePath, path);
@@ -154,6 +162,9 @@ void WindowTab::DropPendingLoad() {
 #endif
 
 WindowTab::~WindowTab() {
+#if OS_WIN && !defined(SUMATRA_NG)
+    TrackCrashOpenFile(crashOpenFile, {});
+#endif
     logf("~WindowTab: 0x%p, dm: 0x%p\n", this, AsFixed());
 #if OS_WIN
     delete signatures;
@@ -193,6 +204,8 @@ WindowTab::~WindowTab() {
     FileWatcherUnsubscribe(watcher);
     watcher = nullptr;
     delete selectionOnPage;
+    delete ocrBatchReport;
+    delete sidebarToc;
     HexViewFree(hex);
     hex = nullptr;
 #if !defined(SUMATRA_NG)
@@ -201,6 +214,8 @@ WindowTab::~WindowTab() {
     // so doesn't need to be kept for long
     gMostRecentlyOpenedDoc = nullptr;
 #endif
+    // ThumbnailsType lastread: the thumbnail of the page it was left at
+    RefreshThumbnailOnClose(ctrl, skipHistory);
     // waits for in-flight renders off the UI thread; deletes on the UI thread
     DeleteControllerAsync(ctrl);
     ctrl = nullptr;
@@ -274,7 +289,7 @@ Str WindowTab::GetTabTitle() const {
     }
     if (len(filePath) == 0) {
         if (IsAboutTab()) {
-            return StrL("Home");
+            return Tr("Home");
         }
         if (IsFavoritesTab()) {
             // same label as Favorites menu / sidebar header
@@ -370,9 +385,8 @@ bool SaveDataToFile(HWND hwndParent, Str fileName, Str data) {
     ofn.lpstrFilter = fileFilter.s;
 
     ofn.nFilterIndex = 1;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
 
-    if (!(TakeTestSaveFileName(&ofn) || GetSaveFileNameW(&ofn))) {
+    if (!ShowSaveFileDialog(&ofn)) {
         return false;
     }
     return file::WriteFile(ToUtf8Temp(dstFileName), data);

@@ -168,7 +168,7 @@ struct AdvancedSettingsWnd : WindowBase {
     void NoteItemEdited(SettingItem* item);
     void DrawListBoxItem(VirtListBox::DrawItemEvent* ev);
     void ActivateItem(int lbIdx);
-    void OnItemDoubleClicked();
+    void OnItemDoubleClicked(Point);
     void OnSelectionChanged();
 
     Rect ValueRectForItem(int idx); // in listBox client coords
@@ -456,6 +456,8 @@ void AdvancedSettingsWnd::BeginEditValue(int idx) {
     args.withBorder = false;
     args.font = listBox->font;
     args.text = FormatSettingValueTemp(item);
+    // shown by SetWindowPos below; visible, it painted at 0,0 first (#6695)
+    args.visible = false;
     auto* c = new Edit();
     c->SetColors(ThemeWindowTextColor(), AccentColor(ThemeWindowControlBackgroundColor(), kAdvSelShift));
     // Suppress re-entrant CancelEditValue while Create/show/focus pump messages.
@@ -517,6 +519,8 @@ void AdvancedSettingsWnd::BeginEditEnum(int idx) {
     DropDown::CreateArgs args;
     args.parent = hwnd;
     args.font = GetFont();
+    // shown by SetWindowPos below; visible, it painted at 0,0 first (#6695)
+    args.visible = false;
     auto* c = new DropDown();
     // Suppress re-entrant CancelEditValue / CloseEnumEdit while Create and
     // CB_SHOWDROPDOWN pump messages (filter EN_CHANGE was freeing c mid-flight).
@@ -740,7 +744,7 @@ void AdvancedSettingsWnd::ActivateItem(int lbIdx) {
     BeginEditValue(idx);
 }
 
-void AdvancedSettingsWnd::OnItemDoubleClicked() {
+void AdvancedSettingsWnd::OnItemDoubleClicked(Point) {
     ActivateItem(listBox->GetCurrentSelection());
 }
 
@@ -1199,7 +1203,7 @@ bool AdvancedSettingsWnd::Create(MainWindow* mainWin) {
         model->sections = &sections;
         CollectFilteredSettings(items, filterWords, model->rows);
         c->onSelectionChanged = MkMethod0<AdvancedSettingsWnd, &AdvancedSettingsWnd::OnSelectionChanged>(this);
-        c->onDoubleClick = MkMethod0<AdvancedSettingsWnd, &AdvancedSettingsWnd::OnItemDoubleClicked>(this);
+        c->onDoubleClick = MkMethod1<AdvancedSettingsWnd, Point, &AdvancedSettingsWnd::OnItemDoubleClicked>(this);
         c->SetModel(model);
         vbox->AddChild(c, 1);
     }

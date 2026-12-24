@@ -821,6 +821,12 @@ static bool VirtRootMatches(VirtRoot* root, Str classFilter, Str& clsOut) {
     return len(classFilter) == 0 || str::Eq(clsOut, classFilter);
 }
 
+void HideAllVirtTooltips() {
+    for (VirtRoot* root : gLiveVirtRoots) {
+        root->HideTooltip();
+    }
+}
+
 void AppendVirtTreeDump(str::Builder& out, Str classFilter) {
     for (VirtRoot* root : gLiveVirtRoots) {
         Str cls;
@@ -1643,7 +1649,7 @@ VirtListBox::VirtListBox() {
     onMouseMove = MkMethod1<VirtListBox, VirtMouseEvent*, &VirtListBox::OnMouseMove>(this);
     onMouseWheel = MkMethod1<VirtListBox, VirtMouseEvent*, &VirtListBox::OnMouseWheel>(this);
     onPan = MkMethod1<VirtListBox, VirtMouseEvent*, &VirtListBox::OnPan>(this);
-    // onDoubleClick is the public item-activated Func0; wire the mouse path on VirtCtrl
+    // Wire the mouse hook separately from the list's item-activation callback.
     VirtCtrl::onDoubleClick = MkMethod1<VirtListBox, VirtMouseEvent*, &VirtListBox::OnDoubleClick>(this);
     onKeyDown = MkMethod1<VirtListBox, VirtKeyEvent*, &VirtListBox::OnKeyDown>(this);
     onCaptureLost = MkMethod0<VirtListBox, &VirtListBox::OnCaptureLost>(this);
@@ -1688,11 +1694,83 @@ int VirtListBox::ViewportDy() {
     return dy > 0 ? dy : 0;
 }
 
+bool VirtListBox::HasVarRows() {
+    return len(rowYs) == ItemsCount() + 1;
+}
+
+int VirtListBox::ContentDy() {
+    if (HasVarRows()) {
+        return rowYs[ItemsCount()];
+    }
+    return ItemsCount() * GetItemHeight();
+}
+
+int VirtListBox::RowTop(int idx) {
+    return HasVarRows() ? rowYs[idx] : idx * GetItemHeight();
+}
+
+int VirtListBox::RowDy(int idx) {
+    return HasVarRows() ? rowYs[idx + 1] - rowYs[idx] : GetItemHeight();
+}
+
+// the row at content offset y; clamped to the last row's index + 1
+int VirtListBox::RowFromY(int y) {
+    if (!HasVarRows()) {
+        int dy = GetItemHeight();
+        return (dy > 0) ? y / dy : 0;
+    }
+    // the last row whose top is at or above y
+    int lo = 0;
+    int hi = ItemsCount();
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (rowYs[mid + 1] <= y) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+// Rows wrap their text to the width they get, so heights are asked for again
+// whenever that width changes; the width always leaves the scrollbar strip
+// out, so appearing / disappearing of the scrollbar can't re-wrap the rows.
+void VirtListBox::RemeasureItems() {
+    VecReset(rowYs);
+    if (!onMeasureItems.IsValid()) {
+        return;
+    }
+    int dx = ContentRectLocal().dx - DpiScaleByDpi(GetDpi(), 10);
+    measuredDx = dx;
+    int n = ItemsCount();
+    if (n <= 0 || dx <= 0) {
+        return;
+    }
+    Vec<int> heights;
+    MeasureItemsEvent ev;
+    ev.listBox = this;
+    ev.itemsDx = dx;
+    ev.heights = &heights;
+    onMeasureItems.Call(&ev);
+    if (len(heights) != n) {
+        return;
+    }
+    int y = 0;
+    VecAppend(rowYs, 0);
+    for (int i = 0; i < n; i++) {
+        y += std::max(heights[i], 1);
+        VecAppend(rowYs, y);
+    }
+    scrollY = ClampI(scrollY, 0, MaxScrollY());
+}
+
 // the viewport rounded down to whole rows: a row cut in half by the bottom of
 // the list reads as a rendering glitch, so the strip below the last whole row
-// is left empty and never scrolled into
+// is left empty and never scrolled into. Rows of varying heights are taller
+// than that glitch-sized sliver, so they scroll freely instead.
 int VirtListBox::UsableDy() {
-    if (!wholeRows) {
+    if (!wholeRows || HasVarRows()) {
         return ViewportDy();
     }
     int dy = GetItemHeight();
@@ -1701,7 +1779,7 @@ int VirtListBox::UsableDy() {
 }
 
 int VirtListBox::MaxScrollY() {
-    int res = (ItemsCount() * GetItemHeight()) - UsableDy();
+    int res = ContentDy() - UsableDy();
     return res > 0 ? res : 0;
 }
 
@@ -1741,7 +1819,7 @@ Rect VirtListBox::ThumbRectLocal() {
     if (sb.IsEmpty()) {
         return {};
     }
-    int contentDy = ItemsCount() * GetItemHeight();
+    int contentDy = ContentDy();
     int visibleDy = UsableDy();
     int minDy = DpiScaleByDpi(GetDpi(), 20);
     int thumbDy = Scale(sb.dy, visibleDy, contentDy);
@@ -1764,6 +1842,9 @@ Size VirtListBox::GetIdealSize() {
 
 void VirtListBox::SetBounds(Rect r) {
     VirtCtrl::SetBounds(r);
+    if (onMeasureItems.IsValid() && (ContentRectLocal().dx - DpiScaleByDpi(GetDpi(), 10)) != measuredDx) {
+        RemeasureItems();
+    }
     // a taller viewport can make the current scroll position invalid
     scrollY = ClampI(scrollY, 0, MaxScrollY());
     if (pendingVisibleIdx >= 0) {
@@ -1780,6 +1861,7 @@ bool VirtListBox::ScrollTo(int y) {
     }
     scrollY = y;
     Invalidate();
+    onScrolled.Call();
     return true;
 }
 
@@ -1799,14 +1881,15 @@ void VirtListBox::EnsureVisible(int idx) {
         pendingVisibleIdx = idx;
         return;
     }
-    int dy = GetItemHeight();
-    int top = idx * dy;
+    int top = RowTop(idx);
+    int dy = RowDy(idx);
     if (top < scrollY) {
         ScrollTo(top);
         return;
     }
     if (top + dy > scrollY + visibleDy) {
-        ScrollTo(top + dy - visibleDy);
+        // a row taller than the viewport scrolls to its top
+        ScrollTo(dy > visibleDy ? top : top + dy - visibleDy);
     }
 }
 
@@ -2013,6 +2096,7 @@ void VirtListBox::SetModel(ListBoxModel* m) {
     VecReset(selected);
     // the items are new even when the model object is the same one refilled
     scrollY = 0;
+    RemeasureItems();
     Invalidate();
 }
 
@@ -2022,7 +2106,7 @@ int VirtListBox::ItemFromPoint(Point ptLocal) {
     if (!r.Contains(ptLocal)) {
         return -1;
     }
-    int idx = (ptLocal.y - r.y + scrollY) / GetItemHeight();
+    int idx = RowFromY(ptLocal.y - r.y + scrollY);
     if (idx < 0 || idx >= ItemsCount()) {
         return -1;
     }
@@ -2036,9 +2120,8 @@ Rect VirtListBox::ItemRect(int idx) {
     }
     Rect content = ContentRectInWindow();
     content.dy = UsableDy();
-    int dy = GetItemHeight();
-    Rect r = {content.x, content.y + (idx * dy) - scrollY, content.dx - ScrollbarDx(), dy};
-    if (!wholeRows && r.Bottom() > content.y && r.y < content.Bottom()) {
+    Rect r = {content.x, content.y + RowTop(idx) - scrollY, content.dx - ScrollbarDx(), RowDy(idx)};
+    if ((!wholeRows || HasVarRows()) && r.Bottom() > content.y && r.y < content.Bottom()) {
         return r; // shown, maybe cut by an edge
     }
     if (r.y < content.y || r.Bottom() > content.Bottom()) {
@@ -2067,10 +2150,8 @@ void VirtListBox::Paint(VirtPaintCtx& ctx) {
         if (items.dy <= 0 || items.dx <= 0) {
             return;
         }
-        int dy = GetItemHeight();
-        int first = scrollY / dy;
-        int last = (scrollY + items.dy - 1) / dy;
-        last = std::min(last, n - 1);
+        int first = std::min(RowFromY(scrollY), n - 1);
+        int last = std::min(RowFromY(scrollY + items.dy - 1), n - 1);
 
         // the selection stands out more while the list has the keyboard focus,
         // like a win32 listbox's
@@ -2083,7 +2164,7 @@ void VirtListBox::Paint(VirtPaintCtx& ctx) {
         int padX = DpiScaleByDpi(GetDpi(), 4);
         ctx.gfx->PushClip(clip);
         for (int i = first; i <= last; i++) {
-            Rect r = {items.x, items.y + (i * dy) - scrollY, items.dx, dy};
+            Rect r = {items.x, items.y + RowTop(i) - scrollY, items.dx, RowDy(i)};
             bool isSel = IsSelected(i);
             if (onDrawItem.IsValid()) {
                 DrawItemEvent ev;
@@ -2212,7 +2293,7 @@ void VirtListBox::OnDoubleClick(VirtMouseEvent* ev) {
         return;
     }
     SelectAndNotify(idx);
-    onDoubleClick.Call();
+    onDoubleClick.Call(ev->ptWindow);
     ev->didHandle = true;
     return;
 }
@@ -3639,10 +3720,35 @@ bool VirtTreeOnMessage(HWND hwnd, VirtRoot* root, UINT msg, WPARAM wp, LPARAM lp
     if (!root || len(root->tops) == 0) {
         return false;
     }
+    // A tap parks the cursor where the finger was: no tooltip pops up there a
+    // moment later, as it would for a mouse resting on a tab. The mouse
+    // messages Windows makes of a tap don't reliably say they come from touch,
+    // and those it makes under the still cursor after a relayout (the tab
+    // switch) never do. So the finger's point is taken from its WM_POINTER*
+    // messages, which come first, and no tooltip shows until the mouse moves
+    // off it. A hovering pen still shows them.
+    if (IsTouchPointerMessage(msg, wp)) {
+        Point pt = HwndScreenToClient(hwnd, Point(GET_X_LPARAM(lp), GET_Y_LPARAM(lp)));
+        UnmirrorRtl(hwnd, pt);
+        root->touchCursorPt = pt;
+        root->hasTouchCursorPt = true;
+        root->HideTooltip();
+        return false;
+    }
     if (msg == WM_SETCURSOR) {
         Point pt = HwndGetCursorPos(hwnd);
         UnmirrorRtl(hwnd, pt);
-        root->UpdateTooltip(pt);
+        if (IsMouseMessageFromFinger()) {
+            root->touchCursorPt = pt;
+            root->hasTouchCursorPt = true;
+        } else if (root->hasTouchCursorPt && pt != root->touchCursorPt) {
+            root->hasTouchCursorPt = false;
+        }
+        if (root->hasTouchCursorPt) {
+            root->HideTooltip();
+        } else {
+            root->UpdateTooltip(pt);
+        }
         Point ptLocal{0, 0};
         VirtCtrl* w = VirtAtPoint(root, pt, &ptLocal);
         // the cursor belongs to whichever ancestor claims it first
@@ -3676,6 +3782,7 @@ bool VirtTreeOnMessage(HWND hwnd, VirtRoot* root, UINT msg, WPARAM wp, LPARAM lp
 // VirtRichText: a virtual control that wraps, paints and hit-tests itself.
 void (*gTipOpenUrl)(Str url) = nullptr;
 TempStr (*gTipCommandShortcutTemp)(Str cmdName) = nullptr;
+TempStr (*gTipLinkTooltipTemp)(Str target) = nullptr;
 void (*gTipRunCommand)(HWND hwnd, Str cmd) = nullptr;
 
 static Kind kindVirtRichText = "virtRichText";
@@ -4445,7 +4552,7 @@ void VirtRichText::OnGetTooltip(VirtTooltipEvent* ev) {
     if (!link) {
         return;
     }
-    ev->tip = str::DupTemp(link->cmd);
+    ev->tip = gTipLinkTooltipTemp ? gTipLinkTooltipTemp(link->cmd) : str::DupTemp(link->cmd);
 }
 
 // runs a link target: "Cmd..." sends the command to hwnd, a url goes to gTipOpenUrl.

@@ -161,6 +161,7 @@ struct PaletteView {
 static gp::Entity<PaletteView> gPaletteView;
 
 static void CollectStrings(MainWindow* mainWin);
+static void FitSmartTabWindow(CommandPaletteWnd* wnd);
 static void QueryChanged();
 static bool ShowsSettingHelp(CommandPaletteWnd* wnd);
 static void ExecuteCurrentSelection();
@@ -844,6 +845,7 @@ static bool RemoveSelectedItem() {
     }
     CollectStrings(host);
     FilterPaletteStrings(*wnd, CommandPaletteSkipWS(QueryTemp()), wnd->items);
+    FitSmartTabWindow(wnd);
     int n = len(wnd->items);
     SetCurrentSelection(n == 0 ? -1 : std::min(currSel, n - 1));
     return true;
@@ -1025,7 +1027,7 @@ static TempStr UpdateCommandNameTemp(MainWindow* win, int cmdId, Str s) {
         isOn = gPredictiveRender;
     }
     if (isToggle) {
-        return str::JoinTemp(s, isOn ? StrL(": set to false") : StrL(": set to true"));
+        return str::JoinTemp(s, StrL(": "), isOn ? Tr("set to false") : Tr("set to true"));
     }
 
     // these cycle through values rather than on and off, so they name what
@@ -1385,6 +1387,7 @@ static void QueryChanged() {
         currSelIdx = wnd->sel;
     }
     FilterPaletteStrings(*wnd, filter, wnd->items);
+    FitSmartTabWindow(wnd);
     int nItems = len(wnd->items);
     if (nItems == 0) {
         SetCurrentSelection(-1);
@@ -1536,7 +1539,7 @@ static gp::El* PaletteRow(void* user, gp::Ctx* cx, int i) {
     Str itemText = wnd->items[i];
     // the list's own inset, then the row's; the selection stays inside the inset
     gp::El* row = gp::Div(cx->a)
-                      ->FlexRow()
+                      ->FlexRowDir(cx->app)
                       ->W(gp::kFill)
                       ->H(kPaletteRowDy)
                       ->Shrink0()
@@ -1553,7 +1556,7 @@ static gp::El* PaletteRow(void* user, gp::Ctx* cx, int i) {
     }
     // a long directory must not push the filename off the left (#6104)
     bool fileRow = len(data->filePath) > 0;
-    gp::El* left = gp::Div(cx->a)->FlexRow()->ItemsCenter()->ClipX();
+    gp::El* left = gp::Div(cx->a)->FlexRowDir(cx->app)->ItemsCenter()->ClipX();
     if (fileRow) {
         left->Shrink0();
     } else {
@@ -1619,7 +1622,7 @@ static gp::El* BuildList(CommandPaletteWnd* wnd, gp::Ctx* cx, float listDy) {
                 ->W(gp::kFill)
                 ->H(kPaletteRowDy)
                 ->PadX(kPaletteInsetDx)
-                ->FlexRow()
+                ->FlexRowDir(cx->app)
                 ->ItemsCenter()
                 ->Child(
                     gp::TextEl(cx->a, ToGpui(Tr("No result found")))->Font(kPaletteTextFontPx)->Fg(ToGpui(colMuted))));
@@ -1671,7 +1674,7 @@ static gp::El* BuildThumbnails(CommandPaletteWnd* wnd, gp::Ctx* cx, float listDx
     grid->Child(gp::Div(cx->a)->W(gp::kFill)->H(rowGap + (float)firstRow * itemDy)->Shrink0());
     for (int r = firstRow; r < endRow; r++) {
         gp::El* rowEl = gp::Div(cx->a)
-                            ->FlexRow()
+                            ->FlexRowDir(cx->app)
                             ->W(gp::kFill)
                             ->H(itemDy)
                             ->Gap((float)kThumbGap)
@@ -1746,7 +1749,7 @@ static gp::El* BuildSwitchRow(CommandPaletteWnd* wnd, gp::Ctx* cx) {
     Color colMuted = ThemeWindowTextDisabledColor();
     TempStr filter = CommandPaletteSkipWS(QueryTemp());
     gp::El* row = gp::Div(cx->a)
-                      ->FlexRow()
+                      ->FlexRowDir(cx->app)
                       ->W(gp::kFill)
                       ->H(kPaletteSwitchRowDy)
                       ->PadX(kPalettePadDx)
@@ -1766,7 +1769,7 @@ static gp::El* BuildSwitchRow(CommandPaletteWnd* wnd, gp::Ctx* cx) {
         }
         bool active = PaletteSwitchIsActive(filter, sw.prefix);
         gp::El* el = gp::Div(cx->a)
-                         ->FlexRow()
+                         ->FlexRowDir(cx->app)
                          ->ItemsCenter()
                          ->Gap(6)
                          ->Cursor(gp::CursorKind::Pointer)
@@ -1789,7 +1792,7 @@ static gp::El* BuildHelpRow(CommandPaletteWnd* wnd, gp::Ctx* cx) {
     PaletteHint hints[kPaletteMaxHints];
     int nHelp = PaletteHelpHints(kind, hints);
     gp::El* row = gp::Div(cx->a)
-                      ->FlexRow()
+                      ->FlexRowDir(cx->app)
                       ->W(gp::kFill)
                       ->H(kPaletteFootDy)
                       ->Shrink0()
@@ -1797,7 +1800,7 @@ static gp::El* BuildHelpRow(CommandPaletteWnd* wnd, gp::Ctx* cx) {
                       ->ItemsCenter()
                       ->Gap(18);
     for (int i = 0; i < nHelp; i++) {
-        gp::El* hint = gp::Div(cx->a)->FlexRow()->ItemsCenter()->Gap(6);
+        gp::El* hint = gp::Div(cx->a)->FlexRowDir(cx->app)->ItemsCenter()->Gap(6);
         hint->Child(DlgKeyCap(cx, hints[i].key));
         hint->Child(gp::TextEl(cx->a, GpuiDup(cx->a, hints[i].desc))->Font(kPaletteMetaFontPx)->Fg(ToGpui(colMuted)));
         row->Child(hint);
@@ -1886,6 +1889,33 @@ static Size PaletteWindowSize(MainWindow* win, CommandPaletteWnd* wnd) {
     return Size(dx, dy);
 }
 
+static ToolWindowDesc PaletteToolDesc();
+
+// orig's WS_BORDER: the card's own border is drawn in its place
+constexpr int kPaletteBorder = 1;
+
+static Size PaletteWindowOuterSize(MainWindow* win, CommandPaletteWnd* wnd) {
+    Size outer = ToolWindowOuterSize(PaletteToolDesc(), win, PaletteWindowSize(win, wnd));
+    outer.dx += 2 * kPaletteBorder;
+    outer.dy += 2 * kPaletteBorder;
+    return outer;
+}
+
+// Ctrl+Tab's window is sized to the tabs: keep it so when typing filters them
+// or Delete closes one, instead of leaving an empty area below the last row.
+// The palette drawn inside the frame sizes itself on every build.
+static void FitSmartTabWindow(CommandPaletteWnd* wnd) {
+    if (!wnd->smartTabMode || !wnd->tw || !ToolWindowIsLive(wnd->tw)) {
+        return;
+    }
+    Size outer = PaletteWindowOuterSize(wnd->win, wnd);
+    Rect r = ToolWindowRect(wnd->tw);
+    if (r.dy == outer.dy) {
+        return;
+    }
+    ToolWindowMove(wnd->tw, Rect(r.x, r.y, r.dx, outer.dy));
+}
+
 static gp::El* PaletteToolBuild(MainWindow* win, gp::Ctx* cx) {
     CommandPaletteWnd* wnd = gCommandPaletteWnd;
     if (!wnd || !wnd->visible || wnd->win != win || !wnd->tw || ToolWindowGpui(wnd->tw) != cx->win) {
@@ -1928,13 +1958,7 @@ static Str PaletteToolTitle() {
     return Tr("Command Palette");
 }
 
-// orig's window: WS_POPUPWINDOW, WS_EX_TOOLWINDOW, owned by the frame;
-// centered on the frame's width and shifted into the work area, 42 under the
-// frame's top (PositionCommandPalette)
-static void PaletteOpenToolWindow(MainWindow* win, CommandPaletteWnd* wnd) {
-    if (!ToolWindowsAvailable()) {
-        return;
-    }
+static ToolWindowDesc PaletteToolDesc() {
     ToolWindowDesc desc;
     desc.name = "palette";
     desc.title = PaletteToolTitle;
@@ -1946,18 +1970,22 @@ static void PaletteOpenToolWindow(MainWindow* win, CommandPaletteWnd* wnd) {
     desc.onCaptureKey = PaletteToolOnKey;
     desc.onKeyUp = PaletteToolOnKeyUp;
     desc.onClosed = PaletteToolOnClosed;
-    Size client = PaletteWindowSize(win, wnd);
-    Size outer = ToolWindowOuterSize(desc, win, client);
-    // orig's WS_BORDER: the card's own border is drawn in its place
-    constexpr int kPaletteBorder = 1;
-    outer.dx += 2 * kPaletteBorder;
-    outer.dy += 2 * kPaletteBorder;
-    Rect r = ToolWindowCenteredOuter(win, outer);
+    return desc;
+}
+
+// orig's window: WS_POPUPWINDOW, WS_EX_TOOLWINDOW, owned by the frame;
+// centered on the frame's width and shifted into the work area, 42 under the
+// frame's top (PositionCommandPalette)
+static void PaletteOpenToolWindow(MainWindow* win, CommandPaletteWnd* wnd) {
+    if (!ToolWindowsAvailable()) {
+        return;
+    }
+    Rect r = ToolWindowCenteredOuter(win, PaletteWindowOuterSize(win, wnd));
     Rect frame = AppShellWindowScreenRect(win);
     if (!frame.IsEmpty()) {
         r.y = frame.y + (int)kPaletteTopMargin;
     }
-    wnd->tw = ToolWindowOpen(desc, win, r);
+    wnd->tw = ToolWindowOpen(PaletteToolDesc(), win, r);
 }
 
 gpui::Window* CommandPaletteInputWindow(MainWindow* win) {
@@ -1997,7 +2025,7 @@ static gp::El* PaletteCard(CommandPaletteWnd* wnd, gp::Ctx* cx, RectF bounds) {
                        ->Border(1, ToGpui(ThemeEdgeColor()));
     // the query line: a bare input over a hairline
     card->Child(gp::Div(cx->a)
-                    ->FlexRow()
+                    ->FlexRowDir(cx->app)
                     ->W(gp::kFill)
                     ->H(kPaletteQueryDy)
                     ->Shrink0()

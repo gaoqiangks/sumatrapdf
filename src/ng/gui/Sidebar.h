@@ -29,6 +29,7 @@ int SidebarFilterFont(MainWindow*);
 // the same favorites pane, filling the canvas (the Favorites tab)
 gpui::El* SidebarBuildFavTab(MainWindow*, gpui::Ctx*);
 void SidebarDelete(MainWindow*);
+void SidebarRefreshThumbnails(MainWindow*);
 void SidebarRefreshThumbnailPage(MainWindow*, int pageNo);
 TempStr SidebarThumbnailsResultTemp(int* exitCodeOut);
 
@@ -38,6 +39,7 @@ TocItem* SidebarTocSelection(MainWindow*);
 // expand the item's ancestors and scroll it into view
 void SidebarRevealTocItem(MainWindow*, TocItem*);
 void SidebarSetTocFilterText(MainWindow*, Str);
+void SidebarClearTocItems(MainWindow*);
 TempStr SidebarTocFilterTextTemp(MainWindow*);
 void SidebarSetTocRtl(MainWindow*, bool);
 
@@ -69,6 +71,8 @@ enum class SidebarSlot;
 bool SidebarPanelVisible(MainWindow*, SidebarSlot);
 bool SidebarPanelHasFocus(MainWindow*, SidebarSlot);
 bool SidebarHasFocus(MainWindow*);
+// the search field of Bookmarks or Favorites has the keyboard
+bool SidebarFilterHasFocus(MainWindow*, SidebarContent);
 bool SidebarMenuOpen(MainWindow*, gpui::Ctx* cx);
 void SidebarFocusPanel(MainWindow*, SidebarSlot);
 Pixmap* RenderPageThumb(EngineBase* engine, int pageNo, Location loc, int rotation);

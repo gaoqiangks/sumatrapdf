@@ -17,7 +17,7 @@ tesseract       5.5.2      2026-10-14
 leptonica       1.87.0     2026-10-14
   https://github.com/DanBloomberg/leptonica
   mupdf thirdparty submodule (Artifex fork), commit 7fbe9ea76d1e0c48a02b2ed371d24f92c7bac40c
-  image processing for tesseract; the files mupdf's libleptonica.vcxproj compiles, no image codecs
+  image processing for tesseract; the files mupdf's libleptonica.vcxproj compiles and flipdetect.c, no image codecs
 
 zxing-cpp       2.3.0      2026-10-14
   https://github.com/zxing-cpp/zxing-cpp
@@ -69,9 +69,9 @@ libjpeg-turbo   3.2.1      2026-10-27
   vendored src/ + simd/ (x86/x86-64 NASM); jconfig.h, jconfigint.h, jversion.h
   hand-generated (v8 API). See ext/libjpeg-turbo/src/jconfig.h
 
-djvudec         main       2026-11-24
+djvudec         main       2026-12-20
   https://github.com/kjk/djvudec
-  commit b97d8c7d39a8aa8bffa766f0813e48135e7434e9
+  commit 7624a03764bcbd8ce91cfb4ce1faa78d1227d198
   amalgamated dist/djvu.c + dist/djvu.h only
 
 libwebp         1.6.0      2025-06-30
@@ -133,9 +133,9 @@ dav1d           1.5.5      2026-11-17
   https://code.videolan.org/videolan/dav1d
   https://code.videolan.org/videolan/dav1d/-/tags/1.5.5
 
-heicdec         dist       2026-11-24
+heicdec         dist       2026-12-21
   https://github.com/kjk/heicdec
-  commit 8dc2760ba3a121388a4d774425f52beed75307a1
+  commit adba7d0fe60a2dc0455a5290e624e811825b4785
   amalgamated dist/heic.c + dist/heic.h only
   HEVC pure-C; AV1 via dav1d; unci via zlib/brotli when present.
   Build flags: HEIC_HAVE_DAV1D, HEIC_HAVE_ZLIB, HEIC_HAVE_BROTLI.
@@ -145,9 +145,9 @@ darkmodelib     0.76.0     2026-08-23
   https://github.com/ozone10/win32-darkmodelib
   https://github.com/ozone10/win32-darkmodelib/commit/25298e8a92ed0fac8e17b3e6878df5bbd7a5d699
 
-jxldec          dist       2026-11-24
+jxldec          dist       2026-12-20
   https://github.com/kjk/jxldec
-  commit b062dd5b34a76f29a858b2772a003b4bcd6c8b2a
+  commit d7b3ff38e0afcb615a3320c4cbbf603c610cc136
   amalgamated dist/jxl.c + dist/jxl.h only
   Replaces libjxl + highway + skcms for JPEG XL decode.
 
@@ -155,6 +155,11 @@ microlighter    2.2.0      2026-09-11
   https://github.com/davatron5000/microlighter
   syntax highlighting of markdown code blocks (CSS Custom Highlight API)
   ext/microlighter.min.js: core + all grammars bundled by cmd/update-microlighter.ts
+
+temml           0.14.0     2026-10-08
+  https://temml.org, https://github.com/ronkok/Temml
+  TeX math in AI chat replies to MathML
+  ext/temml.min.js, ext/temml.css (Temml-Local.css, font inlined) by cmd/update-temml.ts
 
 KaTeX           0.19.1
   https://katex.org, https://github.com/KaTeX/KaTeX
@@ -166,7 +171,7 @@ zopfli         1.0.3+     2024-04-11
   https://github.com/google/zopfli/commit/ccf9f0588d4a4509cb1040310ec122243e670ee6
   amalgamated as ext/a-zopfli (zopfli.cpp + public headers + COPYING)
 
-gpui-kit-cpp-dist main    2026-11-29
+gpui-kit-cpp-dist main    2026-12-04
   https://github.com/kjk/gpui-kit-cpp-dist
-  commit f8fbf11d2a36cc0e9e7d2556438108d114663500
+  commit 298663ef650f13a71b12624c96757d0b279df3fd
   vendored into ext/gpui for ng; update with bun cmd/ng-update-gpui.ts

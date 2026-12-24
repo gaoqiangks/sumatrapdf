@@ -28,6 +28,7 @@
 #include "SumatraConfig.h"
 #include "SumatraPDF.h"
 #include "MainWindow.h"
+#include "ContentEditCommon.h"
 #include "ImageReplace.h"
 #include "ReadingBar.h"
 #include "ReadingAutoScroll.h"
@@ -35,6 +36,7 @@
 #include "WindowTab.h"
 #include "Commands.h"
 #include "Favorites.h"
+#include "TableOfContents.h"
 #include "Translations.h"
 #include "ShortcutParse.h"
 #include "Accelerators.h"
@@ -43,6 +45,7 @@
 #include "SumatraDialogs.h"
 #include "Annotation.h"
 #include "AnnotTextPopup.h"
+#include "AnnotEditToolbar.h"
 #include "ImageSaveCropResize.h"
 #include "ReadAloud.h"
 #include "GoogleLens.h"
@@ -52,6 +55,8 @@
 #include "Menu.h"
 #include "MenuCommon.h"
 #include "MenuDefs.h"
+#include "MouseMode.h"
+#include "ToolbarCommon.h"
 #include "HomePage.h"
 #include "HomePageCommon.h"
 #include "ServerFiles.h"
@@ -82,6 +87,10 @@ static MenuDef menuDefContext[] = {
         CmdShowAnnotationText,
     },
     {
+        TrN("Add Comme&nt..."),
+        CmdAddComment,
+    },
+    {
         TrN("Save Attachment..."),
         CmdSaveAttachment,
     },
@@ -103,6 +112,10 @@ static MenuDef menuDefContext[] = {
         menuDefShow,
     },
     {
+        TrN("Mo&use Mode"),
+        menuDefMouseMode,
+    },
+    {
         StrL(kMenuSeparator),
         0,
     },
@@ -115,8 +128,16 @@ static MenuDef menuDefContext[] = {
         menuDefDocumentOperations,
     },
     {
+        TrN("Recognize Text (OCR)"),
+        menuDefOcr,
+    },
+    {
         TrN("Read Aloud"),
         menuDefContextReadAloud,
+    },
+    {
+        TrN("Edit Page Content"),
+        CmdToggleEditContent,
     },
     {
         TrN("Annotations"),
@@ -379,11 +400,55 @@ static void AppendThemesToMenu(MenuModel* menu) {
     AppendCommandsToMenu(menu, cmds, true);
 }
 
+static void AppendMouseModesToMenu(MenuModel* menu) {
+    Vec<CustomCommand*> cmds;
+    GetCommandsWithOrigId(cmds, CmdSetMouseMode);
+    AppendCommandsToMenu(menu, cmds, true);
+    MenuSetChecked(menu, MouseModeCmdId(GetMouseMode()), true);
+}
+
+// the submenu is named Toolbar: its items are the modes and the next one
+static void AppendToolbarModesToMenu(MenuModel* menu, BuildMenuCtx* ctx) {
+    for (int mode : kToolbarModesInMenu) {
+        MenuItemModel* item = MenuAppend(menu);
+        item->title = str::Dup(ToolbarModeDisplayName(mode));
+        item->titleOwned = true;
+        item->cmdId = ToolbarModeCmdId(mode);
+        item->accel = str::Dup(ShortcutsForCmdTemp(item->cmdId, 1));
+    }
+    // shows F8, which goes to the next mode (#6714)
+    MenuAppend(menu)->separator = true;
+    MenuItemModel* next = MenuAppend(menu);
+    next->title = str::Dup(Tr("&Next Mode"));
+    next->titleOwned = true;
+    next->cmdId = CmdToggleToolbar;
+    next->accel = str::Dup(ShortcutsForCmdTemp(CmdToggleToolbar, 1));
+    // SetMenuChecks() does the menu bar
+    if (ctx && ctx->tab && ctx->tab->win) {
+        MenuSetChecked(menu, ToolbarModeCmdId(ToolbarModeForWindow(ctx->tab->win)), true);
+    }
+}
+
 // the SelectionHandlers entries from the settings file
 static void AppendSelectionHandlersToMenu(MenuModel* menu, bool isEnabled) {
     Vec<CustomCommand*> cmds;
     GetCommandsWithOrigId(cmds, CmdSelectionHandler);
     AppendCommandsToMenu(menu, cmds, isEnabled);
+}
+
+// custom text stamps and Manage Stamps..., in a Stamps submenu
+static void AppendStampsToMenu(MenuModel* menu) {
+    Vec<CustomCommand*> cmds;
+    GetCommandsWithOrigId(cmds, CmdInsertTextStamp);
+    MenuModel* sub = MenuAppendSubmenu(menu, Tr("Sta&mps"));
+    AppendCommandsToMenu(sub, cmds, true);
+    if (len(cmds) > 0) {
+        MenuAppendSeparator(sub);
+    }
+    MenuItemModel* item = MenuAppend(sub);
+    item->title = Tr("&Manage Stamps...");
+    item->cmdId = CmdManageStamps;
+    item->accel = str::Dup(ShortcutsForCmdTemp(CmdManageStamps, 1));
 }
 
 // one snippet is a row of its own; several share an Insert Text submenu
@@ -438,10 +503,20 @@ MenuModel* BuildMenuFromDef(MenuDef* menuDef, BuildMenuCtx* ctx) {
     MenuModel* menu = new MenuModel();
     bool isDebugMenu = menuDef == menuDefDebug;
     int i = 0;
+    StrVec barTitles;
+    if (menuDef == menuDefMenubar) {
+        GetMenuBarTitles(barTitles);
+    }
     bool addExternalViewersNext = false;
 
     if (menuDef == menuDefThemes) {
         AppendThemesToMenu(menu);
+    }
+    if (menuDef == menuDefMouseMode) {
+        AppendMouseModesToMenu(menu);
+    }
+    if (menuDef == menuDefToolbarMode) {
+        AppendToolbarModesToMenu(menu, ctx);
     }
 
     while (true) {
@@ -463,8 +538,8 @@ MenuModel* BuildMenuFromDef(MenuDef* menuDef, BuildMenuCtx* ctx) {
         }
         // custom selection handlers go before the built-in translate / search submenus
         if (md.submenu == menuDefTranslateWith) {
-            // handlers run on selected text; comics and images have none
-            bool canSelectText = !ctx || !ctx->isImageCollection;
+            // handlers run on selected text
+            bool canSelectText = !ctx || !ctx->isImageCollection || ctx->hasRecognizedImageText;
             if (canSelectText && menuDef == menuDefMainSelection) {
                 AppendSelectionHandlersToMenu(menu, true);
             } else if (canSelectText && menuDef == menuDefSelection) {
@@ -474,6 +549,7 @@ MenuModel* BuildMenuFromDef(MenuDef* menuDef, BuildMenuCtx* ctx) {
         if (menuDef == menuDefCreateAnnotUnderCursor && cmdId == CmdAnnotationHighlightBrush && ctx &&
             ctx->supportsAnnots) {
             AppendTextSnippetsToMenu(menu);
+            AppendStampsToMenu(menu);
         }
 
         if (menuDef == menuDefFile && cmdId == CmdExit) {
@@ -495,12 +571,17 @@ MenuModel* BuildMenuFromDef(MenuDef* menuDef, BuildMenuCtx* ctx) {
         if (!isSubMenu && ctx) {
             GetCommandIdState(ctx, cmdId, &removeMenu, &disableMenu);
         }
+        if (!isSubMenu) {
+            EditMenuEntryState(menuDef, cmdId, &removeMenu, &disableMenu);
+        }
         if (ctx) {
             removeMenu |= (menuDef == menuDefMainSelection) && !ctx->hasTextSelection && cmdIdInList(selectionTextCmds);
             removeMenu |= HideContextMenuEntry(menuDef, md, *ctx);
         }
         removeMenu |= !isSubMenu && cmdId == CmdSignWithImage && len(gSettings->annotations.signatureImage) == 0;
         removeMenu |= ((subMenuDef == menuDefDebug) && !ShowDebugMenu());
+        // editing is for PDFs only, for now
+        removeMenu |= (subMenuDef == menuDefEdit) && !(ctx && ctx->isPdf);
         // orig builds the home page's menu bar without a tab, which hides all of
         // Read Aloud; with a window its disabled Stop row would keep the menu
         removeMenu |= ctx && !ctx->isDocLoaded && (subMenuDef == menuDefReadAloud);
@@ -513,6 +594,10 @@ MenuModel* BuildMenuFromDef(MenuDef* menuDef, BuildMenuCtx* ctx) {
         Str title = md.title;
         if (!noTranslate) {
             title = trans::GetTranslation(md.title);
+        }
+        bool isBarTitle = len(barTitles) > 0;
+        if (isBarTitle) {
+            title = barTitles.At(i - 1);
         }
 
         if (isSubMenu) {
@@ -541,7 +626,8 @@ MenuModel* BuildMenuFromDef(MenuDef* menuDef, BuildMenuCtx* ctx) {
                 continue;
             }
             MenuItemModel* item = MenuAppend(menu);
-            item->title = title;
+            item->title = isBarTitle ? str::Dup(title) : title;
+            item->titleOwned = isBarTitle;
             item->submenu = subMenu;
             item->disabled = disableMenu;
         } else {
@@ -549,6 +635,7 @@ MenuModel* BuildMenuFromDef(MenuDef* menuDef, BuildMenuCtx* ctx) {
             item->title = title;
             item->cmdId = cmdId;
             item->disabled = disableMenu;
+            item->checked = menuDef == menuDefOcr && ctx && IsOcrMenuChecked(ctx->tab, cmdId);
             // Ctrl+C / Ctrl+V are bound to CmdCopySelection and
             // CmdPasteClipboardImage, which hand off to these.
             int accelCmd = cmdId;
@@ -566,8 +653,11 @@ MenuModel* BuildMenuFromDef(MenuDef* menuDef, BuildMenuCtx* ctx) {
 
 // true if `it` is one of the page-layout toggles orig's MenuUpdateDisplayMode updates
 static bool SetFixedLayoutState(MenuItemModel& it, DisplayModel* dm) {
-    bool hasCrop = !dm->GetUserCrop().IsEmpty();
+    bool hasCrop = dm->HasUserCrop();
     switch (it.cmdId) {
+        case CmdToggleFacingStepOne:
+            it.checked = dm->GetFacingStepOne();
+            return true;
         case CmdToggleMangaMode:
             it.checked = dm->GetDisplayR2L();
             return true;
@@ -577,11 +667,20 @@ static bool SetFixedLayoutState(MenuItemModel& it, DisplayModel* dm) {
         case CmdToggleTrimEmptyMargins:
             it.checked = dm->GetTrimEmptyMargins();
             return true;
+        case CmdToggleTrimTopBottom:
+            it.checked = dm->GetTrimTopBottom();
+            return true;
+        case CmdToggleTrimHeadersFooters:
+            it.checked = dm->GetTrimHeadersFooters();
+            return true;
         case CmdShowWholePages:
             it.disabled = !hasCrop;
             return true;
+        case CmdToggleCropPreview:
+            it.checked = hasCrop && dm->GetCropPreview();
+            return true;
         case CmdSaveTrimmedPagesAs:
-            it.disabled = !hasCrop && !dm->GetTrimEmptyMargins();
+            it.disabled = !dm->HasSaveableTrim();
             return true;
         case CmdToggleReadColumns:
             it.checked = dm->GetReadColumns();
@@ -646,8 +745,40 @@ static void SetMenuChecks(MenuModel* menu, MainWindow* win) {
             it.checked = gSettings && str::EqI(gSettings->filePicker, StrL("sumatrapdf"));
             continue;
         }
+        if (it.cmdId == CmdToggleEditPDF) {
+            it.checked = win->pdfAnnotationsToolbarEnabled;
+            continue;
+        }
+        if (it.cmdId == CmdToggleEditContent) {
+            it.checked = IsContentEditOn(win);
+            continue;
+        }
+        if (it.cmdId == CmdToggleShowAnnotations) {
+            auto* tab = win->CurrentTab();
+            it.checked = tab && !tab->hideAnnotations;
+            continue;
+        }
+        if (it.cmdId == CmdSearchScannedPages) {
+            auto* tab = win->CurrentTab();
+            it.checked = tab && tab->searchScannedPages;
+            continue;
+        }
+        if (it.cmdId == CmdToggleAutoOcr) {
+            auto* tab = win->CurrentTab();
+            it.checked = tab && tab->autoOcr;
+            continue;
+        }
         if (it.cmdId == gCurrSetThemeCmdId) {
             it.checked = true;
+            continue;
+        }
+        CustomCommand* custom = FindCustomCommand(it.cmdId);
+        if (custom && custom->origId == CmdSetMouseMode) {
+            it.checked = it.cmdId == MouseModeCmdId(GetMouseMode());
+            continue;
+        }
+        if (custom && custom->origId == CmdSetToolbarMode) {
+            it.checked = it.cmdId == ToolbarModeCmdId(ToolbarModeForWindow(win));
             continue;
         }
         if (it.cmdId >= CmdViewLayoutFirst && it.cmdId <= CmdViewLayoutLast) {
@@ -682,6 +813,12 @@ static void SetMenuChecks(MenuModel* menu, MainWindow* win) {
         }
         if (it.cmdId == CmdToggleSidebarAutoHide) {
             it.checked = gSettings->sidebarAutoHide;
+            continue;
+        }
+        if (it.cmdId == CmdToggleSidebar) {
+            bool on = false;
+            ToggleCmdState(win, nullptr, it.cmdId, on);
+            it.checked = on;
             continue;
         }
         if (it.cmdId == CmdToggleBookmarks || it.cmdId == CmdToggleTableOfContents) {
@@ -730,6 +867,10 @@ static void SetMenuChecks(MenuModel* menu, MainWindow* win) {
         }
         if (it.cmdId == CmdToggleReadingBarInvert) {
             it.checked = gSettings && gSettings->readingBar.invert;
+            continue;
+        }
+        if (it.cmdId == CmdToggleNightLight) {
+            it.checked = gSettings && gSettings->fixedPageUI.nightLight;
             continue;
         }
         if (ctrl && it.cmdId >= CmdZoomFirst && it.cmdId <= CmdZoomLast) {
@@ -801,11 +942,48 @@ static void AdaptMenuToMac(MenuModel* menu, BuildMenuCtx* ctx) {
     static const int kCloseCmds[] = {CmdCloseWindow};
     InsertMenuRowsAfter(menu, CmdClose, kCloseCmds, dimof(kCloseCmds));
 
-    MenuItemModel edit;
-    edit.title = Tr("&Edit");
-    edit.submenu = BuildMenuFromDef(menuDefEditMac, ctx);
-    constexpr int kAfterFile = 1;
-    VecInsertAt(menu->items, kAfterFile, edit);
+    MenuModel* macEdit = BuildMenuFromDef(menuDefEditMac, ctx);
+    // a PDF has the menu bar's own Edit menu: one Edit, with Cut, Copy, Paste
+    // and Select All after its Undo and Redo
+    MenuModel* pdfEdit = nullptr;
+    for (MenuItemModel& top : menu->items) {
+        bool isPdfEdit = false;
+        for (int i = 0; top.submenu && i < len(top.submenu->items); i++) {
+            isPdfEdit |= top.submenu->items[i].cmdId == CmdToggleEditPDF;
+        }
+        if (isPdfEdit) {
+            pdfEdit = top.submenu;
+            break;
+        }
+    }
+    if (!pdfEdit) {
+        MenuItemModel edit;
+        edit.title = Tr("&Edit");
+        edit.submenu = macEdit;
+        constexpr int kAfterFile = 1;
+        VecInsertAt(menu->items, kAfterFile, edit);
+        return;
+    }
+    int at = 0;
+    while (at < len(pdfEdit->items) && pdfEdit->items[at].cmdId != CmdRedo) {
+        at++;
+    }
+    at = at < len(pdfEdit->items) ? at + 1 : 0;
+    MenuItemModel sep;
+    sep.separator = true;
+    VecInsertAt(pdfEdit->items, at++, sep);
+    for (MenuItemModel& it : macEdit->items) {
+        if (it.separator || it.cmdId == CmdUndo || it.cmdId == CmdRedo) {
+            continue;
+        }
+        VecInsertAt(pdfEdit->items, at++, it);
+        // the row owns them now
+        it.accel = {};
+        it.titleOwned = false;
+        it.submenu = nullptr;
+    }
+    DeleteMenuModel(macEdit);
+    RemoveBadMenuSeparators(pdfEdit);
 }
 #endif
 
@@ -1009,13 +1187,13 @@ MenuModel* BuildWindowContextMenu(MainWindow* win, Point cursorPos) {
     // built; here BuildMenuFromDef fills it, so the point it reads has to be
     // on the window first
     EngineBase* engine = dm->GetEngine();
-    bool isImageDoc = engine && (engine->isImageCollection || engine->kind == kindEngineImage ||
-                                 engine->kind == kindEngineImageDir || engine->kind == kindEngineComicBooks);
     win->contextMenuPt = cursorPos;
-    win->contextMenuPtValid = !isImageDoc && ReadAloudCanReadFromCursor(dm, cursorPos);
+    win->contextMenuPtValid = engine && engine->CanSelectPageText() && ReadAloudCanReadFromCursor(dm, cursorPos);
 
     BuildMenuCtx* ctx = NewBuildMenuCtx(tab, cursorPos);
+    ctx->isPageContextMenu = true;
     MenuModel* popup = BuildMenuFromDef(menuDefContext, ctx);
+    ctx->isPageContextMenu = false;
     // before the fullscreen menu bar goes in front: MenuSetChecked sets the first match
     SetShowMenuChecks(popup, win);
 
@@ -1030,8 +1208,16 @@ MenuModel* BuildWindowContextMenu(MainWindow* win, Point cursorPos) {
 
     int pageNoUnderCursor = dm->GetPageNoByPoint(cursorPos);
     win->contextMenuPageNo = pageNoUnderCursor;
+    win->contextMenuReadPage = 0;
+    win->contextMenuReadGlyph = -1;
     if (pageNoUnderCursor > 0) {
         win->contextMenuPagePt = dm->CvtFromScreen(cursorPos, pageNoUnderCursor);
+        int readPage = 0;
+        int readGlyph = 0;
+        if (ReadAloudGetCursorStart(dm, cursorPos, &readPage, &readGlyph)) {
+            win->contextMenuReadPage = readPage;
+            win->contextMenuReadGlyph = readGlyph;
+        }
     }
 
     bool onImage = pageEl && pageEl->Is(kindPageElementImage);
@@ -1046,6 +1232,11 @@ MenuModel* BuildWindowContextMenu(MainWindow* win, Point cursorPos) {
             pageItem = fmt(Tr("Page %s").s, pageLabel);
         }
         MenuSetText(popup, CmdSearchGoogleLensPage, pageItem);
+    }
+
+    // on an annotation that has a comment, the item edits it
+    if (!ctx->hasSelection && ctx->annotationUnderCursor && AnnotationHasText(ctx->annotationUnderCursor)) {
+        MenuSetText(popup, CmdAddComment, Tr("Edit Comme&nt..."));
     }
 
     // show "Save Attachment" only for file attachment annotations
@@ -1087,7 +1278,7 @@ MenuModel* BuildWindowContextMenu(MainWindow* win, Point cursorPos) {
         MenuRemove(popup, CmdToggleFullscreen);
     }
 
-    MenuSetEnabled(popup, CmdToggleBookmarks, win->ctrl->HasToc());
+    MenuSetEnabled(popup, CmdToggleBookmarks, HasTocForTab(win->CurrentTab()));
     MenuSetChecked(popup, CmdToggleBookmarks, SidebarContentVisible(win, SidebarContent::Bookmarks));
     MenuSetChecked(popup, CmdToggleThumbnails, SidebarContentVisible(win, SidebarContent::Thumbnails));
 
@@ -1128,6 +1319,7 @@ MenuModel* BuildWindowContextMenu(MainWindow* win, Point cursorPos) {
 
     MenuRemoveEmptySubmenus(popup);
     RemoveBadMenuSeparators(popup);
+    Annotation* annotUnderEl = ctx->annotationUnderCursor;
     DeleteBuildMenuCtx(ctx);
 
     logf("BuildWindowContextMenu: at %d,%d: %s\n", cursorPos.x, cursorPos.y, MenuRowsTemp(popup));
@@ -1136,6 +1328,10 @@ MenuModel* BuildWindowContextMenu(MainWindow* win, Point cursorPos) {
     if (pageEl && pageNoUnderEl > 0) {
         win->contextMenuHighlightRect = pageEl->GetRect();
         win->contextMenuHighlightPageNo = pageNoUnderEl;
+        win->contextMenuHighlightAnnot = nullptr;
+        if (pageEl->Is(kindPageElementComment)) {
+            win->contextMenuHighlightAnnot = ContextMenuMarkAnnot(annotUnderEl, pageEl->GetRect(), pageNoUnderEl);
+        }
     }
     return popup;
 }
@@ -1208,6 +1404,7 @@ void WindowContextMenuCommand(MainWindow* win, int cmdId) {
         return;
     }
     win->contextMenuHighlightPageNo = 0;
+    win->contextMenuHighlightAnnot = nullptr;
     DisplayModel* dm = win->AsFixed();
     // the popup isn't modal: move the point to where its page is now. If the
     // page scrolled out of view, nothing is under the point the menu was for.
@@ -1282,6 +1479,15 @@ void WindowContextMenuCommand(MainWindow* win, int cmdId) {
             }
             return;
         }
+        case CmdAddComment:
+            // the text selection becomes a highlight; else the annotation the
+            // menu was opened on gets its comment edited
+            if (ctx->hasSelection) {
+                ExecuteCmd(win, CmdAddComment);
+            } else {
+                AddCommentToAnnotation(win, ctx->annotationUnderCursor);
+            }
+            return;
         case CmdShowAnnotationText: {
             Annotation* annot = ctx->annotationUnderCursor;
             if (annot) {
@@ -1404,6 +1610,11 @@ static MenuModel* BuildHomeContextMenu(MainWindow* win, Str filePath) {
         str::Free(it->accel);
         it->accel = str::Dup(StrL("Del"));
     }
+    // a second tab of the file only makes sense when it is open here already;
+    // otherwise Open Document does the same
+    if (!FindTabByFilePath(filePath, win)) {
+        MenuRemove(popup, CmdOpenSelectedDocumentNewCopy);
+    }
     AppendServerItems(popup, filePath);
     // the file moved: point its history entry at where it is now
     if (!file::Exists(filePath)) {
@@ -1455,6 +1666,10 @@ static void HomeContextMenuCommand(MainWindow* win, Str filePathIn, int cmdId) {
                 OpenServerFile(win, path);
                 return;
             }
+            StartLoadDocument(win, path);
+            return;
+        case CmdOpenSelectedDocumentNewCopy:
+            // like Ctrl + click: another tab even though the file is open
             StartLoadDocument(win, path);
             return;
         case CmdShowInFolder:
@@ -1519,10 +1734,9 @@ void ToggleMenuBar(MainWindow* win, bool showTemporarily) {
         gSettings->fullscreen.showMenubar = !gSettings->fullscreen.showMenubar;
         win->isMenuBarVisible = gSettings->fullscreen.showMenubar;
     } else {
-        bool hideMenu = win->isMenuBarVisible;
-        win->isMenuBarVisible = !hideMenu;
-        gSettings->showMenubar = !hideMenu;
-        gSettings->showMenubarWithTabs = !hideMenu;
+        win->isMenuBarVisible = !win->isMenuBarVisible;
+        bool& visible = SettingsUseTabs() ? gSettings->showMenubarWithTabs : gSettings->showMenubar;
+        visible = win->isMenuBarVisible;
     }
     win->RedrawAll();
 }

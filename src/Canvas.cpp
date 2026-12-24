@@ -19,9 +19,8 @@
 #define NTDDI_VERSION NTDDI_WIN8
 #include <directmanipulation.h>
 #pragma pop_macro("NTDDI_VERSION")
-#include <mmsystem.h> // timeBeginPeriod / timeEndPeriod for smooth-scroll timer
-#include <shlobj.h>   // IDragSourceHelper for image drag thumbnails
-#pragma comment(lib, "winmm.lib")
+#include <dwmapi.h>
+#include <shlobj.h> // IDragSourceHelper for image drag thumbnails
 
 #include "gui/UIModels.h"
 #include "gui/Gfx.h"
@@ -63,6 +62,7 @@
 #include "SearchAndDDECommon.h"
 #include "SignatureUICommon.h"
 #include "SignatureUI.h"
+#include "MarginGaps.h"
 #include "Selection.h"
 #include "LinkFollow.h"
 #include "SelectTextKeyboard.h"
@@ -87,6 +87,9 @@
 #include "HexView.h"
 #include "PageGridDialogCommon.h"
 #include "MeasurementToolbar.h"
+#include "ContentEditCommon.h"
+#include "ContentEdit.h"
+#include "MouseMode.h"
 #include "SumatraLog.h"
 
 // if set instead of trying to render pages we don't have, we simply do nothing
@@ -137,10 +140,212 @@ static void SetCanvasCursor(MainWindow* win, LPWSTR cursorId) {
     SetCursorCached(cursorId);
 }
 
+static void ClearLaserTrail(MainWindow* win);
+
 void ToggleLaserPointer(MainWindow* win) {
     gLaserPointer = !gLaserPointer;
+    if (!gLaserPointer) {
+        ClearLaserTrail(win);
+    }
     // change the cursor now rather than on the next mouse move
     SendMessageW(win->hwndCanvas, WM_SETCURSOR, 0, 0);
+}
+
+//--- laser trail (LaserPointerCursor.h): with the laser pointer on, a drag
+// draws a fading line instead of selecting or panning. A press that doesn't
+// move is still a click: it follows a link or turns a presentation's page.
+
+constexpr UINT kLaserTrailTickMs = 30;
+
+// set while a still press is replayed as a normal click
+static bool gLaserReplayingClick = false;
+
+static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key);
+static void OnMouseLeftButtonUp(MainWindow* win, int x, int y, WPARAM key);
+
+static int LaserTrailCoreWidth() {
+    return std::max(DpiScale(4), 2);
+}
+
+static void InvalidateLaserTrail(MainWindow* win) {
+    if (!win->laserTrail) {
+        return;
+    }
+    Rect r = LaserTrailBounds(*win->laserTrail, LaserTrailCoreWidth() * 2);
+    if (!r.IsEmpty()) {
+        RECT rc = ToRECT(r);
+        InvalidateRect(win->hwndCanvas, &rc, FALSE);
+    }
+}
+
+static void ClearLaserTrail(MainWindow* win) {
+    LaserTrail* t = win->laserTrail;
+    if (!t) {
+        return;
+    }
+    InvalidateLaserTrail(win);
+    LaserTrailClear(*t);
+    if (t->pressed) {
+        t->pressed = false;
+        ReleaseCapture();
+    }
+    KillTimer(win->hwndCanvas, kLaserTrailTimerID);
+}
+
+// true if it cleared a trail the page moved under
+static bool SyncLaserTrailView(MainWindow* win, LaserTrail* t) {
+    DisplayModel* dm = win->AsFixed();
+    if (!dm) {
+        bool had = !LaserTrailIsEmpty(*t);
+        LaserTrailClear(*t);
+        return had;
+    }
+    return LaserTrailSyncView(*t, win->CurrentTab(), dm->CurrentPageNo(), dm->GetViewPort(), dm->GetZoomVirtual(),
+                              dm->GetRotation());
+}
+
+static bool LaserTrailOnLeftDown(MainWindow* win, int x, int y) {
+    if (gLaserReplayingClick || !gLaserPointer || win->InBlankPresentation() || !win->AsFixed()) {
+        return false;
+    }
+    if (!win->laserTrail) {
+        win->laserTrail = new LaserTrail();
+    }
+    LaserTrail* t = win->laserTrail;
+    t->pressed = true;
+    t->drawing = false;
+    t->downPt = Point{x, y};
+    SetCapture(win->hwndCanvas);
+    return true;
+}
+
+static void EndLaserStroke(MainWindow* win, LaserTrail* t) {
+    LaserTrailEndStroke(*t, GetTickCount64());
+    InvalidateLaserTrail(win);
+    SetTimer(win->hwndCanvas, kLaserTrailTimerID, kLaserTrailTickMs, nullptr);
+}
+
+// another window took the mouse mid-press: we won't see the button go up
+static void LaserTrailOnCaptureChanged(MainWindow* win, HWND newCapture) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || !t->pressed || newCapture == win->hwndCanvas) {
+        return;
+    }
+    t->pressed = false;
+    if (t->drawing) {
+        EndLaserStroke(win, t);
+    }
+}
+
+static bool LaserTrailOnMouseMove(MainWindow* win, int x, int y) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || !t->pressed) {
+        return false;
+    }
+    Point pt{x, y};
+    if (!t->drawing) {
+        if (!IsDragDistance(t->downPt.x, x, t->downPt.y, y)) {
+            return true;
+        }
+        SyncLaserTrailView(win, t);
+        LaserTrailBeginStroke(*t, pt);
+    } else if (!LaserTrailAddPoint(*t, pt)) {
+        return true;
+    }
+    InvalidateLaserTrail(win);
+    return true;
+}
+
+static bool LaserTrailOnLeftUp(MainWindow* win, int x, int y, WPARAM key) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || !t->pressed) {
+        return false;
+    }
+    t->pressed = false;
+    ReleaseCapture();
+    if (t->drawing) {
+        LaserTrailAddPoint(*t, Point{x, y});
+        EndLaserStroke(win, t);
+        return true;
+    }
+    // a press that didn't move: do what the click does without the laser
+    gLaserReplayingClick = true;
+    OnMouseLeftButtonDown(win, x, y, key | MK_LBUTTON);
+    OnMouseLeftButtonUp(win, x, y, key);
+    gLaserReplayingClick = false;
+    return true;
+}
+
+static void LaserTrailOnTimer(MainWindow* win) {
+    LaserTrail* t = win->laserTrail;
+    if (!t) {
+        KillTimer(win->hwndCanvas, kLaserTrailTimerID);
+        return;
+    }
+    u64 now = GetTickCount64();
+    // repaint only while a stroke fades; a held one looks the same each tick
+    bool fading = false;
+    for (int i = 0; i < len(t->strokeCounts); i++) {
+        if (LaserTrailStrokeAlpha(*t, i, now) < 255) {
+            fading = true;
+            break;
+        }
+    }
+    if (fading) {
+        // before Expire, so the strokes that go are repainted away too
+        InvalidateLaserTrail(win);
+    }
+    if (!LaserTrailExpire(*t, now)) {
+        KillTimer(win->hwndCanvas, kLaserTrailTimerID);
+    }
+}
+
+// a glow, a red core and a white-hot center, like the laser dot
+static void PaintLaserTrail(MainWindow* win, HDC hdc) {
+    LaserTrail* t = win->laserTrail;
+    if (!t || SyncLaserTrailView(win, t) || LaserTrailIsEmpty(*t) || win->InBlankPresentation()) {
+        return;
+    }
+    Gdiplus::Graphics gs(hdc);
+    gs.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    float core = (float)LaserTrailCoreWidth();
+    struct Layer {
+        Color col;
+        float width;
+        float opacity;
+    };
+    const Layer layers[] = {
+        {kLaserTrailGlowColor, core * 3.f, 0.3f},
+        {kLaserTrailCoreColor, core, 1.f},
+        {kLaserTrailHotColor, core * 0.4f, 1.f},
+    };
+    u64 now = GetTickCount64();
+    // a temp array, not a Vec: Gdiplus::Point isn't trivially copyable
+    Gdiplus::Point* pts = AllocArrayTemp<Gdiplus::Point>(len(t->points));
+    int idx = 0;
+    for (int s = 0; s < len(t->strokeCounts); s++) {
+        int n = t->strokeCounts[s];
+        for (int i = 0; i < n; i++) {
+            Point p = t->points[idx + i];
+            pts[i] = Gdiplus::Point(p.x, p.y);
+        }
+        idx += n;
+        u8 alpha = LaserTrailStrokeAlpha(*t, s, now);
+        if (alpha == 0 || n < 2) {
+            continue;
+        }
+        for (const Layer& l : layers) {
+            u8 r, g, b;
+            UnpackColor(l.col, r, g, b);
+            Gdiplus::Pen pen(Gdiplus::Color((BYTE)((float)alpha * l.opacity), r, g, b), l.width);
+            pen.SetStartCap(Gdiplus::LineCapRound);
+            pen.SetEndCap(Gdiplus::LineCapRound);
+            // one polyline per stroke: a translucent glow drawn segment by
+            // segment would darken at every vertex
+            pen.SetLineJoin(Gdiplus::LineJoinRound);
+            gs.DrawLines(&pen, pts, n);
+        }
+    }
 }
 
 static void StartTextDragDrop(MainWindow* win) {
@@ -234,18 +439,6 @@ static void StartImageDragDrop(MainWindow* win) {
     FinishDragDrop(dataObj);
 }
 
-// Smooth wheel scrolling: frame-rate–independent exponential chase of the
-// target offset (common browser-style "lerp toward destination").
-//
-// Why not duration + ease-out restarted each tick? Restarting ease-out on every
-// WM_MOUSEWHEEL re-peaks velocity each notch → visible stutter/pumping while
-// spinning the wheel. Updating only the target keeps velocity continuous.
-//
-// Rate k (1/s): after ~200 ms we close ~95% of remaining (1-e^(-k*0.2)≈0.95).
-static const double kSmoothScrollRate = 15.0;
-// Snap when this close (pixels) so we do not crawl forever.
-static const double kSmoothScrollSnapPx = 0.5;
-
 // these can be global, as the mouse wheel can't affect more than one window at once
 static int gDeltaPerLine = 0;
 // set when WM_MOUSEWHEEL has been passed on (to prevent recursion)
@@ -302,50 +495,112 @@ bool CanvasClientToScreen(MainWindow* win, Rect r, Rect& out) {
     return true;
 }
 
-static void StopSmoothScroll(MainWindow* win) {
-    if (!win) {
-        return;
-    }
-    KillTimer(win->hwndCanvas, kSmoothScrollTimerID);
-    win->scrollAnimActive = false;
-    if (win->scrollAnimHiResTimer) {
-        timeEndPeriod(1);
-        win->scrollAnimHiResTimer = false;
+// --- smooth scroll frames ---
+
+// WM_TIMER comes every 15.6 ms at best, whatever was asked for, and out of step
+// with the screen: some frames show two steps, others none (#6719). So a thread
+// waits for the screen's frames and asks the canvas for one step in each.
+
+// the canvas that scrolls, null to pause
+static void* volatile gScrollFrameHwnd = nullptr;
+// posted kWmSmoothScrollFrame that wasn't handled yet
+static AtomicBool gScrollFramePending = 0;
+static HANDLE gScrollFrameWake = nullptr;
+
+static void SmoothScrollFrameThread() {
+    for (;;) {
+        WaitForSingleObject(gScrollFrameWake, INFINITE);
+        while (gScrollFrameHwnd) {
+            auto t = TimeGet();
+            HRESULT hr = DwmFlush();
+            if (FAILED(hr) || TimeSinceInMs(t) < 1) {
+                // no composition, or it doesn't wait (the display is off)
+                Sleep(10);
+            }
+            HWND hwnd = (HWND)gScrollFrameHwnd;
+            if (hwnd && !AtomicBoolSwap(&gScrollFramePending, true)) {
+                PostMessageW(hwnd, kWmSmoothScrollFrame, 0, 0);
+            }
+        }
     }
 }
 
-// Set/update destination for smooth vertical scroll. Does not restart motion
-// from scratch — mid-flight target changes keep continuous velocity.
-static void StartOrUpdateSmoothScrollY(MainWindow* win, int targetY) {
-    DisplayModel* dm = win->AsFixed();
-    if (!dm) {
+// the frames go on while the wheel animation or middle-click auto-scroll runs
+static void StopScrollFramesIfIdle(MainWindow* win) {
+    if (win->scrollAnimActive || win->mouseAction == MouseAction::Scrolling) {
         return;
     }
-    int current = dm->yOffset();
-    if (current == targetY && !win->scrollAnimActive) {
-        return;
-    }
-    if (current == targetY && win->scrollAnimActive && fabs(win->scrollAnimY - (double)targetY) < kSmoothScrollSnapPx) {
-        StopSmoothScroll(win);
-        return;
-    }
+    KillTimer(win->hwndCanvas, kSmoothScrollTimerID);
+    InterlockedCompareExchangePointer(&gScrollFrameHwnd, nullptr, win->hwndCanvas);
+}
 
-    win->scrollTargetY = targetY;
-    win->scrollAnimDm = dm;
-    win->scrollAnimViewChanges = dm->viewChanges;
-    if (!win->scrollAnimActive) {
-        win->scrollAnimY = (double)current;
-        win->scrollAnimLastTime = TimeGet();
-        win->scrollAnimActive = true;
-        // 1 ms timer resolution while animating so WM_TIMER is less jumpy
-        // (default ~15.6 ms is a common source of stutter).
-        if (!win->scrollAnimHiResTimer) {
-            timeBeginPeriod(1);
-            win->scrollAnimHiResTimer = true;
-        }
-        SetTimer(win->hwndCanvas, kSmoothScrollTimerID, 1, nullptr);
+void StopSmoothScroll(MainWindow* win) {
+    if (!win) {
+        return;
     }
-    // If already active: only target changes; scrollAnimY keeps going.
+    win->scrollAnimActive = false;
+    StopScrollFramesIfIdle(win);
+}
+
+// the timer is for when the frames don't come: another window took them over
+constexpr uint kSmoothScrollTimerMs = 50;
+
+void CanvasStartSmoothScrollFrames(MainWindow* win) {
+    win->scrollAnimLastTime = TimeGet();
+    SetTimer(win->hwndCanvas, kSmoothScrollTimerID, kSmoothScrollTimerMs, nullptr);
+    if (!gScrollFrameWake) {
+        gScrollFrameWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!gScrollFrameWake) {
+            return;
+        }
+        RunAsync(MkFunc0Void(SmoothScrollFrameThread), StrL("SmoothScrollFrames"));
+    }
+    // one posted to a window that is gone is never handled
+    AtomicBoolSet(&gScrollFramePending, false);
+    InterlockedExchangePointer(&gScrollFrameHwnd, win->hwndCanvas);
+    SetEvent(gScrollFrameWake);
+}
+
+// xScrollSpeed / yScrollSpeed are pixels per this many ms. It is the speed
+// middle-click auto-scroll always had: a 20 ms, later 10 ms, WM_TIMER that
+// really fired every 15.6 ms, so a step came every ~31 ms or the speed was
+// scaled for 10 ms ticks that took 15.6.
+constexpr double kAutoScrollSpeedUnitMs = 31.25;
+
+// middle-click auto-scroll, in step with the screen like the wheel (#6719)
+static void AutoScrollStep(MainWindow* win, double dtMs) {
+    // a frame that came late doesn't jump the page
+    float scale = (float)(std::min(dtMs, 100.0) / kAutoScrollSpeedUnitMs);
+    win->xScrollAccum += win->xScrollSpeed * scale;
+    win->yScrollAccum += win->yScrollSpeed * scale;
+    int dx = (int)win->xScrollAccum;
+    int dy = (int)win->yScrollAccum;
+    win->xScrollAccum -= (float)dx;
+    win->yScrollAccum -= (float)dy;
+    if (dx != 0 || dy != 0) {
+        win->MoveDocBy(dx, dy);
+    }
+}
+
+static void OnSmoothScrollFrame(MainWindow* win) {
+    bool autoScroll = win->mouseAction == MouseAction::Scrolling;
+    if (win->scrollAnimActive || autoScroll) {
+        double dtMs = TimeSinceInMs(win->scrollAnimLastTime);
+        win->scrollAnimLastTime = TimeGet();
+        if (autoScroll) {
+            AutoScrollStep(win, dtMs);
+        }
+        if (win->scrollAnimActive && SmoothScrollStep(win, dtMs)) {
+            // not on every step: it competes with painting
+            ReadAloudOnUserViewChanged(win);
+        }
+        // WM_PAINT waits for all other messages, which can be a frame or more
+        UpdateWindow(win->hwndCanvas);
+    } else {
+        StopScrollFramesIfIdle(win);
+    }
+    // last, so that input gets its turn when painting takes longer than a frame
+    AtomicBoolSet(&gScrollFramePending, false);
 }
 
 void UpdateDeltaPerLine() {
@@ -692,7 +947,7 @@ static void StartMouseDrag(MainWindow* win, int x, int y, bool right = false) {
     win->mouseAction = MouseAction::Dragging;
     win->dragRightClick = right;
     win->dragPrevPos = Point(x, y);
-    if (GetCursor() && !SetLaserPointerCursor(win)) {
+    if (GetCursor() && !SetLaserPointerCursor(win) && ShowDragHand(win)) {
         SetCursor(gCursorDrag);
     }
 }
@@ -931,15 +1186,6 @@ constexpr DWORD kTouchLongPressMs = 500;
 // echoes of that touch rather than someone reaching for the mouse.
 constexpr DWORD kTouchMouseTakeoverMs = 1000;
 
-// Mouse messages Windows synthesizes from a finger or a pen carry this
-// signature in the extra info; a real mouse doesn't.
-static bool IsMouseMessageFromTouch() {
-    constexpr ULONG_PTR kSignatureMask = 0xFFFFFF00;
-    constexpr ULONG_PTR kPenOrTouchSignature = 0xFF515700;
-    auto extra = (ULONG_PTR)GetMessageExtraInfo();
-    return (extra & kSignatureMask) == kPenOrTouchSignature;
-}
-
 static Str TouchSelHandleName(TouchSelHandle h) {
     switch (h) {
         case TouchSelHandle::Start:
@@ -1039,6 +1285,9 @@ static void UpdateDraggedLineOrVertex(MainWindow* win, DisplayModel* dm, int x, 
 }
 
 static void OnMouseMove(MainWindow* win, int x, int y, WPARAM key) {
+    if (LaserTrailOnMouseMove(win, x, y)) {
+        return;
+    }
     if (!(key & (MK_RBUTTON | MK_MBUTTON)) && MeasurementOnMove(win, Point{x, y})) {
         return;
     }
@@ -1056,6 +1305,9 @@ static void OnMouseMove(MainWindow* win, int x, int y, WPARAM key) {
         return;
     }
 
+    if (ContentEditOnMouseMove(win, x, y, (key & MK_SHIFT) != 0, (key & MK_LBUTTON) != 0)) {
+        return;
+    }
     if (AnnotationPlacementOnMouseMove(win, Point{x, y}, key)) {
         return;
     }
@@ -1194,6 +1446,9 @@ static void OnMouseMove(MainWindow* win, int x, int y, WPARAM key) {
             }
             RemoveNotificationsForGroup(win, kNotifAnnotation);
             win->annotationUnderCursor = annot;
+            if (IsCommentHoverTarget(win, annot)) {
+                CommentHoverArmTimer(win);
+            }
             if (editPdf) {
                 UpdateAnnotationHoverOverlay(win);
             } else {
@@ -1424,12 +1679,22 @@ static void OpenOrSelectEditAnnotation(WindowTab* tab, Annotation* annot, Point 
     HideAnnotationHoverOverlay(tab->win);
 }
 
+// MouseMode zoom: the press draws a rectangle, the release zooms (or with
+// Ctrl a click zooms out and a drag leaves a rectangle selection)
+static void StartMarqueeZoom(MainWindow* win, int x, int y, WPARAM key, bool isCtrl) {
+    win->marqueeZoomPending = true;
+    win->marqueeZoomCtrl = isCtrl;
+    OnSelectionStart(win, x, y, key, true);
+}
+
 static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key) {
     if (MeasurementOnClick(win, Point{x, y}, (key & MK_CONTROL) != 0)) {
         return;
     }
     // lf("Left button clicked on %d %d", x, y);
     gPressOnlyDeselected = false;
+    win->marqueeZoomPending = false;
+    win->marqueeZoomCtrl = false;
     if (IsRightDragging(win)) {
         return;
     }
@@ -1439,11 +1704,20 @@ static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key) {
     if (ReadingBarOnLeftDown(win, x, y)) {
         return;
     }
+    if (MarginGapsOnLeftDown(win, x, y)) {
+        return;
+    }
     if (SigMarksOnLeftDown(win, x, y)) {
         return;
     }
 
+    if (ContentEditOnMouseDown(win, x, y)) {
+        return;
+    }
     if (AnnotationPlacementOnLeftDown(win, Point{x, y}, key)) {
+        return;
+    }
+    if (LaserTrailOnLeftDown(win, x, y)) {
         return;
     }
 
@@ -1650,11 +1924,15 @@ static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key) {
     bool isCtrl = IsCtrlPressed();
     bool canCopy = HasPermission(Perm::CopySelection);
     bool isOverText = win->AsFixed()->IsOverText(pt);
+    // hand and marquee zoom don't select with a plain press, so they don't
+    // drag text or images out either
+    MouseMode mouseMode = GetMouseMode();
+    bool selectsText = mouseMode == MouseMode::Default || mouseMode == MouseMode::Select;
 
     // triple-click selects the whole line (issue #694). Must come before the
     // "already selected text" check below, because the 3rd click lands inside
     // the word that the 2nd click (double-click) just selected.
-    if (canCopy && !isShift && !isCtrl && isOverText && IsTripleClick(x, y)) {
+    if (selectsText && canCopy && !isShift && !isCtrl && isOverText && IsTripleClick(x, y)) {
         int pageNo = dm->GetPageNoByPoint(pt);
         if (win->ctrl->ValidPageNo(pageNo)) {
             PointF ptf = dm->CvtFromScreen(pt, pageNo);
@@ -1689,7 +1967,8 @@ static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key) {
     }
 
     // if clicking on already selected text, prepare for drag-out instead of new selection
-    if (canCopy && !isShift && !isCtrl && isOverText && win->showSelection && IsPointInSelection(win, pt)) {
+    if (selectsText && canCopy && !isShift && !isCtrl && isOverText && win->showSelection &&
+        IsPointInSelection(win, pt)) {
         win->textDragPending = true;
         win->linkOnLastButtonDown = nullptr;
         SetCapture(win->hwndCanvas);
@@ -1698,7 +1977,7 @@ static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key) {
 
     // if clicking on an image, prepare for image drag-out. skip full-page
     // images (e.g. scanned pages), where click-and-drag should pan instead.
-    if (canCopy && !isShift && !isCtrl && !isOverText) {
+    if (selectsText && canCopy && !isShift && !isCtrl && !isOverText) {
         int elPageNo = -1;
         IPageElement* pageEl = dm->GetElementAtPos(pt, &elPageNo);
         if (pageEl && pageEl->Is(kindPageElementImage) && !IsFullPageImage(dm, pageEl, elPageNo)) {
@@ -1715,10 +1994,17 @@ static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key) {
     // A finger doesn't rubber-band: dragging pans the page and a long press
     // selects, so letting touch start a selection here only flashes a
     // rectangle before the gesture takes over (issue #538).
-    // DisableLeftDragPan: where there's no text, a drag selects instead of panning (#6444)
-    bool panOffText = !gSettings->disableLeftDragPan;
-    bool startDrag = resizeHandle != ResizeHandle::None || isMoveableAnnot || !canCopy || win->lastInputWasTouch ||
-                     (isShift || (!isOverText && panOffText)) && !isCtrl;
+    bool isTouch = win->lastInputWasTouch;
+    if (mouseMode == MouseMode::Zoom && !isShift && !isTouch && !isMoveableAnnot) {
+        StartMarqueeZoom(win, x, y, key, isCtrl);
+        return;
+    }
+    // select: where there's no text, a drag selects instead of panning (#6444).
+    // hand: a drag pans over text too
+    bool panOffText = mouseMode != MouseMode::Select;
+    bool panAll = mouseMode == MouseMode::Hand;
+    bool startDrag = resizeHandle != ResizeHandle::None || isMoveableAnnot || !canCopy || isTouch ||
+                     (isShift || panAll || (!isOverText && panOffText)) && !isCtrl;
     if (startDrag) {
         StartMouseDrag(win, x, y);
     } else {
@@ -1727,6 +2013,9 @@ static void OnMouseLeftButtonDown(MainWindow* win, int x, int y, WPARAM key) {
 }
 
 static void OnMouseLeftButtonUp(MainWindow* win, int x, int y, WPARAM key) {
+    if (LaserTrailOnLeftUp(win, x, y, key)) {
+        return;
+    }
     if (win->measurementToolbar) {
         return;
     }
@@ -1744,6 +2033,9 @@ static void OnMouseLeftButtonUp(MainWindow* win, int x, int y, WPARAM key) {
         return;
     }
 
+    if (ContentEditOnMouseUp(win, x, y, (key & MK_SHIFT) != 0)) {
+        return;
+    }
     if (AnnotationPlacementOnLeftUp(win, Point{x, y}, key)) {
         return;
     }
@@ -1802,13 +2094,21 @@ static void OnMouseLeftButtonUp(MainWindow* win, int x, int y, WPARAM key) {
                 UpdateDraggedLineOrVertex(win, dm, x, y, key);
             }
             StopAnnotationResize(win, !didDragMouse);
-            // Trigger cursor update after resize
-            SendMessageW(win->hwndCanvas, WM_SETCURSOR, 0, 0);
         } else {
             StopMouseDrag(win, x, y, !didDragMouse);
         }
     } else {
         OnSelectionStop(win, x, y, !didDragMouse);
+        // a marquee zoom rectangle only says where to zoom. With Ctrl it stays
+        // a rectangle selection
+        if (win->marqueeZoomPending && didDragMouse && !win->marqueeZoomCtrl) {
+            win->marqueeZoomPending = false;
+            win->mouseAction = MouseAction::None;
+            Rect rc = win->selectionRect;
+            DeleteOldSelectionInfo(win, true);
+            ZoomToScreenRect(win, rc);
+            return;
+        }
         if (MouseAction::Selecting == ma && win->showSelection) {
             win->selectionMeasure = dm->CvtFromScreen(win->selectionRect).Size();
         }
@@ -1821,6 +2121,9 @@ static void OnMouseLeftButtonUp(MainWindow* win, int x, int y, WPARAM key) {
 
     win->mouseAction = MouseAction::None;
 
+    if (ma == MouseAction::Dragging) {
+        SendMessageW(win->hwndCanvas, WM_SETCURSOR, 0, 0);
+    }
     Point pt(x, y);
     int pageNo = dm->GetPageNoByPoint(pt);
     PointF ptPage = dm->CvtFromScreen(pt, pageNo);
@@ -1842,6 +2145,7 @@ static void OnMouseLeftButtonUp(MainWindow* win, int x, int y, WPARAM key) {
         win->ChangePresentationMode(WindowMode::Presentation);
         return;
     }
+    DdeNotifyPageClicked(win, pageNo, ptPage);
 
     // Hit-test the click, not annotationUnderCursor: that is last-move hover
     // and is stale when WM_MOUSEMOVE did not run (or returned early because
@@ -1925,6 +2229,13 @@ static void OnMouseLeftButtonUp(MainWindow* win, int x, int y, WPARAM key) {
         return;
     }
 
+    // marquee zoom: a click that isn't on a link zooms a step in, or out with Ctrl
+    if (win->marqueeZoomPending) {
+        win->marqueeZoomPending = false;
+        ZoomStepAtPoint(win, pt, win->marqueeZoomCtrl);
+        return;
+    }
+
     if (win->showSelection) {
         // A click that wasn't a drag, on empty space (clicking text starts a new
         // selection instead): drop the selection, like every other text UI does.
@@ -1988,6 +2299,9 @@ static void OnMouseLeftButtonDblClk(MainWindow* win, int x, int y, WPARAM key) {
         return;
     }
     // lf("Left button clicked on %d %d", x, y);
+    if (ContentEditOnDoubleClick(win, x, y)) {
+        return;
+    }
     if (AnnotationPlacementOnLeftDblClk(win, Point{x, y})) {
         return;
     }
@@ -2038,12 +2352,24 @@ static void OnMouseLeftButtonDblClk(MainWindow* win, int x, int y, WPARAM key) {
         }
     }
 
+    // hand and marquee zoom don't select words: the second click is a press
+    // like the first
+    MouseMode mouseMode = GetMouseMode();
+    if (mouseMode == MouseMode::Hand || mouseMode == MouseMode::Zoom) {
+        OnMouseLeftButtonDown(win, x, y, key);
+        return;
+    }
+
     int elementPageNo = -1;
     IPageElement* pageEl = dm->GetElementAtPos(mousePos, &elementPageNo);
     if (isOverText) {
         int pageNo = dm->GetPageNoByPoint(mousePos);
         if (win->ctrl->ValidPageNo(pageNo)) {
             PointF pt = dm->CvtFromScreen(mousePos, pageNo);
+            // Ctrl+double-click adds the word to what was selected
+            if (MouseHasCtrl(key)) {
+                RestoreSelectionToAddTo(win);
+            }
             dm->textSelection->SelectWordAt(pageNo, pt.x, pt.y);
             UpdateTextSelection(win, false);
             // remember this double-click so a quick 3rd click nearby is detected
@@ -2093,7 +2419,7 @@ static void StopAutoScroll(MainWindow* win) {
     win->yScrollSpeed = 0;
     win->xScrollAccum = 0;
     win->yScrollAccum = 0;
-    KillTimer(win->hwndCanvas, kAutoScrollTimerID);
+    StopScrollFramesIfIdle(win);
     SetCanvasCursor(win, IDC_ARROW);
 }
 
@@ -2119,8 +2445,10 @@ static void OnMouseMiddleButtonDown(MainWindow* win, int x, int y, WPARAM /*key*
 static void ToggleAutoScroll(MainWindow* win, int x, int y) {
     win->xScrollAccum = 0;
     win->yScrollAccum = 0;
-    SetTimer(win->hwndCanvas, kAutoScrollTimerID, USER_TIMER_MINIMUM, nullptr);
     OnMouseMiddleButtonDown(win, x, y, 0);
+    if (win->mouseAction == MouseAction::Scrolling) {
+        CanvasStartSmoothScrollFrames(win);
+    }
 }
 
 // CmdStartAutoScroll entry point: start/stop auto-scroll anchored at the current
@@ -2195,6 +2523,7 @@ static void OnMouseRightButtonUp(MainWindow* win, int x, int y, WPARAM key) {
     StopMouseDrag(win, x, y, !didDragMouse);
 
     win->mouseAction = MouseAction::None;
+    SendMessageW(win->hwndCanvas, WM_SETCURSOR, 0, 0);
 
     if (didDragMouse) {
         /* pass */;
@@ -2656,6 +2985,21 @@ static void GetGradientColor(Color a, Color b, float perc, TRIVERTEX* tv) {
 // Draw a border around selected annotation
 static bool gDrawOldStyleAnnotationRect = false;
 
+// a box per rect, or for several (a highlight's lines) the outline of their
+// union (AnnotMarkOutline)
+static void DrawMarkRects(Gdiplus::Graphics& gs, Gdiplus::Pen& pen, const Vec<Rect>& rects) {
+    Vec<Rect> segs;
+    if (!AnnotMarkOutline(rects, segs)) {
+        for (Rect r : rects) {
+            gs.DrawRectangle(&pen, r.x, r.y, r.dx, r.dy);
+        }
+        return;
+    }
+    for (Rect sg : segs) {
+        gs.DrawLine(&pen, sg.x, sg.y, sg.x + sg.dx, sg.y + sg.dy);
+    }
+}
+
 static void PaintHoveredAnnotationMark(MainWindow* win, HDC hdc, DisplayModel* dm) {
     WindowTab* tab = win ? win->CurrentTab() : nullptr;
     Annotation* annot = win ? win->annotationUnderCursor : nullptr;
@@ -2666,13 +3010,14 @@ static void PaintHoveredAnnotationMark(MainWindow* win, HDC hdc, DisplayModel* d
     if (!dm->PageVisible(pageNo)) {
         return;
     }
-    Rect rect = dm->CvtToScreen(pageNo, GetRect(annot));
-    rect.Inflate(DisplayModel::kAnnotMarkPadding, DisplayModel::kAnnotMarkPadding);
+    // text markup: its lines, else its rect
+    Vec<Rect> rects;
+    AnnotMarkRects(dm, annot, rects);
     Gdiplus::Graphics gs(hdc);
     Gdiplus::Color blue(200, 0, 80, 200);
     Gdiplus::Pen pen(blue, 2);
     pen.SetDashStyle(Gdiplus::DashStyleDot);
-    gs.DrawRectangle(&pen, rect.x, rect.y, rect.dx, rect.dy);
+    DrawMarkRects(gs, pen, rects);
 }
 
 NO_INLINE static void PaintCurrentEditAnnotationMark(WindowTab* tab, HDC hdc, DisplayModel* dm) {
@@ -2765,6 +3110,16 @@ NO_INLINE static void PaintCurrentEditAnnotationMark(WindowTab* tab, HDC hdc, Di
         return;
     }
 
+    // a highlight (underline, ...) has no handles; its marker hugs its lines
+    if (AnnotationIsTextMarkup(annot->type) && !draggingOutline && !gDrawOldStyleAnnotationRect) {
+        Vec<Rect> lines;
+        AnnotMarkRects(dm, annot, lines);
+        Gdiplus::Pen pen(Gdiplus::Color(255, 0, 80, 200), 2);
+        pen.SetDashStyle(Gdiplus::DashStyleDot);
+        DrawMarkRects(gs, pen, lines);
+        return;
+    }
+
     if (gDrawOldStyleAnnotationRect) {
         Gdiplus::Color col = GdiRgbFromColor(0xff3333); // blue
         Gdiplus::Color colHatch2((Gdiplus::ARGB)Gdiplus::Color::Yellow);
@@ -2848,6 +3203,23 @@ static int PaintPageBitmap(HDC hdc, Rect bounds, DisplayModel* dm, int pageNo, P
     DeleteObject(bmp);
     DeleteDC(memDC);
     return res;
+}
+
+// the chevron badges in the gaps between trimmed pages (MarginGaps.cpp)
+static void PaintMarginGaps(MainWindow* win, Gfx* gfx) {
+    Vec<MarginGap> gaps;
+    CollectMarginGaps(win, gaps);
+    if (len(gaps) == 0) {
+        return;
+    }
+    DisplayModel* dm = win->AsFixed();
+    for (const MarginGap& g : gaps) {
+        MarginGapStyle st;
+        MarginGapGetStyle(g.badge, MarginGapOpen(dm, g), &st);
+        gfx->FillRoundedRect(g.badge, st.radius, st.fill, st.border);
+        gfx->DrawLineAA(st.pts[0], st.pts[1], st.chevron, st.thickness);
+        gfx->DrawLineAA(st.pts[1], st.pts[2], st.chevron, st.thickness);
+    }
 }
 
 static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
@@ -3025,6 +3397,12 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
         int renderDelay = PaintPageBitmap(hdc, bounds, dm, pageNo, pi, &renderOutOfDateCue);
         if (renderDelay == 0) {
             shouldPaint = true;
+            static bool loggedFirstPage = false;
+            if (!loggedFirstPage && !renderOutOfDateCue && !bounds.IsEmpty() && HwndIsVisible(win->hwndCanvas) &&
+                !IsIconic(win->hwndFrame)) {
+                loggedFirstPage = true;
+                LogFirstPageBitmap();
+            }
             if (curTab) {
                 curTab->everPaintedPage = true;
             }
@@ -3081,6 +3459,7 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
 
     WindowTab* tab = win->CurrentTab();
     PaintAnnotationPlacement(win, hdc, dm);
+    PaintContentEditOverlay(win, hdc);
     PaintHoveredAnnotationMark(win, hdc, dm);
     RepositionAnnotationHoverOverlay(win);
     RepositionAnnotationTextPopup(win);
@@ -3097,11 +3476,16 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
 
     // draw highlight rectangle around element under cursor during context menu
     if (win->contextMenuHighlightPageNo > 0 && dm->PageVisible(win->contextMenuHighlightPageNo)) {
-        Rect rc = dm->CvtToScreen(win->contextMenuHighlightPageNo, win->contextMenuHighlightRect);
+        Vec<Rect> rects;
+        // a highlight's comment: its lines, padded like its hover marker
+        AnnotMarkRects(dm, win->contextMenuHighlightAnnot, rects);
+        if (len(rects) == 0) {
+            VecAppend(rects, dm->CvtToScreen(win->contextMenuHighlightPageNo, win->contextMenuHighlightRect));
+        }
         Gdiplus::Graphics gs(hdc);
         Gdiplus::Color col(128, 0, 100, 255);
         Gdiplus::Pen pen(col, 2);
-        gs.DrawRectangle(&pen, rc.x, rc.y, rc.dx, rc.dy);
+        DrawMarkRects(gs, pen, rects);
     }
 
     // find-match highlighting and text selection are independent: paint both.
@@ -3120,6 +3504,7 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
     PaintReadAloudHighlight(win, &gfx);
     ReadingBarPaint(win, &gfx);
     PaintSignatureMarks(win, &gfx);
+    PaintMarginGaps(win, &gfx);
     PaintMeasurement(win, &gfx);
 
     if (win->fwdSearchMark.show) {
@@ -3152,6 +3537,8 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
         gfx.DrawText(msg, label, flags, font, ThemeWindowTextColor());
         shouldPaint = true;
     }
+    // on top of everything: the presenter is pointing at it
+    PaintLaserTrail(win, hdc);
     // Empty viewport (narrow page on a canvas sized by a wider one): the last
     // frame is stale after a reload or jump. Flush the background. Issue #6136.
     if (!anyPageVisible) {
@@ -3233,12 +3620,29 @@ static void OnPaintDocument(MainWindow* win) {
     win->ShowFrameRateDur(TimeSinceInMs(t));
 }
 
-static void SetTextOrArrorCursor(DisplayModel* dm, Point pt) {
-    if (dm->IsOverText(pt)) {
-        SetCursorCached(IDC_IBEAM);
-    } else {
-        SetCursorCached(IDC_ARROW);
+// the cursor over the page where nothing (link, annotation, form field)
+// wants its own. MouseMode says what a drag does, and so what it shows.
+static void SetPageCursor(DisplayModel* dm, Point pt, int pageNo) {
+    switch (GetPageCursor(dm, pt, pageNo)) {
+        case PageCursor::OpenHand:
+            if (HCURSOR cur = GetOpenHandCursor()) {
+                SetCursor(cur);
+                return;
+            }
+            break;
+        case PageCursor::Zoom:
+            if (HCURSOR cur = GetMagnifierCursor()) {
+                SetCursor(cur);
+                return;
+            }
+            break;
+        case PageCursor::Text:
+            SetCursorCached(IDC_IBEAM);
+            return;
+        case PageCursor::Arrow:
+            break;
     }
+    SetCursorCached(IDC_ARROW);
 }
 
 // TODO: this gets called way too often
@@ -3299,14 +3703,15 @@ static LRESULT OnSetCursorMouseNone(MainWindow* win, HWND hwnd) {
         if (annotEditHover) {
             SetCursorCached(IDC_HAND);
         } else {
-            SetTextOrArrorCursor(dm, pt);
+            SetPageCursor(dm, pt, pageNo);
         }
         win->DeleteToolTip();
         return TRUE;
     }
     // The Edit PDF hover card and the text popup have the annotation's contents.
     // Do not put the old one-line comment tooltip on top of them.
-    bool annotCardShown = win->pdfAnnotationsToolbarEnabled || IsAnnotationTextPopupShownFor(win, annot);
+    bool annotCardShown = win->pdfAnnotationsToolbarEnabled || IsAnnotationTextPopupShownFor(win, annot) ||
+                          IsCommentHoverTarget(win, annot);
     if (annotCardShown && annot && pageEl->Is(kindPageElementComment)) {
         win->DeleteToolTip();
         SetCursorCached(IDC_HAND);
@@ -3328,7 +3733,7 @@ static LRESULT OnSetCursorMouseNone(MainWindow* win, HWND hwnd) {
     if (annotEditHover || pageEl->Is(kindPageElementDest)) {
         SetCursorCached(IDC_HAND);
     } else {
-        SetTextOrArrorCursor(dm, pt);
+        SetPageCursor(dm, pt, pageNo);
     }
     return TRUE;
 }
@@ -3339,6 +3744,10 @@ static LRESULT OnSetCursor(MainWindow* win, HWND hwnd) {
         return TRUE;
     }
     ReportIf(win->hwndCanvas != hwnd);
+    if (MarginGapAtPoint(win, HwndGetCursorPos(hwnd))) {
+        SetCursorCached(IDC_HAND);
+        return TRUE;
+    }
     if (SigMarksOnSetCursor(win)) {
         return TRUE;
     }
@@ -3360,6 +3769,13 @@ static LRESULT OnSetCursor(MainWindow* win, HWND hwnd) {
         win->DeleteToolTip();
     }
 
+    if (win->mouseAction == MouseAction::None && IsContentEditOn(win)) {
+        Point ptCursor = HwndGetCursorPos(hwnd);
+        if (ContentEditSetCursor(win, ptCursor.x, ptCursor.y)) {
+            win->DeleteToolTip();
+            return TRUE;
+        }
+    }
     if (AnnotationPlacementOnSetCursor(win)) {
         win->DeleteToolTip();
         return TRUE;
@@ -3382,8 +3798,10 @@ static LRESULT OnSetCursor(MainWindow* win, HWND hwnd) {
         case MouseAction::Dragging:
             if (win->annotationBeingResized) {
                 SetCursorCached(GetCursorForResizeHandle((ResizeHandle)win->resizeHandle));
-            } else {
+            } else if (ShowDragHand(win)) {
                 SetCursor(gCursorDrag);
+            } else {
+                SetCursorCached(IDC_ARROW);
             }
             return TRUE;
         case MouseAction::Scrolling:
@@ -3418,78 +3836,6 @@ static LRESULT OnSetCursor(MainWindow* win, HWND hwnd) {
 static float ScaleZoomBy(MainWindow* win, float factor) {
     auto zoomVirt = win->ctrl->GetZoomVirtual(true);
     return factor * zoomVirt;
-}
-
-static bool gWheelZoomRelative = true;
-
-// we guess this is part of continous zoom action if WM_MOUSEWHEEL
-static bool IsFirstWheelMsg(LARGE_INTEGER& lastTime) {
-    auto currTime = TimeGet();
-    auto elapsedMs = TimeSinceInMs(lastTime);
-    // 150 ms is a heuristic based on looking at logs
-    if (elapsedMs < 150.0) {
-        // logf("IsFirstWheelMsg: no, elapsed: %.f\n", (float)elapsedMs);
-        lastTime = currTime;
-        return false;
-    }
-    // logf("IsFirstWheelMsg: yes, elapsed: %.f\n", (float)elapsedMs);
-    lastTime = currTime;
-    return true;
-}
-
-// this does zooming via mouse wheel (with ctrl or right mouse buttone)
-static void ZoomByMouseWheel(MainWindow* win, WPARAM wp) {
-    // don't show the context menu when zooming with the right mouse-button down
-    win->dragStartPending = false;
-    // Stop smooth scroll when zooming — y offsets are no longer meaningful.
-    StopSmoothScroll(win);
-
-    short delta = GET_WHEEL_DELTA_WPARAM(wp);
-    Point pt = HwndGetCursorPos(win->hwndCanvas);
-    float newZoom;
-    float factor = 0;
-    // when ZoomIncrement is zero/negative, zoom must step through ZoomLevels (issue #5662)
-    bool discreteWheelZoom = !gWheelZoomRelative || gSettings->zoomIncrement <= 0;
-    if (discreteWheelZoom) {
-        newZoom = win->ctrl->GetNextZoomStep(delta < 0 ? kZoomMin : kZoomMax);
-        bool smartZoom = false; // Note: if true will prioritze selection
-        SmartZoom(win, newZoom, &pt, smartZoom);
-        return;
-    }
-
-    static LARGE_INTEGER lastWheelMsgTime{};
-    static int accumDelta = 0;
-    static float initialZoomVritual = 0;
-
-    if (IsFirstWheelMsg(lastWheelMsgTime)) {
-        initialZoomVritual = win->ctrl->GetZoomVirtual(true);
-        accumDelta = 0;
-    }
-
-    // special case the value coming from pinch gensture on thinkpad touchpad
-    // WHEEL_DELTA is 120, which is too fast, so we slow down zooming
-    // 10 is heuristic
-    if (delta == WHEEL_DELTA) {
-        delta = 10;
-    } else if (delta == -WHEEL_DELTA) {
-        delta = -10;
-    }
-
-    accumDelta += delta;
-    // calc zooming factor as centered around 1.f (1 is no change, > 1 is zoom in, < 1 is zoom out)
-    // from delta values that are centered around 0
-    bool negative = accumDelta < 0;
-
-    factor = (float)std::abs(accumDelta) / 100.F;
-    factor = 1.F + factor;
-    if (negative) {
-        factor = 1.F / factor;
-    }
-    newZoom = initialZoomVritual * factor;
-    bool smartZoom = false; // Note: if true will prioritze selection
-    SmartZoom(win, newZoom, &pt, smartZoom);
-
-    // logf("delta: %d, accumDelta: %d, factor: %f, newZoom: %f\n", delta, accumDelta, factor, newZoom);
 }
 
 // Where the view is headed vertically. A smooth wheel scroll moves the view on
@@ -3668,7 +4014,7 @@ static LRESULT CanvasOnMouseWheel(MainWindow* win, UINT msg, WPARAM wp, LPARAM l
     bool isRightButton = (LOWORD(wp) & MK_RBUTTON) || IsRightButtonPressed();
     bool isZooming = isCtrl || isRightButton;
     if (isZooming) {
-        ZoomByMouseWheel(win, wp);
+        ZoomByMouseWheel(win, GET_WHEEL_DELTA_WPARAM(wp), HwndGetCursorPos(win->hwndCanvas));
         return 0;
     }
     wp = MaybeInvertWheel(wp);
@@ -4349,11 +4695,13 @@ static bool OnPointerMessage(MainWindow* win, HWND hwnd, UINT msg, WPARAM wp, LP
     SumatraPointerPenInfo penInfo{};
     bool eraser = DynGetPointerPenInfo && DynGetPointerPenInfo(pointerId, &penInfo) &&
                   (penInfo.penFlags & (kSumatraPenFlagInverted | kSumatraPenFlagEraser)) != 0;
-    if (eraser && IsPlacingInkAnnotation(win)) {
+    if (eraser && (IsPlacingInkAnnotation(win) || IsPlacingEraser(win))) {
         WORD flags = HIWORD(wp);
         bool inContact = (flags & kSumatraPointerMessageFlagInContact) != 0;
         if (msg == WM_POINTERDOWN || (msg == WM_POINTERUPDATE && inContact)) {
-            AnnotationPlacementEraseAt(win, pt);
+            AnnotationPlacementEraseDown(win, pt);
+        } else {
+            AnnotationPlacementEraseEnd(win);
         }
         return true;
     }
@@ -4652,6 +5000,9 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
 
         case WM_MOUSELEAVE:
             win->annotationUnderCursor = nullptr;
+            // the link tip is topmost and doesn't hide itself: a window that
+            // comes up under the pointer would leave it on top (#6687)
+            win->DeleteToolTip();
             HideAnnotationHoverOverlay(win);
             ReadingBarOnMouseLeave(win);
             ScheduleRepaint(win, 0);
@@ -4668,6 +5019,9 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
 
         case WM_CAPTURECHANGED:
             ReadingBarCancelDrag(win);
+            LaserTrailOnCaptureChanged(win, (HWND)lp);
+            ContentEditOnCaptureChanged(win);
+            AnnotationPlacementEraseEnd(win);
             return 0;
 
         case WM_LBUTTONDBLCLK:
@@ -4770,6 +5124,12 @@ static LRESULT WndProcCanvasFixedPageUI(MainWindow* win, HWND hwnd, UINT msg, WP
         case WM_POINTERUP:
             if (OnPointerMessage(win, hwnd, msg, wp, lp)) {
                 return 0;
+            }
+            return DefWindowProc(hwnd, msg, wp, lp);
+
+        case kWmTabletQuerySystemGestureStatus:
+            if (PlacementPenDraws(win)) {
+                return kTabletDrawingGestureStatus;
             }
             return DefWindowProc(hwnd, msg, wp, lp);
 
@@ -5074,6 +5434,15 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
             UpdateSidebarOverlay(win, SidebarOverlayUpdate::Mouse);
             break;
 
+        case kCommentHoverTimerID:
+            CommentHoverOnTimer(win);
+            break;
+
+        case kInkHoldTimerID:
+            KillTimer(hwnd, kInkHoldTimerID);
+            AnnotationPlacementInkHoldElapsed(win);
+            break;
+
         case kTouchLongPressTimerID: {
             KillTimer(hwnd, kTouchLongPressTimerID);
             if (win->touchState.panDidScroll || win->touchState.longPressFired) {
@@ -5111,30 +5480,8 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
             ReadingAutoScrollTick(win);
             break;
 
-        case kAutoScrollTimerID:
-            if (MouseAction::Scrolling == win->mouseAction) {
-                // xScrollSpeed/yScrollSpeed are in pixels per 20ms; this timer
-                // fires far more often, so move only the matching fraction each
-                // tick and carry the leftover sub-pixel amount, which keeps
-                // middle-click auto-scroll smooth instead of stepping (issue #2693)
-                constexpr float kBaseIntervalMs = 20.0f;
-                float scale = (float)USER_TIMER_MINIMUM / kBaseIntervalMs;
-                win->xScrollAccum += win->xScrollSpeed * scale;
-                win->yScrollAccum += win->yScrollSpeed * scale;
-                int dx = (int)win->xScrollAccum;
-                int dy = (int)win->yScrollAccum;
-                win->xScrollAccum -= (float)dx;
-                win->yScrollAccum -= (float)dy;
-                if (dx != 0 || dy != 0) {
-                    win->MoveDocBy(dx, dy);
-                }
-            } else {
-                KillTimer(hwnd, kAutoScrollTimerID);
-                win->xScrollSpeed = 0;
-                win->yScrollSpeed = 0;
-                win->xScrollAccum = 0;
-                win->yScrollAccum = 0;
-            }
+        case kLaserTrailTimerID:
+            LaserTrailOnTimer(win);
             break;
 
         case kHideCursorTimerID:
@@ -5190,6 +5537,9 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
             break;
 
         case kReadAloudHighlightTimerID:
+            if (ReadAloudNarrationTick(win)) {
+                break;
+            }
             if (GetReadAloudSourceTab()) {
                 TtsProcessEvents();
                 ReadAloudAfterTtsEvents();
@@ -5220,67 +5570,11 @@ static void OnTimer(MainWindow* win, HWND hwnd, WPARAM timerId) {
             break;
         }
 
-        case kSmoothScrollTimerID: {
-            DisplayModel* dm = win->AsFixed();
-            // Window/tab may have changed while the timer was running, or the
-            // layout (display mode, zoom, rotation): the target is stale then.
-            bool sameView = dm && dm == win->scrollAnimDm && dm->viewChanges == win->scrollAnimViewChanges;
-            if (!win->scrollAnimActive || !sameView) {
-                StopSmoothScroll(win);
-                break;
+        case kSmoothScrollTimerID:
+            if (TimeSinceInMs(win->scrollAnimLastTime) >= kSmoothScrollTimerMs) {
+                OnSmoothScrollFrame(win);
             }
-
-            // Real dt so motion is smooth even when timer delivery jitters.
-            double dtMs = TimeSinceInMs(win->scrollAnimLastTime);
-            win->scrollAnimLastTime = TimeGet();
-            // Clamp: first tick / resume after stall should not jump a full page.
-            if (dtMs < 0.5) {
-                dtMs = 0.5;
-            } else if (dtMs > 32.0) {
-                dtMs = 32.0;
-            }
-            double dt = dtMs / 1000.0;
-
-            int target = win->scrollTargetY;
-            // Keep anim state in sync if something else moved the view.
-            int viewY = dm->yOffset();
-            if (fabs(win->scrollAnimY - (double)viewY) > 1.5) {
-                win->scrollAnimY = (double)viewY;
-            }
-
-            double remaining = (double)target - win->scrollAnimY;
-            if (fabs(remaining) < kSmoothScrollSnapPx) {
-                if (viewY != target) {
-                    dm->ScrollYTo(target);
-                }
-                ReadAloudOnUserViewChanged(win);
-                StopSmoothScroll(win);
-                break;
-            }
-
-            // Exponential approach: pos += (target-pos) * (1 - e^(-k*dt))
-            double a = 1.0 - exp(-kSmoothScrollRate * dt);
-            a = std::min(a, 1.0);
-            win->scrollAnimY += remaining * a;
-
-            int y = (int)lround(win->scrollAnimY);
-            if (y != viewY) {
-                dm->ScrollYTo(y);
-                // If ScrollYTo clamped (document edge), stop chasing an
-                // unreachable target.
-                int after = dm->yOffset();
-                if (after != y) {
-                    win->scrollAnimY = (double)after;
-                    win->scrollTargetY = after;
-                    ReadAloudOnUserViewChanged(win);
-                    StopSmoothScroll(win);
-                    break;
-                }
-            }
-            // Defer ReadAloud until the animation settles — calling it every
-            // tick is work that competes with paint and adds hitchiness.
             break;
-        }
     }
 }
 
@@ -5500,7 +5794,8 @@ LRESULT CALLBACK WndProcCanvas(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_NCHITTEST: {
             // return HTTRANSPARENT near frame edges so the parent frame
             // can handle resize hit-testing beyond kFrameBorderSize
-            if (win && win->tabsInTitlebar && !IsZoomed(GetParent(hwnd))) {
+            // (the frame has no resize border when maximized or full screen)
+            if (win && win->tabsInTitlebar && !IsZoomed(GetParent(hwnd)) && !win->IsFullScreenOrPresentation()) {
                 int x = GET_X_LPARAM(lp);
                 int y = GET_Y_LPARAM(lp);
                 Rect wrc = HwndWindowRect(GetParent(hwnd));
@@ -5554,6 +5849,10 @@ LRESULT CALLBACK WndProcCanvas(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             OnTimer(win, hwnd, wp);
+            return 0;
+
+        case kWmSmoothScrollFrame:
+            OnSmoothScrollFrame(win);
             return 0;
 
         case WM_KILLFOCUS:

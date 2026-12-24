@@ -8,7 +8,8 @@
 
 cmark_node_type CMARK_NODE_MATH;
 
-/* TeX math, as GitHub writes it: $inline$, $$display$$ and $`inline`$.
+/* TeX math, as GitHub writes it: $inline$, $$display$$ and $`inline`$, and
+ * as LaTeX does: \(inline\), \[display\], \begin{align} etc. (scan_latex).
  * The TeX is taken verbatim, so markdown never sees it: "\," and "\\" keep
  * their backslashes and "a_k b_k" doesn't become emphasis. The renderer
  * emits it HTML-escaped in <span class="math math-inline|math-display">,
@@ -95,9 +96,11 @@ static int scan_math(const unsigned char *s, int len, int pos, int *tex_start,
   return -1;
 }
 
-/* The backslash pairs supported by md-reader must be parsed before CommonMark
- * treats them as escapes. Also accept KaTeX's standalone display environments.
- * Pass the environment's \begin and \end to KaTeX so alignment and tags work. */
+/* LaTeX's own delimiters: \(inline\), \[display\] and the display
+ * environments \begin{equation|align|alignat|gather|CD}(*) ... \end{...}.
+ * Markdown would read "\(" and "\[" as escapes, so inlines.c asks the
+ * extensions about a backslash first. An environment keeps its \begin and
+ * \end: the renderer needs them for the alignment and equation numbers. */
 static int scan_latex(const unsigned char *s, int len, int pos, int *tex_start,
                       int *tex_len, int *display) {
   static const struct {
@@ -105,9 +108,9 @@ static int scan_latex(const unsigned char *s, int len, int pos, int *tex_start,
     const char *close;
   } environments[] = {
 #define ENV(name) {"\\begin{" name "}", "\\end{" name "}"}
-    ENV("equation"), ENV("equation*"), ENV("align"), ENV("align*"),
-    ENV("alignat"), ENV("alignat*"), ENV("gather"), ENV("gather*"),
-    ENV("CD"),
+      ENV("equation"), ENV("equation*"), ENV("align"),  ENV("align*"),
+      ENV("alignat"),  ENV("alignat*"),  ENV("gather"), ENV("gather*"),
+      ENV("CD"),
 #undef ENV
   };
   const char *close = NULL;
@@ -151,6 +154,7 @@ static int scan_latex(const unsigned char *s, int len, int pos, int *tex_start,
       *tex_len = (keep_delimiters ? i + close_len : i) - *tex_start;
       return i + close_len;
     }
+    /* a backslash pair ("\\" line break, "\{") can't start the closer */
     i++;
   }
   return -1;

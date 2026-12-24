@@ -76,6 +76,7 @@ Str StringArg(ControlRequest* req, size_t idx);
 bool IntArg(ControlRequest* req, size_t idx, i32& valOut);
 void AppendError(ControlRequest* req, Str msg);
 void AppendTestResult(ControlRequest* req, int exitCode, Str result);
+void TestPdfAdjustment(ControlRequest*);
 
 struct PacketReader {
     const u8* data = nullptr;
@@ -352,8 +353,42 @@ enum class ControlCmd : u16 {
     TestAIChatSessions = 179,
     // [action]: "force" paints Windows 10's top frame edge on any Windows; its rows and color
     TestFrameTopEdge = 180,
+    TestDocumentText = 181,
+    TestPdfAdjustment = 182,
+    TestIssueReport = 183,
+    // [action, idx]: drives the open Customize Toolbar dialog, then its two lists
+    TestCustomizeToolbar = 184,
+    // ["select", idx] / ["add"|"update", text, color] / remove / up / down / ok / cancel
+    TestManageStamps = 195,
+    // ["state"] / ["accept", text] / ["cancel"]: the comment editor (Add Comment)
+    TestCommentEdit = 196,
+    // [action, arg]: hover / leave / edit / color idx / close on a commented
+    // highlight's card, then its state (CommentHoverTestTemp)
+    TestCommentHover = 197,
+    // ["selected" | "menu"]: that annotation marker's rects and outline (AnnotMarkTestTemp)
+    TestAnnotMark = 198,
+    // [title, cmdName]: runs a bookmarks pane command on that bookmark (TocEditBookmarkResultTemp)
+    TestTocEditBookmark = 189,
+    // [word1, word2]: double-clicks word1, then Ctrl+double-clicks word2 (adds
+    // it to the selection); reports the selection (CtrlDoubleClickWordsResultTemp)
+    TestCtrlDoubleClickWords = 199,
+    // [action]: "state" reports the Alt+T translation tip and the Translate
+    // dialog, "accel" the command of Alt+T (TranslateTipTestResultTemp)
+    TestTranslateTip = 200,
+    // [op]: "boxes" (one line per page: media, layout and zoom boxes, zoom,
+    // trimmed edges, header / footer), "scan" or "wait" (the trim scan's state;
+    // poll it until done) (TrimTestResultTemp)
+    TestTrim = 201,
+    // [op, a, b]: the trim dialog (TrimDialogTestResultTemp): "state" reports
+    // open=0|1 top= bottom= samples=; "set" top bottom moves the bands as a drag
+    // would; "suggest", "clear", "ok", "cancel" press that button
+    TestTrimDialog = 202,
+    // [op, page, idx, a, b]: the page content editor's engine (ContentEditTestResultTemp):
+    // "list" page (one line per element), "move" page idx dx dy, "scale" page idx sx sy,
+    // "delete" page idx, "settext" page idx utf8
+    TestContentEdit = 203,
     // Current inverse-search command and related settings for instance reuse checks.
-    TestSettingsSnapshot = 181,
+    TestSettingsSnapshot = 204,
 };
 
 enum class ControlFrameAction : u8 {
@@ -384,6 +419,10 @@ void LayoutProbeNote(MainWindow* win);
 
 TempStr FavoriteNavResultTemp(Str action, int pageNo, int* exitCodeOut);
 TempStr ScrollStateResultTemp(int* exitCodeOut);
+TempStr TrimTestResultTemp(Str op, int* exitCodeOut);
+TempStr ContentEditTestResultTemp(Str op, Str page, Str idx, Str a, Str b, int* exitCodeOut);
+// implemented by each app (TrimDialog.cpp)
+TempStr TrimDialogTestResultTemp(Str op, Str a, Str b, int* exitCodeOut);
 TempStr ToggleCmdResultTemp(Str definition, int* exitCodeOut);
 TempStr CloneRenderDiffTemp(int* exitCodeOut);
 TempStr DocErrorsResultTemp(int* exitCodeOut);
@@ -392,5 +431,6 @@ TempStr WordCountResultTemp(int* exitCodeOut);
 TempStr PageInfoTextResultTemp(int* exitCodeOut);
 TempStr PageInfoBarResultTemp(int* exitCodeOut);
 TempStr SelectedTextResultTemp(int* exitCodeOut);
+TempStr TocEditBookmarkResultTemp(Str title, Str cmdName, int* exitCodeOut);
 // implemented by each app
 TempStr TocRowsResultTemp(int* exitCodeOut);

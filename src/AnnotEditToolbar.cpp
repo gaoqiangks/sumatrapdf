@@ -56,6 +56,7 @@ extern "C" {
 
 #include "AnnotEditToolbar.h"
 #include "AnnotEditToolbarCommon.h"
+#include "AnnotationsExport.h"
 #include "AnnotTextPopup.h"
 
 // Compact property row under the selected annotation in Edit PDF mode.
@@ -552,6 +553,15 @@ void AnnotEditChip::Paint(VirtPaintCtx& ctx) {
         case AnnotEditKind::VAlign:
             PaintVAlign(ctx.gfx, r, item.number, textCol);
             break;
+        case AnnotEditKind::Cloud: {
+            // highlighted while on, like the style toggles
+            Color bg = item.number != 0 ? BarActiveBg() : BarBg();
+            if (item.number != 0) {
+                ctx.gfx->FillRoundedRect(r, DpiScale(kButtonRadius), bg);
+            }
+            PaintSvgChip(ctx.gfx, r, item.number == 2 ? gIconCloudLarge : gIconCloudSmall, textCol, bg);
+            break;
+        }
         case AnnotEditKind::Bold:
         case AnnotEditKind::Italic:
         case AnnotEditKind::Underline:
@@ -985,6 +995,11 @@ static void OnChipClick(AnnotEditChip* chip, VirtMouseEvent*) {
             SetFreeTextFont(annot, FreeTextFontFamily(annot), NextVAlignStyle(FreeTextFontStyle(annot)));
             AnnotChanged(tab);
             break;
+        case AnnotEditKind::Cloud:
+            // plain, small scallops, large scallops
+            SetBorderCloudiness(annot, (BorderCloudiness(annot) + 1) % 3);
+            AnnotChanged(tab);
+            break;
         case AnnotEditKind::Alignment: {
             int idx = PopupPickSeq(tb->win, screen, gQuaddingNames, chip->item.number, chipScreen,
                                    PopupGlyphKind::Alignment, false);
@@ -1088,6 +1103,7 @@ static Size ChipSizeFor(const AnnotEditItem& item, PlatformFont* font, int rowDy
         case AnnotEditKind::TextColor:
         case AnnotEditKind::Alignment:
         case AnnotEditKind::VAlign:
+        case AnnotEditKind::Cloud:
         case AnnotEditKind::Bold:
         case AnnotEditKind::Italic:
         case AnnotEditKind::Underline:
@@ -1286,6 +1302,7 @@ static void EndContentsEdit(AnnotEditToolbar* tb, bool accept) {
     if (!tb || !tb->editingContents) {
         return;
     }
+    AnnotContentsEditEnded(tb->win);
     WindowTab* tab = tb->tab;
     Annotation* annot = LiveToolbarAnnot(tb);
     TempStr newText{};
@@ -1549,6 +1566,13 @@ static void LayoutContentsEditor(AnnotEditToolbar* tb) {
 }
 
 // Contents editor on the property row (openedit after create, Contents chip).
+void SetAnnotContentsEditTextForTest(MainWindow* win, Str text) {
+    AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
+    if (tb && tb->editingContents && tb->contentsEdit) {
+        tb->contentsEdit->SetText(text);
+    }
+}
+
 void StartSelectedAnnotContentsEdit(MainWindow* win) {
     AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
     if (!tb) {
@@ -2211,7 +2235,7 @@ void UpdateAnnotEditToolbar(MainWindow* win) {
             return;
         }
     }
-    if (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot)) {
+    if (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot) || tab->selectedFromList) {
         HideAnnotEditToolbar(win);
         return;
     }
@@ -2313,9 +2337,9 @@ TempStr AnnotEditToolbarStateTemp(MainWindow* win) {
     Annotation* annot = LiveToolbarAnnot(tb);
     return fmt(
         "annotEditToolbar visible=1 n=%d items=%s placed=%d,%d,%d,%d editing=%d iconName=%s fontStyle=%d "
-        "font=%s chips=%s\n",
+        "cloud=%d font=%s chips=%s\n",
         len(tb->kinds), ToStrTemp(items), r.x, r.y, r.dx, r.dy, tb->editingContents ? 1 : 0, iconName,
-        FreeTextFontStyle(annot), FreeTextFontFamily(annot), ToStrTemp(chips));
+        FreeTextFontStyle(annot), BorderCloudiness(annot), FreeTextFontFamily(annot), ToStrTemp(chips));
 }
 
 // clang-format on
@@ -2334,6 +2358,7 @@ void CloseAnnotationUiForTab(WindowTab* tab) {
     if (!tab) {
         return;
     }
+    tab->pendingAutoOpenAnnotList = false;
     MainWindow* win = tab->win;
     AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
     // a deleted tab is no longer current but the row can still be bound to it
@@ -2389,7 +2414,7 @@ void DrawAnnotationListRow(Gfx* gfx, PlatformFont* font, Rect rc, Annotation* an
         gfx->DrawText(typeName, rcType, gfxTextEllipsis | gfxTextVCenter | gfxTextLeft, font, colText);
     }
 
-    Str contents = Contents(annot);
+    Str contents = AnnotListRowTextTemp(annot);
     if (contents && rcType.dx > 0) {
         TempStr oneLine = str::NormalizeWSTemp(contents);
         if (oneLine) {
@@ -2409,6 +2434,158 @@ void DrawAnnotationListRow(Gfx* gfx, PlatformFont* font, Rect rc, Annotation* an
 
     gfx->FillRect(rcPage, colBg);
     gfx->DrawText(pageStr, rcPage, gfxTextEllipsis | gfxTextVCenter | gfxTextRight, font, colText);
+}
+
+// --- the expanded annotation list rows (AnnotationsWindowExpanded) ----------
+
+// greedy word wrap of LF-normalized `text` into lines at most `dx` wide; a
+// word wider than `dx` gets its own line (the painter elides it). Lines are
+// copies, so they outlive `text`. Explicit blank lines stay, except at the end
+static void WrapTextLines(PlatformFont* font, Str text, int dx, StrVec& out) {
+    int spaceDx = PlatformFontMeasureText(font, StrL(" ")).dx;
+    Str rest = text;
+    for (;;) {
+        int nl = str::IndexOfChar(rest, '\n');
+        Str para = nl < 0 ? rest : Str(rest.s, nl);
+        int i = 0;
+        int n = len(para);
+        int lineStart = -1;
+        int lineEnd = -1;
+        int lineDx = 0;
+        while (i < n) {
+            while (i < n && str::IsWs(para.s[i])) {
+                i++;
+            }
+            if (i >= n) {
+                break;
+            }
+            int wordStart = i;
+            while (i < n && !str::IsWs(para.s[i])) {
+                i++;
+            }
+            int wordDx = PlatformFontMeasureText(font, Str(para.s + wordStart, i - wordStart)).dx;
+            if (lineStart < 0) {
+                lineStart = wordStart;
+                lineDx = wordDx;
+            } else if (lineDx + spaceDx + wordDx > dx) {
+                out.Append(Str(para.s + lineStart, lineEnd - lineStart));
+                lineStart = wordStart;
+                lineDx = wordDx;
+            } else {
+                lineDx += spaceDx + wordDx;
+            }
+            lineEnd = i;
+        }
+        if (lineStart >= 0) {
+            out.Append(Str(para.s + lineStart, lineEnd - lineStart));
+        } else {
+            out.Append(Str{});
+        }
+        if (nl < 0) {
+            break;
+        }
+        rest = Str(rest.s + nl + 1, len(rest) - nl - 1);
+    }
+    while (out.size > 0 && len(out.At(out.size - 1)) == 0) {
+        out.RemoveAt(out.size - 1);
+    }
+}
+
+static TempStr AnnotDateTemp(Annotation* annot) {
+    return FormatPdfDateLocalTimeTemp(ModificationDate(annot));
+}
+
+static void WrapAnnotContents(PlatformFont* font, Annotation* annot, int dx, StrVec& out) {
+    Str contents = AnnotListRowTextTemp(annot);
+    if (len(contents) == 0 || dx <= 0) {
+        return;
+    }
+    TempStr s = str::DupTemp(contents);
+    str::NormalizeNewlinesToLFInPlace(s);
+    WrapTextLines(font, s, dx, out);
+}
+
+int MeasureAnnotListRowExpanded(PlatformFont* font, int dx, Annotation* annot) {
+    int lineDy = PlatformFontLineHeight(font);
+    int textDx = dx - (2 * DpiScale(kExpandedRowPadX));
+    // header (type + page), then author / date when either exists
+    int dy = lineDy;
+    if (len(Author(annot)) > 0 || len(AnnotDateTemp(annot)) > 0) {
+        dy += lineDy;
+    }
+    AutoArenaSavepoint tempScope;
+    StrVec lines;
+    WrapAnnotContents(font, annot, textDx, lines);
+    if (lines.size > 0) {
+        dy += DpiScale(kExpandedTextGap) + (lines.size * lineDy);
+    }
+    return dy + (2 * DpiScale(kExpandedRowPadY)) + DpiScale(1);
+}
+
+// Type + page on the first line, author + date on the second, then the whole
+// comment, wrapped; a rule under the row separates the entries
+void DrawAnnotListRowExpanded(Gfx* gfx, PlatformFont* font, Rect rc, Annotation* annot, const StrVec& filterWords,
+                              Vec<u8>& hlScratch, Color colBg, Color colText, bool selected) {
+    if (!gfx || !annot) {
+        return;
+    }
+    if (IsSpecialColor(colBg)) {
+        colBg = GetSysColor(COLOR_WINDOW);
+    }
+    if (IsSpecialColor(colText)) {
+        colText = GetSysColor(COLOR_WINDOWTEXT);
+    }
+    if (selected) {
+        colBg = AccentColor(colBg, 30);
+    }
+    gfx->FillRect(rc, colBg);
+
+    int lineDy = PlatformFontLineHeight(font);
+    Color colMuted = EnsureContrast(ThemeWindowDarkerTextColor(), colBg);
+    Rect r = rc;
+    r.SubLR(DpiScale(kExpandedRowPadX), DpiScale(kExpandedRowPadX));
+    r.SubTB(DpiScale(kExpandedRowPadY), DpiScale(kExpandedRowPadY));
+    if (r.dx <= 0 || r.dy <= 0) {
+        return;
+    }
+    gfx->PushClip(r);
+    int y = r.y;
+
+    TempStr pageStr = fmt("%d", annot->pageNo);
+    int pageDx = gfx->MeasureText(pageStr, font).dx;
+    Rect rcPage = {r.x + r.dx - pageDx, y, pageDx, lineDy};
+    gfx->DrawText(pageStr, rcPage, gfxTextRight | gfxTextVCenter, font, colMuted);
+    Str typeName = AnnotationReadableNameTemp(annot->type);
+    Rect rcType = {r.x, y, std::max(0, rcPage.x - DpiScale(10) - r.x), lineDy};
+    gfx->DrawText(typeName, rcType, gfxTextEllipsis | gfxTextVCenter | gfxTextLeft, font, colText);
+    y += lineDy;
+
+    Str author = Author(annot);
+    TempStr date = AnnotDateTemp(annot);
+    if (len(author) > 0 || len(date) > 0) {
+        int dateDx = gfx->MeasureText(date, font).dx;
+        Rect rcDate = {r.x + r.dx - dateDx, y, dateDx, lineDy};
+        gfx->DrawText(date, rcDate, gfxTextRight | gfxTextVCenter, font, colMuted);
+        Rect rcAuthor = {r.x, y, std::max(0, rcDate.x - DpiScale(10) - r.x), lineDy};
+        gfx->DrawText(author, rcAuthor, gfxTextEllipsis | gfxTextVCenter | gfxTextLeft, font, colMuted);
+        y += lineDy;
+    }
+
+    AutoArenaSavepoint tempScope;
+    StrVec lines;
+    WrapAnnotContents(font, annot, r.dx, lines);
+    if (lines.size > 0) {
+        y += DpiScale(kExpandedTextGap);
+        for (Str line : lines) {
+            Rect rcLine = {r.x, y, r.dx, lineDy};
+            DrawMaybeHighlightedText(gfx, rcLine, line, filterWords, hlScratch, colBg, false, false,
+                                     gfxTextEllipsis | gfxTextVCenter | gfxTextLeft, font, colText);
+            y += lineDy;
+        }
+    }
+    gfx->PopClip();
+
+    gfx->FillRect({rc.x, rc.y + rc.dy - DpiScale(1), rc.dx, DpiScale(1)}, ThemeEdgeColor());
 }
 
 constexpr const WCHAR* kAnnotationHoverOverlayClassName = L"SumatraAnnotationHoverOverlay";
@@ -2596,6 +2773,11 @@ void UpdateAnnotationHoverOverlay(MainWindow* win) {
         HideAnnotationHoverOverlay(win);
         return;
     }
+    // commented text markup gets its comment's card instead (CommentHoverTick)
+    if (IsCommentHoverTarget(win, annot)) {
+        HideAnnotationHoverOverlay(win);
+        return;
+    }
     AnnotationHoverOverlay* overlay = GetOrCreateAnnotationHoverOverlay(win);
     if (!overlay) {
         return;
@@ -2624,6 +2806,11 @@ void UpdateAnnotationHoverOverlay(MainWindow* win) {
     if (rebuild) {
         overlay->host->Invalidate(false);
     }
+}
+
+bool IsAnnotationHoverOverlayVisible(MainWindow* win) {
+    AnnotationHoverOverlay* overlay = win ? win->annotationHoverOverlay : nullptr;
+    return overlay && overlay->host->IsVisible();
 }
 
 void RepositionAnnotationHoverOverlay(MainWindow* win) {
@@ -2669,8 +2856,9 @@ TempStr AnnotationHoverOverlayStateTemp(MainWindow* win) {
     return ToStrTemp(out);
 }
 
-void SetSelectedAnnotation(WindowTab* tab, Annotation* annot) {
+void SetSelectedAnnotation(WindowTab* tab, Annotation* annot, bool fromList) {
     MainWindow* win = tab->win;
+    tab->selectedFromList = fromList && annot;
     if (annot == tab->selectedAnnotation) {
         MainWindowRerender(win);
         ToolbarUpdateStateForWindow(win, false);

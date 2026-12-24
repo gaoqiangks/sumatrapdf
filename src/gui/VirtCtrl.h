@@ -239,6 +239,8 @@ bool IsVirtCtrlOfKind(VirtCtrl*, Kind);
 // and hit-tests those itself. A tree of only HWND controls yields none
 void CollectVirtCtrls(ILayout* root, Vec<VirtCtrl*>& out);
 void AppendVirtTreeDump(str::Builder& out, Str classFilter);
+// the app lost activation: no WM_MOUSELEAVE comes then, so a tip would stay up
+void HideAllVirtTooltips();
 
 // One stop in a window's Tab ring: exactly one of the two is set. The ring is
 // the layout order, so an Edit and a virtual button sitting in the same VBox
@@ -294,6 +296,10 @@ struct VirtRoot {
     VirtCtrl* pressed = nullptr;
     Tooltip* tooltip = nullptr;
     VirtCtrl* tooltipWnd = nullptr; // control the tip is currently showing for
+    // where a finger tap left the cursor: no tooltips until the mouse moves
+    // away from it (see VirtTreeOnMessage's WM_SETCURSOR)
+    Point touchCursorPt{};
+    bool hasTouchCursorPt = false;
 
     bool needsLayout = true;
     // legacy single-tree hosts lay out lazily from Paint(); see SetChild()
@@ -382,15 +388,28 @@ struct VirtListBox : VirtCtrl {
         bool selected = false;
     };
 
+    struct MeasureItemsEvent {
+        VirtListBox* listBox = nullptr;
+        // the width rows are drawn at
+        int itemsDx = 0;
+        // one height per item; left empty for uniform GetItemHeight() rows
+        Vec<int>* heights = nullptr;
+    };
+
     using SelectionChangedHandler = Func0;
-    using DoubleClickHandler = Func0;
+    using DoubleClickHandler = Func1<Point>;
     using DrawItemHandler = Func1<DrawItemEvent*>;
+    using MeasureItemsHandler = Func1<MeasureItemsEvent*>;
 
     ListBoxModel* model = nullptr; // owned
     SelectionChangedHandler onSelectionChanged;
     DoubleClickHandler onDoubleClick;
     // when not set, rows are drawn as plain text
     DrawItemHandler onDrawItem;
+    // when set, rows can have per-item heights (the expanded annotations list)
+    MeasureItemsHandler onMeasureItems;
+    // after scrollY changed
+    Func0 onScrolled;
 
     PlatformFont* font = nullptr; // not owned, interned
     // colors: kColList* (kColListSel / kColListScrollbar are derived from
@@ -455,11 +474,23 @@ struct VirtListBox : VirtCtrl {
     int MaxScrollY();
     bool ScrollTo(int y);
     bool ScrollBy(int dy);
+    // re-asks onMeasureItems; call after the data or its rendering changed
+    void RemeasureItems();
+    // a row's offset in the scrolled content, and the row at such an offset
+    int RowTop(int idx);
+    int RowFromY(int y);
 
   private:
     int selIdx = -1;
     int anchorIdx = -1;
     Vec<u8> selected;
+    // cumulative row offsets (ItemsCount()+1 entries) when onMeasureItems
+    // returned per-item heights; empty = uniform rows
+    Vec<int> rowYs;
+    int measuredDx = 0;
+    bool HasVarRows();
+    int ContentDy();
+    int RowDy(int idx);
     // EnsureVisible() called before the first layout; applied by SetBounds()
     int pendingVisibleIdx = -1;
     bool draggingThumb = false;
@@ -810,6 +841,9 @@ extern TempStr (*gTipCommandShortcutTemp)(Str cmdName);
 
 // Runs a command link, which can include arguments such as "CmdFixDefaultApp .pdf".
 extern void (*gTipRunCommand)(HWND hwnd, Str cmd);
+
+// a link's tooltip, from its target; without it, the target itself
+extern TempStr (*gTipLinkTooltipTemp)(Str target);
 
 // how the app opens a url link; without it, url links do nothing
 extern void (*gTipOpenUrl)(Str url);

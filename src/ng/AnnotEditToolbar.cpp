@@ -257,7 +257,7 @@ void UpdateAnnotEditToolbar(MainWindow* win) {
         (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot) || annot != tb->annot)) {
         EndAnnotContentsEdit(true);
     }
-    if (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot)) {
+    if (!win->pdfAnnotationsToolbarEnabled || !AnnotationIsLive(annot) || tab->selectedFromList) {
         HideAnnotEditToolbar(win);
         return;
     }
@@ -319,6 +319,13 @@ static void OnAttachPicked(MainWindow* win, Str path) {
 
 // --- the contents editor ----------------------------------------------------
 
+void SetAnnotContentsEditTextForTest(MainWindow* win, Str text) {
+    AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
+    if (tb && tb->editingContents && tb->contentsEdit) {
+        gp::InputSetValue(tb->contentsEdit, ToGpui(text));
+    }
+}
+
 bool IsEditingAnnotContents(MainWindow* win) {
     AnnotEditToolbar* tb = win ? win->annotEditToolbar : nullptr;
     return tb && tb->editingContents;
@@ -348,6 +355,12 @@ void EndAnnotContentsEdit(bool accept) {
     tb->editingContents = false;
     gEditingTb = nullptr;
     gContentsEditJustEnded = true;
+    // the field stays in the toolbar while Edit PDF is on: keep it focused and
+    // it takes the keys the caret and the document want (Home, End, arrows)
+    if (tb->contentsEdit && tb->win && tb->win->gpuiWin) {
+        gp::InputBlur(tb->contentsEdit, tb->win->gpuiWin->app, tb->win->gpuiWin);
+    }
+    AnnotContentsEditEnded(tb->win);
     Annotation* annot = LiveToolbarAnnot(tb);
     if (accept && annot && tb->contentsEdit) {
         Str now = FromGpui(gp::InputValue(tb->contentsEdit));
@@ -868,6 +881,11 @@ static void OnChipClick(AnnotEditToolbar* tb, int chipIdx) {
             break;
         case AnnotEditKind::VAlign:
             SetFreeTextFont(annot, FreeTextFontFamily(annot), NextVAlignStyle(FreeTextFontStyle(annot)));
+            AnnotChanged(tab);
+            break;
+        case AnnotEditKind::Cloud:
+            // plain, small scallops, large scallops
+            SetBorderCloudiness(annot, (BorderCloudiness(annot) + 1) % 3);
             AnnotChanged(tab);
             break;
         case AnnotEditKind::Alignment:
@@ -1415,8 +1433,10 @@ void AnnotEditView::OnContentsCancel(AnnotEditView*, gp::Ctx* cx, const gp::Clic
     gp::Notify(cx);
 }
 
-static const char* ChipSvgIcon(AnnotEditKind kind) {
-    switch (kind) {
+static const char* ChipSvgIcon(const AnnotEditItem& item) {
+    switch (item.kind) {
+        case AnnotEditKind::Cloud:
+            return item.number == 2 ? gIconCloudLarge : gIconCloudSmall;
         case AnnotEditKind::Contents:
             return gIconAnnotText;
         case AnnotEditKind::AttachFile:
@@ -1452,7 +1472,7 @@ static int ChipWidthPx(const AnnotEditItem& item, int rowDy) {
     }
     TempStr label = ChipLabelTemp(item);
     bool custom = ChipIsCustomPainted(item.kind);
-    bool svg = ChipSvgIcon(item.kind) != nullptr;
+    bool svg = ChipSvgIcon(item) != nullptr;
     bool glyph = item.kind == AnnotEditKind::Icon && item.mupdfIcon;
     if (!custom && !svg && !glyph && len(label) > 0) {
         w = len(label) * 8 + 2 * DpiScale(kBtnPadX);
@@ -1466,7 +1486,7 @@ static gp::El* BuildChip(AnnotEditToolbar* tb, gp::Ctx* cx, int idx, int rowDy) 
     int w = ChipWidthPx(item, rowDy);
     TempStr label = ChipLabelTemp(item);
     bool custom = ChipIsCustomPainted(item.kind);
-    const char* svg = ChipSvgIcon(item.kind);
+    const char* svg = ChipSvgIcon(item);
     bool glyph = item.kind == AnnotEditKind::Icon && item.mupdfIcon;
     TempStr id = fmt("annot-chip-%d", idx);
     gp::El* chip = gp::Div(cx->a)
@@ -1485,6 +1505,8 @@ static gp::El* BuildChip(AnnotEditToolbar* tb, gp::Ctx* cx, int idx, int rowDy) 
                        ->OnClick(gp::ListenTo(gAnnotEditView, &AnnotEditView::OnChip, (intptr_t)idx));
     bool isStyleToggle = item.kind == AnnotEditKind::Bold || item.kind == AnnotEditKind::Italic ||
                          item.kind == AnnotEditKind::Underline || item.kind == AnnotEditKind::Strikeout;
+    // a cloudy border is highlighted while on, like the style toggles
+    isStyleToggle = isStyleToggle || item.kind == AnnotEditKind::Cloud;
     if (isStyleToggle && item.number != 0) {
         chip->Bg(ToGpui(BarActiveBg()));
     }
@@ -1925,9 +1947,10 @@ TempStr AnnotEditToolbarStateTemp(MainWindow* win) {
     }
     return fmt(
         "annotEditToolbar visible=1 n=%d items=%s placed=%d,%d,%d,%d editing=%d popup=%d iconName=%s "
-        "fontStyle=%d font=%s chips=%s\n",
+        "fontStyle=%d cloud=%d font=%s chips=%s\n",
         len(tb->items), ToStrTemp(items), (int)b.x, (int)b.y, (int)b.w, (int)b.h, tb->editingContents ? 1 : 0,
-        (int)tb->popupKind, iconName, FreeTextFontStyle(annot), FreeTextFontFamily(annot), ToStrTemp(chips));
+        (int)tb->popupKind, iconName, FreeTextFontStyle(annot), BorderCloudiness(annot), FreeTextFontFamily(annot),
+        ToStrTemp(chips));
 }
 
 TempStr AnnotColorPopupStateTemp(MainWindow* win) {
@@ -1976,6 +1999,7 @@ void CloseAnnotationUiForTab(WindowTab* tab) {
     if (!tab) {
         return;
     }
+    tab->pendingAutoOpenAnnotList = false;
     tab->selectedAnnotation = nullptr;
     MainWindow* win = tab->win;
     if (win) {
@@ -1997,11 +2021,12 @@ void CloseAnnotationUiForTab(WindowTab* tab) {
     ClearAnnotFilterAnnotations(win);
 }
 
-void SetSelectedAnnotation(WindowTab* tab, Annotation* annot) {
+void SetSelectedAnnotation(WindowTab* tab, Annotation* annot, bool fromList) {
     if (!tab) {
         return;
     }
     MainWindow* win = tab->win;
+    tab->selectedFromList = fromList && annot;
     if (annot == tab->selectedAnnotation) {
         if (IsMainWindowValidAndNotClosing(win)) {
             MainWindowRerender(win);
@@ -2105,6 +2130,11 @@ void UpdateAnnotationHoverOverlay(MainWindow* win, Point mousePos) {
     WindowTab* tab = win ? win->CurrentTab() : nullptr;
     if (!win || !win->pdfAnnotationsToolbarEnabled || win->mouseAction != MouseAction::None ||
         !AnnotationIsLive(annot) || (tab && annot == tab->selectedAnnotation)) {
+        HideAnnotationHoverOverlay(win);
+        return;
+    }
+    // commented text markup gets its comment's card instead (CommentHoverTick)
+    if (IsCommentHoverTarget(win, annot)) {
         HideAnnotationHoverOverlay(win);
         return;
     }

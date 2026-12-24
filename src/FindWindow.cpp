@@ -308,7 +308,7 @@ bool FindWindowWnd::Create(MainWindow* mainWin) {
         c->font = platformFont;
         c->onDrawItem = MkMethod1<FindWindowWnd, VirtListBox::DrawItemEvent*, &FindWindowWnd::DrawResultItem>(this);
         c->onSelectionChanged = MkMethod0<FindWindowWnd, &FindWindowWnd::OnResultSelected>(this);
-        c->onDoubleClick = MkMethod0<FindWindowWnd, &FindWindowWnd::OnResultSelected>(this);
+        c->onDoubleClick = MkFunc1(+[](FindWindowWnd* w, Point) { w->OnResultSelected(); }, this);
         c->SetModel(new FindResultsModel(win));
         results = c;
     }
@@ -795,7 +795,13 @@ void FindWindowWnd::OnKeyDown(KeyEvent* ev) {
             break;
         }
         case VK_F3: {
-            FindNextOrPrev(!ev->isShift);
+            // only when it is bound to them: Shortcuts can bind it to another
+            // command, which its accelerator runs (#6722)
+            int cmd = SafeAcceleratorCmd(VK_F3, ev->isCtrl, ev->isShift, ev->isAlt, false, GetMarkupSelection(win));
+            if (cmd != CmdFindNext && cmd != CmdFindPrev) {
+                break;
+            }
+            FindNextOrPrev(cmd == CmdFindNext);
             ev->didHandle = true;
             break;
         }

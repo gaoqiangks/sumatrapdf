@@ -4,7 +4,6 @@
 #include "base/Base.h"
 #include <uiautomationcore.h>
 #include <uiautomationcoreapi.h>
-#include <mmsystem.h>
 #include "base/File.h"
 #include "base/Win.h"
 #include "gui/Dpi.h"
@@ -44,6 +43,7 @@
 #include "AIChatPanel.h"
 #include "SelectionToolbar.h"
 #include "AnnotEditToolbar.h"
+#include "Toolbar.h"
 #include "AnnotTextPopup.h"
 #include "AnnotFilterToolbar.h"
 #include "FindBar.h"
@@ -71,6 +71,7 @@
 #include "SignatureUI.h"
 #include "LayersUI.h"
 #include "PageInfoBar.h"
+#include "LaserPointerCursor.h"
 
 static void SafeDeleteTabsCtrl(TabsCtrl* tabsCtrl) {
     logf("SafeDeleteTabsCtrl: 0x%p\n", tabsCtrl);
@@ -124,14 +125,12 @@ void CreateMovePatternLazy(MainWindow* win) {
 }
 
 MainWindow::~MainWindow() {
+    delete laserTrail;
     CancelAnnotationResizeRerender(this);
-    KillTimer(hwndCanvas, kSmoothScrollTimerID);
+    // or a middle-click auto-scroll keeps the screen frames coming
+    mouseAction = MouseAction::None;
+    StopSmoothScroll(this);
     KillTimer(hwndCanvas, kReadingAutoScrollTimerID);
-    if (scrollAnimHiResTimer) {
-        timeEndPeriod(1);
-        scrollAnimHiResTimer = false;
-    }
-    scrollAnimActive = false;
     RefHoverDestroy(refHover);
     FinishStressTest(this);
 
@@ -345,6 +344,8 @@ void MainWindow::UpdateCanvasSize() {
     if (IsDocLoaded()) {
         // the display model needs to know the full size (including scroll bars)
         ctrl->SetViewPortSize(GetViewPortSize());
+        // a fit mode's zoom follows the window size
+        UpdateToolbarZoomText(this);
     }
     if (CurrentTab()) {
         CurrentTab()->canvasRc = canvasRc;

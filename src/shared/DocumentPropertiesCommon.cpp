@@ -553,7 +553,26 @@ static void AddImageProperties(EngineBase* engine, int pageNo, str::Builder& out
     out.Append(header);
     out.AppendChar('\n');
     for (int i = 0; i < nImageProps; i++) {
-        AppendPropTranslated(out, imageProps[i].prop, imageProps[i].val);
+        DocProp prop = imageProps[i].prop;
+        Str val = imageProps[i].val;
+        // these EXIF values are fixed words chosen by EngineImages (marked with
+        // TrN there); the others come from the file and stay as they are
+        switch (prop) {
+            case DocProp::Flash:
+            case DocProp::ExposureProgram:
+            case DocProp::MeteringMode:
+            case DocProp::WhiteBalance:
+            case DocProp::ResolutionUnit:
+            case DocProp::YCbCrPositioning:
+            case DocProp::LightSource:
+            case DocProp::ColorSpace:
+            case DocProp::SceneType:
+                val = trans::GetTranslation(val);
+                break;
+            default:
+                break;
+        }
+        AppendPropTranslated(out, prop, val);
     }
 }
 
@@ -561,7 +580,7 @@ void GetPropsText(DocController* ctrl, str::Builder& out) {
     ReportIf(!ctrl);
 
     Str path = gPluginMode ? gPluginURL : Str(ctrl->GetFilePath());
-    AppendProp(out, Tr("File:"), len(path) == 0 ? StrL("(not available)") : PathForDisplayTemp(path));
+    AppendProp(out, Tr("File:"), len(path) == 0 ? Tr("(not available)") : PathForDisplayTemp(path));
 
     DisplayModel* dm = ctrl->AsFixed();
     i64 fileSize = file::GetSize(path); // can be gPluginURL
@@ -742,10 +761,42 @@ void AppendCertsText(str::Builder& out, PdfSigCert* certs) {
 #endif // OS_WIN
 
 #if OS_WIN
+static void PostEutlProgress() {
+    uitask::Post(MkFunc0Void(OnEutlUpdateProgress), "EutlUpdateProgress");
+}
+
+// it takes about a minute: say it's on it, and how far it got (#6667)
+TempStr EutlUpdateButtonLabelTemp(EutlUpdateJob* job) {
+    if (!job) {
+        return str::DupTemp(Tr("Update EU Trusted List"));
+    }
+    if (EutlUpdateIsCanceled(job)) {
+        return str::DupTemp(Tr("Canceling..."));
+    }
+    int done = 0;
+    int total = 0;
+    EutlGetProgress(&done, &total);
+    if (total <= 0) {
+        return str::DupTemp(Tr("Updating..."));
+    }
+    return fmt("%s %d/%d", Tr("Updating..."), done, total);
+}
+
+bool EutlUpdateIsCanceled(EutlUpdateJob* job) {
+    return job && AtomicBoolGet(&job->cancel);
+}
+
+void EutlUpdateCancel(EutlUpdateJob* job) {
+    if (job) {
+        AtomicBoolSet(&job->cancel, true);
+    }
+}
+
 void EutlUpdateThread(EutlUpdateJob* job) {
+    EutlSetOnProgress(PostEutlProgress);
     Str err;
     if (job->update) {
-        job->ok = EutlUpdate(&err);
+        job->ok = EutlUpdate(&err, &job->cancel);
     }
     if (job->engine) {
         EngineMupdfFetchRevocation(job->engine);

@@ -2,6 +2,8 @@
    License: GPLv3 */
 
 struct DoubleBuffer;
+struct LaserTrail;
+struct ContentEditState;
 struct TabGroup;
 struct StripGroup;
 struct Edit;
@@ -27,6 +29,7 @@ struct Splitter;
 struct Tooltip;
 struct AnnotationHoverOverlay;
 struct AnnotTextPopup;
+struct CommentHover;
 struct TreeView;
 struct SelectionToolbar;
 struct AnnotEditToolbar;
@@ -195,6 +198,8 @@ enum class AnnotPlacementKind {
     Ink,
     // not placed: each text selection made while it's on is highlighted
     Highlighter,
+    // removes the ink strokes it is dragged over
+    Eraser,
 };
 
 struct AnnotPlacement {
@@ -211,6 +216,15 @@ struct AnnotPlacement {
     bool mouseDown = false;
     bool didDrag = false;
     bool constrain = false;
+    // an erase drag is under way, as one undo step
+    bool erasing = false;
+    // holding the pen still at the end of an ink stroke snaps it to a clean
+    // shape (InkShapes.cpp): where the hold started and for how long (ng)
+    Point inkHoldAnchor;
+    int inkHoldMs = 0;
+    // the InkShapeKind it snapped to (0: still freehand), in page coordinates
+    int inkShape = 0;
+    Vec<PointF> inkShapePoints;
 
     void Reset();
 };
@@ -321,6 +335,7 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     int sidebarDx = 0;
     // extra frame width added so showing the sidebar does not shrink the canvas
     int sidebarGrewFrameDx = 0;
+    bool sidebarHidden = false;
 
     // the Favorites view: VBox(filter edit, tree), owns them
     ILayout* favViewLayout = nullptr;
@@ -418,6 +433,10 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     bool dragStartPending = false;
     bool textDragPending = false;  // true when mouse down on selected text, waiting for drag
     bool imageDragPending = false; // true when mouse down on image, waiting for drag
+    // MouseMode zoom: the press started a marquee zoom rectangle; with Ctrl a
+    // click zooms out and a drag is a rectangle selection
+    bool marqueeZoomPending = false;
+    bool marqueeZoomCtrl = false;
     IPageElement* imageDragElement = nullptr;
     int imageDragElementGen = 0; // engine's elementsGeneration when it was taken
     int imageDragPageNo = -1;    // page of imageDragElement for screen-rect / hotspot
@@ -505,6 +524,7 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     SelectionDragEdge selectionDragEdge = SelectionDragEdge::None;
     // screen rect when the move/resize started (normalized)
     Rect selectionEditOrig;
+    bool lockSelectionRatio = false;
 
     // virtual controls of the home page (header, view buttons, links, ...)
     struct VirtRoot* homeRoot = nullptr;
@@ -569,7 +589,13 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
 
     bool isToolbarVisible = false;
     bool pdfAnnotationsToolbarEnabled = false;
+    // Add Comment turned Edit PDF on for the comment editor: off when it closes
+    bool leaveEditPdfAfterContentsEdit = false;
     AnnotPlacement annotPlacement;
+    // "Edit page content" mode (ContentEditCommon.cpp); made on first use
+    ContentEditState* contentEdit = nullptr;
+    // the laser pointer's fading strokes (LaserPointerCursor.h); made on first use
+    LaserTrail* laserTrail = nullptr;
     // overlay toolbar mode: the toolbar floats over the page (doesn't reserve
     // space) and is only revealed when the mouse is near the top
     bool isToolbarOverlay = false;
@@ -751,19 +777,27 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
     // highlight rectangle for element under cursor during context menu (in page coordinates)
     RectF contextMenuHighlightRect;
     int contextMenuHighlightPageNo = 0;
+    // the element is text markup's comment: the marker hugs its lines
+    Annotation* contextMenuHighlightAnnot = nullptr;
     Point contextMenuPt;
     bool contextMenuPtValid = false;
+    // where the click was on the page. Read aloud scrolls while the menu's
+    // message loop runs, so a screen point no longer hits the clicked line
+    int contextMenuPageNo = 0;
+    PointF contextMenuPagePt{};
+    int contextMenuReadPage = 0;
+    int contextMenuReadGlyph = -1;
     HBRUSH brControlBgColor = nullptr;
 
     DocControllerCallback* cbHandler = nullptr;
 
-    // Smooth mouse-wheel scrolling: exponential chase of scrollTargetY.
+    // Smooth mouse-wheel scrolling to scrollTargetY (SmoothScrollStep).
     // scrollAnimY is sub-pixel; only integer steps are applied to the view.
     int scrollTargetY = 0;
     double scrollAnimY = 0;
+    double scrollAnimVelocity = 0; // pixels per second
     LARGE_INTEGER scrollAnimLastTime{};
     bool scrollAnimActive = false;
-    bool scrollAnimHiResTimer = false; // timeBeginPeriod(1) while animating
     // the document and DisplayModel::viewChanges scrollTargetY was computed for
     DisplayModel* scrollAnimDm = nullptr;
     int scrollAnimViewChanges = 0;
@@ -827,6 +861,8 @@ struct MainWindow { // NOLINT(clang-analyzer-optin.performance.Padding)
 
     // read-only card with a clicked annotation's whole text
     AnnotTextPopup* annotTextPopup = nullptr;
+    // hovering a commented highlight shows its card (AnnotTextPopup.h)
+    CommentHover* commentHover = nullptr;
 
     // set at the beginning of CloseWindow() to prevent
     // processing commands while closing (e.g. reentrancy

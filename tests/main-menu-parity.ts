@@ -12,12 +12,14 @@ import { killAndWait, launchControlled, readMenuBarTree } from "./win-automation
 import type { MenuItem } from "./winapi.ts";
 
 const PDF = join(ROOT, "docs", "test", "zlib.3.pdf");
+const COMIC = join(ROOT, "tests", "issue-1201.cbz");
+const FIND_ANNOTATION = "Find Annotation";
 
-type Row = { title: string; disabled: boolean };
+type Row = { title: string; disabled: boolean; checked: boolean };
 
 function rowsFromTree(items: MenuItem[], out: Row[] = []): Row[] {
   for (const it of items) {
-    out.push({ title: it.text.split("\t")[0]!.replace(/&/g, ""), disabled: !!it.disabled });
+    out.push({ title: it.text.split("\t")[0]!.replace(/&/g, ""), disabled: !!it.disabled, checked: !!it.checked });
     if (it.items) {
       rowsFromTree(it.items, out);
     }
@@ -36,14 +38,21 @@ async function menuRows(client: ControlClient, frame: number): Promise<Row[]> {
   for (const line of raw.split("\n")) {
     const c = line.split("\t");
     if (c.length >= 6 && c[1] !== "-") {
-      out.push({ title: c[5]!, disabled: c[3] === "1" });
+      out.push({ title: c[5]!, disabled: c[3] === "1", checked: c[4] === "1" });
     }
   }
   return out;
 }
 
 function dump(rows: Row[]): string {
-  return rows.map((r) => `${r.title}${r.disabled ? " (disabled)" : ""}`).join("\n");
+  return rows.map((r) => `${r.title}${r.disabled ? " (disabled)" : ""}${r.checked ? " (checked)" : ""}`).join("\n");
+}
+
+function checkStepOne(rows: Row[], checked: boolean): void {
+  const item = rows.find((r) => r.title === "Step One Page");
+  if (!item || item.disabled || item.checked !== checked) {
+    throw new Error(`main-menu-parity: expected Step One Page enabled, checked=${checked}\n${dump(rows)}`);
+  }
 }
 
 async function checkHome(): Promise<void> {
@@ -52,6 +61,9 @@ async function checkHome(): Promise<void> {
     const rows = await menuRows(client, frame);
     if (rows.some((r) => r.title === "Start Reading from Top")) {
       throw new Error(`main-menu-parity: home page has a Read Aloud menu\n${dump(rows)}`);
+    }
+    if (rows.some((r) => r.title === FIND_ANNOTATION)) {
+      throw new Error(`main-menu-parity: home page has Find Annotation\n${dump(rows)}`);
     }
   } finally {
     client.close();
@@ -63,7 +75,14 @@ async function checkPdf(): Promise<void> {
   const { proc, client, frame } = await launchControlled([PDF]);
   try {
     await client.request(ControlCommand.WaitRenderIdle, []);
+    await client.request(ControlCommand.TestInvokeCommand, ["CmdToggleFacingStepOne"]);
+    await client.waitForRenderIdle();
     const rows = await menuRows(client, frame);
+    checkStepOne(rows, true);
+    const findAnnotation = rows.find((r) => r.title === FIND_ANNOTATION);
+    if (!findAnnotation || findAnnotation.disabled) {
+      throw new Error(`main-menu-parity: Find Annotation should be enabled for PDFs\n${dump(rows)}`);
+    }
     for (const title of ["Show Whole Pages", "Read Columns: Show Whole Page"]) {
       const r = rows.find((x) => x.title === title);
       if (!r || !r.disabled) {
@@ -76,9 +95,25 @@ async function checkPdf(): Promise<void> {
   }
 }
 
+async function checkComic(): Promise<void> {
+  const { proc, client, frame } = await launchControlled([COMIC]);
+  try {
+    await client.request(ControlCommand.WaitRenderIdle, []);
+    const rows = await menuRows(client, frame);
+    checkStepOne(rows, false);
+    if (rows.some((r) => r.title === FIND_ANNOTATION)) {
+      throw new Error(`main-menu-parity: comic has Find Annotation\n${dump(rows)}`);
+    }
+  } finally {
+    client.close();
+    await killAndWait(proc);
+  }
+}
+
 export async function testit(): Promise<void> {
   await checkHome();
   await checkPdf();
+  await checkComic();
 }
 
 if (import.meta.main) {

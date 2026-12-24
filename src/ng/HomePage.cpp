@@ -52,6 +52,7 @@
 #include "gui/DialogWidgets.h"
 #include "OverlayScrollbar.h"
 #include "SumatraDialogs.h"
+#include "IssueReport.h"
 #include "ServerFiles.h"
 #include "HomePage.h"
 #include "HomePageCommon.h"
@@ -103,12 +104,8 @@ constexpr int kAboutRowDy = 18;
 constexpr int kAboutMetaDy = 16;
 constexpr int kAboutRowGap = 7;
 constexpr int kAboutColGap = 20;
-constexpr int kAboutFootGap = 18;
 constexpr int kAboutFootRowGap = 10;
 constexpr int kAboutSoftwareGap = 4;
-constexpr int kAboutNoteMarkDx = 10;
-constexpr int kAboutNoteMarkDy = 3;
-constexpr int kAboutNoteGap = 8;
 constexpr int kAboutTextFontPx = 13;
 constexpr int kAboutMetaFontPx = 12;
 
@@ -467,7 +464,7 @@ struct HomeView {
     static void OnTipLink(HomeView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t spanIdx);
     static void OnShowFreqRead(HomeView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnAboutLink(HomeView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t rowIdx);
-    static void OnCopyInfo(HomeView* self, gp::Ctx* cx, const gp::ClickEvent*);
+    static void OnAboutReport(HomeView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t cmdId);
     static void OnAboutClose(HomeView* self, gp::Ctx* cx, const gp::ClickEvent*);
     static void OnAboutHover(HomeView* self, gp::Ctx* cx, const gp::HoverCardOpenChangeEvent* ev);
 };
@@ -908,11 +905,6 @@ void CopyAboutInfoToClipboard(MainWindow* win) {
     CopyTextToClipboard(win, ToStr(info));
 }
 
-void HomeView::OnCopyInfo(HomeView* self, gp::Ctx* cx, const gp::ClickEvent*) {
-    CopyAboutInfoToClipboard(self->win);
-    HomeNotify(self->win, cx);
-}
-
 // --- shared pieces -----------------------------------------------------------
 
 // a link in the text color with a muted underline; plain text when the url
@@ -971,49 +963,36 @@ static gp::El* AboutBoxEl(MainWindow* win, gp::Ctx* cx, bool withBorder) {
     AboutSourceRow(&source->rightTxt, &source->url);
     for (int i = 0; i < kAboutSoftwareRow; i++) {
         AboutRow* el = &gAboutRows[i];
-        labels->Child(gp::TextEl(cx->a, GpuiDup(cx->a, el->leftTxt))
+        labels->Child(gp::TextEl(cx->a, GpuiDup(cx->a, Tr(el->leftTxt)))
                           ->Font((float)kAboutTextFontPx)
                           ->Fg(ToGpui(colMuted))
                           ->H((float)kAboutRowDy));
-        values->Child(AboutLinkEl(win, cx, el->rightTxt, el->url, fmt("about-row-%d", i), i));
+        Str title = el == source ? el->rightTxt : Tr(el->rightTxt);
+        values->Child(AboutLinkEl(win, cx, title, el->url, fmt("about-row-%d", i), i));
     }
     box->Child(gp::Div(cx->a)->FlexRow()->Gap((float)kAboutColGap)->Child(labels)->Child(values));
 
-    Str noteTxt = AboutNoteText();
-    if (len(noteTxt) > 0) {
-        box->Child(
-            gp::Div(cx->a)
-                ->FlexRow()
-                ->ItemsCenter()
-                ->JustifyCenter()
-                ->Gap((float)kAboutNoteGap)
-                ->H((float)kAboutMetaDy)
-                ->Child(gp::Div(cx->a)
-                            ->W((float)kAboutNoteMarkDx)
-                            ->H((float)kAboutNoteMarkDy)
-                            ->Bg(ToGpui(ThemeAccentColor())))
-                ->Child(
-                    gp::TextEl(cx->a, GpuiDup(cx->a, noteTxt))->Font((float)kAboutMetaFontPx)->Fg(ToGpui(colMuted))));
+    gp::El* foot = gp::Div(cx->a)->FlexCol()->ItemsCenter()->W(gp::kFill)->Gap((float)kAboutFootRowGap);
+    if (CanReportIssue()) {
+        auto reportLink = [&](int cmdId, Str id) {
+            Str text = Tr(GetCommandDescription(cmdId));
+            return gp::TextEl(cx->a, GpuiDup(cx->a, text))
+                ->Font((float)kAboutTextFontPx)
+                ->Fg(ToGpui(colText))
+                ->H((float)kAboutRowDy)
+                ->BorderB(1, ToGpui(colMuted))
+                ->Cursor(gp::CursorKind::Pointer)
+                ->PathClick(ToGpui(id))
+                ->OnClick(gp::ListenTo(Ui(win)->view, &HomeView::OnAboutReport, cmdId));
+        };
+        foot->Child(gp::Div(cx->a)
+                        ->FlexRow()
+                        ->Gap((float)kAboutColGap)
+                        ->Child(reportLink(CmdReportBug, StrL("about-report-bug")))
+                        ->Child(reportLink(CmdRequestFeature, StrL("about-request-feature"))));
     }
-
-    // the footer under the hairline: the copy link, then the other software
-    gp::El* foot = gp::Div(cx->a)
-                       ->FlexCol()
-                       ->ItemsCenter()
-                       ->W(gp::kFill)
-                       ->BorderT(1, ToGpui(colEdge))
-                       ->PadT((float)kAboutFootGap)
-                       ->Gap((float)kAboutFootRowGap);
-    foot->Child(gp::TextEl(cx->a, ToGpui(Tr("Copy program and machine info")))
-                    ->Font((float)kAboutTextFontPx)
-                    ->Fg(ToGpui(colText))
-                    ->H((float)kAboutRowDy)
-                    ->BorderB(1, ToGpui(colMuted))
-                    ->Cursor(gp::CursorKind::Pointer)
-                    ->PathClick(GStrL("about-copy-info"))
-                    ->OnClick(gp::ListenTo(Ui(win)->view, &HomeView::OnCopyInfo)));
     gp::El* software = gp::Div(cx->a)->FlexCol()->ItemsCenter()->Gap((float)kAboutSoftwareGap);
-    software->Child(gp::TextEl(cx->a, GpuiDup(cx->a, gAboutRows[kAboutSoftwareRow].leftTxt))
+    software->Child(gp::TextEl(cx->a, GpuiDup(cx->a, Tr(gAboutRows[kAboutSoftwareRow].leftTxt)))
                         ->Font((float)kAboutMetaFontPx)
                         ->Fg(ToGpui(colMuted))
                         ->H((float)kAboutMetaDy));
@@ -1031,12 +1010,11 @@ static int AboutBoxDy() {
     int n = kAboutSoftwareRow;
     int dy = kAboutPadTop + kAboutBrandDy + kAboutVersionGap + kAboutMetaDy;
     dy += kAboutGroupGap + (n * kAboutRowDy) + ((n - 1) * kAboutRowGap);
-    if (len(AboutNoteText()) > 0) {
-        dy += kAboutGroupGap + kAboutMetaDy;
+    if (CanReportIssue()) {
+        dy += kAboutRowDy + kAboutFootRowGap;
     }
     int nSoftware = kAboutSoftwareEnd - kAboutSoftwareRow;
-    dy += kAboutGroupGap + 1 + kAboutFootGap + kAboutRowDy + kAboutFootRowGap + kAboutMetaDy +
-          (nSoftware * (kAboutSoftwareGap + kAboutRowDy)) + kAboutPadBottom;
+    dy += kAboutGroupGap + kAboutMetaDy + (nSoftware * (kAboutSoftwareGap + kAboutRowDy)) + kAboutPadBottom;
     return dy;
 }
 
@@ -1088,6 +1066,15 @@ void ShowAboutWindow(MainWindow* win) {
 void HomeView::OnAboutClose(HomeView* self, gp::Ctx* cx, const gp::ClickEvent*) {
     CloseAboutWindow();
     HomeNotify(self->win, cx);
+}
+
+void HomeView::OnAboutReport(HomeView* self, gp::Ctx* cx, const gp::ClickEvent*, int64_t cmdId) {
+    MainWindow* win = self->win;
+    if (gAboutWin == win) {
+        CloseAboutWindow();
+    }
+    ExecuteCmd(win, (int)cmdId);
+    HomeNotify(win, cx);
 }
 
 void HomeView::OnAboutHover(HomeView* self, gp::Ctx* cx, const gp::HoverCardOpenChangeEvent* ev) {
@@ -1543,8 +1530,8 @@ static gp::El* HomeTipBandEl(MainWindow* win, gp::Ctx* cx, float padL, float pad
                 el->Fg(ToGpui(ThemeWindowLinkColor()))
                     ->Underline()
                     ->Cursor(gp::CursorKind::Pointer)
-                    // orig's VirtRichText::OnGetTooltip: the link's target
-                    ->Tip(GpuiDup(cx->a, sp.target))
+                    // orig's VirtRichText::OnGetTooltip: what the link does
+                    ->Tip(GpuiDup(cx->a, LinkTooltipTemp(sp.target)))
                     ->PathClick(GpuiDup(cx->a, fmt("home-tip-%d", i)))
                     ->OnClick(gp::ListenTo(Ui(win)->view, &HomeView::OnTipLink, i));
                 break;
@@ -1928,7 +1915,7 @@ gp::El* HomePageBuild(MainWindow* win, gp::Ctx* cx) {
     // menu from the press. So the page goes inside a box: OnPageDown then runs
     // first and keeps the press from it, and the menu opens on release
     gp::El* wrapBox = gp::Div(cx->a)->SizeFull()->Child(wrap);
-    gp::El* body = gpc::ContextMenu::New(cx, GStrL("home-ctx"))->Child(wrapBox)->Menu(popup)->IntoEl();
+    gp::El* body = BuildContextMenu(gpc::ContextMenu::New(cx, GStrL("home-ctx"))->Child(wrapBox)->Menu(popup));
     body->OnAction(ActHomeMenu(), gp::ListenTo(Ui(win)->view, &HomeView::OnMenuAction));
     return body;
 }

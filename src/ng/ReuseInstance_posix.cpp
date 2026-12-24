@@ -69,12 +69,24 @@ static TempStr PrivateDirTemp() {
     return res;
 }
 
+// An AppImage runs from a new /tmp/.mount_XXXXXX on every launch, so its
+// exe path names no instance twice: use the .AppImage file itself (#6706)
+static TempStr InstanceExePathTemp() {
+#if OS_LINUX
+    Str appImage(getenv("APPIMAGE"));
+    if (len(appImage) > 0) {
+        return str::DupTemp(appImage);
+    }
+#endif
+    return GetSelfExePathTemp();
+}
+
 static TempStr InstanceSocketPathTemp() {
     TempStr dir = PrivateDirTemp();
     if (len(dir) == 0) {
         return {};
     }
-    TempStr id = str::JoinTemp(GetSelfExePathTemp(), StrL("|"), GetAppDataDirTemp());
+    TempStr id = str::JoinTemp(InstanceExePathTemp(), StrL("|"), GetAppDataDirTemp());
     return fmt("%s/SumatraPDF-%08x.sock", dir, MurmurHash2(id));
 }
 
@@ -186,6 +198,27 @@ static bool SendToInstance(Str path, Str cmd) {
     return ok;
 }
 
+// SumatraPDFCommon.cpp (its header needs most of the app)
+bool HasSettingsFlags(const Flags& flags);
+void SettingsFlagsToArgs(const Flags& flags, StrVec& args);
+void ApplySettingsFlagsFromArgs(const StrVec& args);
+
+// a message that carries the launch's settings options (-inverse-search,
+// -bg-color, -lang, ...), NUL-separated after this, instead of a DDE command
+static const Str kSettingsMsgPrefix = StrL("[SettingsArgs]");
+
+static bool SendSettingsToInstance(Str path, const Flags& flags) {
+    StrVec args;
+    SettingsFlagsToArgs(flags, args);
+    str::Builder msg;
+    msg.Append(kSettingsMsgPrefix);
+    for (Str arg : args) {
+        msg.AppendChar(0);
+        msg.Append(arg);
+    }
+    return SendToInstance(path, ToStr(msg));
+}
+
 // orig's ForwardToExistingInstance, without the virtual desktop and the
 // elevation handling it needs on Windows
 bool ForwardToRunningInstance(Flags& flags, bool* otherInstanceRunning) {
@@ -207,11 +240,18 @@ bool ForwardToRunningInstance(Flags& flags, bool* otherInstanceRunning) {
     if (!reuse || !*otherInstanceRunning) {
         return false;
     }
+    // the running instance keeps its settings: hand it ours first
+    bool sentSettings = HasSettingsFlags(flags) && SendSettingsToInstance(path, flags);
     int nFiles = len(flags.fileNames);
     if (nFiles == 0) {
         // issue #2306: -new-window opens a new window even with no files
         if (flags.inNewWindow || flags.inNewWindowTabs) {
             return false;
+        }
+        // e.g. an editor's setup running SumatraPDF -inverse-search "..."
+        // to configure it: applying the options is all that was asked
+        if (sentSettings) {
+            return true;
         }
         return SendToInstance(path, StrL("[NewWindow]"));
     }
@@ -242,7 +282,24 @@ struct InstanceCmd {
 
 static void ExecuteInstanceCmd(InstanceCmd* d) {
     logf("ExecuteInstanceCmd: '%s'\n", d->cmd);
-    ExecuteDdeCmds(d->cmd);
+    if (str::StartsWith(d->cmd, kSettingsMsgPrefix)) {
+        // the arguments, each after a NUL
+        StrVec args;
+        const char* s = d->cmd.s + kSettingsMsgPrefix.len;
+        const char* end = d->cmd.s + d->cmd.len;
+        while (s < end) {
+            s++;
+            const char* e = s;
+            while (e < end && *e != 0) {
+                e++;
+            }
+            args.Append(Str(s, (int)(e - s)));
+            s = e;
+        }
+        ApplySettingsFlagsFromArgs(args);
+    } else {
+        ExecuteDdeCmds(d->cmd);
+    }
     str::Free(d->cmd);
     delete d;
 }

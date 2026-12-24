@@ -410,8 +410,57 @@ bool HwndIsVisible(HWND hwnd) {
     return ::IsWindowVisible(hwnd);
 }
 
+// Mouse messages Windows synthesizes from a finger or a pen carry this
+// signature in the extra info; a real mouse doesn't. Valid while handling the
+// mouse message, and the WM_SETCURSOR sent for it.
+bool IsMouseMessageFromTouch() {
+    constexpr ULONG_PTR kSignatureMask = 0xFFFFFF00;
+    constexpr ULONG_PTR kPenOrTouchSignature = 0xFF515700;
+    auto extra = (ULONG_PTR)GetMessageExtraInfo();
+    return (extra & kSignatureMask) == kPenOrTouchSignature;
+}
+
+// like IsMouseMessageFromTouch, but not a pen: the signature's touch bit
+bool IsMouseMessageFromFinger() {
+    auto extra = (ULONG_PTR)GetMessageExtraInfo();
+    return (extra & 0xFFFFFF80) == 0xFF515780;
+}
+
+// WM_POINTERDOWN / UPDATE / UP of a finger. The pointer API is Windows 8+,
+// so it's loaded at run time (the build targets Windows 7)
+bool IsTouchPointerMessage(UINT msg, WPARAM wp) {
+    constexpr UINT kWmPointerUpdate = 0x0245;
+    constexpr UINT kWmPointerDown = 0x0246;
+    constexpr UINT kWmPointerUp = 0x0247;
+    constexpr DWORD kPtTouch = 2;
+    if (msg != kWmPointerUpdate && msg != kWmPointerDown && msg != kWmPointerUp) {
+        return false;
+    }
+    typedef BOOL(WINAPI * GetPointerTypeFn)(UINT32 pointerId, DWORD * pointerType);
+    static GetPointerTypeFn getPointerType = nullptr;
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        HMODULE h = GetModuleHandleW(L"user32.dll");
+        getPointerType = h ? (GetPointerTypeFn)GetProcAddress(h, "GetPointerType") : nullptr;
+    }
+    DWORD type = 0;
+    return getPointerType && getPointerType(LOWORD(wp), &type) && type == kPtTouch;
+}
+
+// this window's own WS_VISIBLE bit, whether or not its ancestors are visible
+// (IsWindowVisible is false as soon as one of them is not)
+bool HwndIsStyleVisible(HWND hwnd) {
+    return bit::IsMaskSet(GetWindowLong(hwnd, GWL_STYLE), WS_VISIBLE);
+}
+
+// Compares the window's own WS_VISIBLE bit, not IsWindowVisible(): that one is
+// false whenever an ancestor is hidden, and then "hide" looked done already and
+// was skipped. WM_SETREDRAW FALSE on the frame (RelayoutFrame) clears the
+// frame's WS_VISIBLE, so no child could be hidden during a relayout.
+// From the SumatraPDF+ fork (tinypocket).
 void HwndSetVisible(HWND hwnd, bool visible) {
-    if (HwndIsVisible(hwnd) == visible) {
+    if (HwndIsStyleVisible(hwnd) == visible) {
         return;
     }
     ShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);
@@ -1203,7 +1252,9 @@ void DoubleBuffer::Flush(HDC hdc) const {
     if (mirrored) {
         SetLayout(hdc, 0);
     }
-    BitBlt(hdc, rect.x, rect.y, rect.dx, rect.dy, hdcBuffer, 0, 0, SRCCOPY);
+    // the source is in the buffer's logical coordinates: with an offset rect
+    // its world transform maps (rect.x, rect.y) to the bitmap's origin
+    BitBlt(hdc, rect.x, rect.y, rect.dx, rect.dy, hdcBuffer, rect.x, rect.y, SRCCOPY);
     if (mirrored) {
         SetLayout(hdc, layout);
     }
@@ -1757,6 +1808,24 @@ bool CanTalkToProcess(DWORD procId) {
     return false;
 }
 
+i64 ProcessAgeMs(DWORD procId) {
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, procId);
+    if (!hProc) {
+        return -1;
+    }
+    FILETIME created, exited, kernel, user;
+    BOOL ok = GetProcessTimes(hProc, &created, &exited, &kernel, &user);
+    CloseHandle(hProc);
+    if (!ok) {
+        return -1;
+    }
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    i64 diff = (i64)(((u64)now.dwHighDateTime << 32 | now.dwLowDateTime) -
+                     ((u64)created.dwHighDateTime << 32 | created.dwLowDateTime));
+    return diff / 10000; // 100ns units
+}
+
 /* Ensure that the rectangle is at least partially in the work area on a
    monitor. The rectangle is shifted into the work area if necessary. */
 
@@ -2004,6 +2073,44 @@ void LogLastError(DWORD err) {
     }
     str::TrimWSInPlace(msg, str::TrimOpt::Both);
     logf("LogLastError: 0x%x (%d) '%s'\n", (int)err, (int)err, msg);
+}
+
+// Handle exhaustion (USER / GDI objects, desktop heap) is the usual cause;
+// an unregistered class or a destroyed parent are the others.
+void LogCreateWindowFailed(Str what, DWORD err, HINSTANCE inst, const WCHAR* className, DWORD style, DWORD exStyle,
+                           HWND parent) {
+    TempStr cls = StrL("(null)");
+    int classOk = -1;
+    if (className) {
+        if (IS_INTRESOURCE(className)) {
+            cls = fmt("atom %d", (int)(uintptr_t)className);
+        } else {
+            cls = ToUtf8Temp(className);
+        }
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        classOk = GetClassInfoExW(inst, className, &wc) ? 1 : 0;
+    }
+    WCHAR desktop[128]{};
+    HDESK hdesk = GetThreadDesktop(GetCurrentThreadId());
+    if (!hdesk || !GetUserObjectInformationW(hdesk, UOI_NAME, desktop, sizeof(desktop) - sizeof(WCHAR), nullptr)) {
+        desktop[0] = 0;
+    }
+    DWORD errCopy = err;
+    TempStr errMsg = GetLastErrorStrTemp(errCopy);
+    if (str::IsNull(errMsg)) {
+        errMsg = StrL("");
+    }
+    str::TrimWSInPlace(errMsg, str::TrimOpt::Both);
+    logf(
+        "%s: CreateWindowExW failed, lastError: %d '%s', class: '%s' registered: %d, style: 0x%x, exStyle: 0x%x, "
+        "parent: 0x%p isWindow: %d\n",
+        what, (int)err, errMsg, cls, classOk, (int)style, (int)exStyle, parent, parent ? (int)IsWindow(parent) : -1);
+    HANDLE proc = GetCurrentProcess();
+    logf("%s: USER objects: %d (peak %d), GDI objects: %d (peak %d), desktop: '%s'\n", what,
+         (int)GetGuiResources(proc, GR_USEROBJECTS), (int)GetGuiResources(proc, GR_USEROBJECTS_PEAK),
+         (int)GetGuiResources(proc, GR_GDIOBJECTS), (int)GetGuiResources(proc, GR_GDIOBJECTS_PEAK),
+         ToUtf8Temp(desktop));
 }
 
 TempStr GetSpecialFolderTemp(int csidl, bool createIfMissing) {
@@ -2351,10 +2458,30 @@ HANDLE LaunchProcessWithCmdLine(Str exe, Str cmdLine) {
 }
 
 // cmdLine must contain quoted exe path as first argument
-HANDLE LaunchProcessInDir(Str cmdLine, Str currDir, DWORD flags) {
+HANDLE LaunchProcessInDir(Str cmdLine, Str currDir, DWORD flags, HANDLE parent) {
     PROCESS_INFORMATION pi = {nullptr};
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof(STARTUPINFOW);
+    defer {
+        if (si.lpAttributeList) {
+            DeleteProcThreadAttributeList(si.lpAttributeList);
+        }
+    };
+    if (parent) {
+        SIZE_T size = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+        auto* attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)AllocArrayTemp<u8>((int)size);
+        if (!InitializeProcThreadAttributeList(attrs, 1, 0, &size)) {
+            return nullptr;
+        }
+        si.lpAttributeList = attrs;
+        if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, &parent, sizeof(parent), nullptr,
+                                       nullptr)) {
+            return nullptr;
+        }
+        si.StartupInfo.cb = sizeof(si);
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
 
     // CreateProcess() might modify cmd line argument, so make a copy
     // in case caller provides a read-only string
@@ -2363,7 +2490,7 @@ HANDLE LaunchProcessInDir(Str cmdLine, Str currDir, DWORD flags) {
     // given. CWStrTemp() of an empty Str returns a non-null L"" which
     // CreateProcessW rejects (ERROR_DIRECTORY), so map empty -> nullptr.
     WCHAR* dirW = len(currDir) == 0 ? nullptr : CWStrTemp(currDir);
-    if (!CreateProcessW(nullptr, cmdLineW, nullptr, nullptr, FALSE, flags, nullptr, dirW, &si, &pi)) {
+    if (!CreateProcessW(nullptr, cmdLineW, nullptr, nullptr, FALSE, flags, nullptr, dirW, &si.StartupInfo, &pi)) {
         return nullptr;
     }
 
@@ -3192,6 +3319,10 @@ TempStr AtomToStrTemp(ATOM a) {
 //--- misc
 
 uint GuessTextCodepage(Str data, uint defVal) {
+    // MLang is COM: without COM on this thread (a load thread, ng's cli) it
+    // can't be created and every legacy encoding was read as the ANSI codepage.
+    // Declared first, so it's uninitialized after pMLang is released.
+    AutoCoUninitialize com;
     // try to guess the codepage
     AutoReleaseComPtr<IMultiLanguage2> pMLang;
     if (!pMLang.Create(CLSID_CMultiLanguage)) {

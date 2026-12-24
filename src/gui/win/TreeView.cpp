@@ -210,12 +210,25 @@ void TreeView::WndProc(ControlBase::WndProcEvent* ev) {
     LPARAM lparam = ev->lparam;
     TreeView* w = this;
 
-    if (WM_PAINT == msg && onCustomDraw.IsValid()) {
+    if ((msg == WM_HSCROLL || msg == WM_MOUSEHWHEEL) && onCustomDraw.IsValid()) {
+        int oldPos = GetScrollPos(hwnd, SB_HORZ);
+        ev->result = FinalWindowProc(msg, wparam, lparam);
+        ev->didHandle = true;
+        if (GetScrollPos(hwnd, SB_HORZ) != oldPos) {
+            // Native scrolling moves existing pixels, including custom labels anchored to the client edge.
+            HwndInvalidate(hwnd);
+        }
+        return;
+    }
+
+    // The tree also scrolls sideways without WM_HSCROLL: Left / Right keys, and
+    // TVM_ENSUREVISIBLE when the selection follows the page. It copies the old
+    // pixels over either way, so catch the move at the next paint.
+    if (msg == WM_PAINT && onCustomDraw.IsValid()) {
         int scrollX = GetScrollPos(hwnd, SB_HORZ);
         if (scrollX != customDrawScrollX) {
-            // Native scrolling copies pixels, but custom page labels stay at the viewport edge.
             customDrawScrollX = scrollX;
-            HwndInvalidate(hwnd, false);
+            HwndInvalidate(hwnd);
         }
     }
 

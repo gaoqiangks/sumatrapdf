@@ -32,6 +32,7 @@ struct AppCommandCtx {
     bool isMarkdown = false;
     bool isCbx = false;
     bool isImageCollection = false;
+    bool hasRecognizedImageText = false;
     bool isEpub = false;
     bool isOfd = false;
     // reflowable document (epub, mobi, fb2, ...): the ebook settings apply
@@ -39,8 +40,10 @@ struct AppCommandCtx {
     bool isFixedPage = false;
     bool isSinglePage = false;
     bool hasToc = false;
+    bool hasSidebarToc = false;
 
     Point cursorPos;
+    bool isPageContextMenu = false;
     bool hasSelection = false;
     // selection is text (as opposed to rectangular block selection)
     bool hasTextSelection = false;
@@ -56,8 +59,9 @@ struct AppCommandCtx {
     bool supportsAnnots = false;
     bool hideAnnotations = false;
     bool hasUnsavedAnnotations = false;
-    // Trim Pages To Selection or Trim Empty Margins is on
+    // Trim Pages to Selection or Trim Empty Margins is on
     bool hasTrimmedPages = false;
+    bool hasManualCrop = false;
     // any redaction mark in the loaded pages, including marks that came with
     // the file
     bool hasRedactMarks = false;
@@ -89,6 +93,11 @@ struct AppCommandCtx {
     bool isSpeaking = false;
     bool canContinueReadAloud = false;
     bool ttsAvailable = false;
+    bool canRecognizePages = false;
+    bool ocrSearchEnabled = false;
+    bool pageOcrRunning = false;
+    bool hasOcrReport = false;
+    bool hasScannedRegionText = false;
     bool aiChatAvailable = false;
     bool aiChatSupported = false;
     bool grokInstalled = false;

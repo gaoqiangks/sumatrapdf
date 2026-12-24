@@ -178,15 +178,6 @@ static int cmpRecentlyOpened(FileState* const* a, FileState* const* b) {
     return cmpHistoryOrder(a, b);
 }
 
-static int cmpRecentlyClosed(FileState* const* a, FileState* const* b) {
-    u64 timeA = FileTimeToU64((*a)->lastClosedTime);
-    u64 timeB = FileTimeToU64((*b)->lastClosedTime);
-    if (!(*a)->isPinned && !(*b)->isPinned && timeA != timeB) {
-        return timeA > timeB ? -1 : 1;
-    }
-    return cmpHistoryOrder(a, b);
-}
-
 static int cmpOpenCount(FileState* const* a, FileState* const* b) {
     FileState* dsA = *a;
     FileState* dsB = *b;
@@ -194,6 +185,21 @@ static int cmpOpenCount(FileState* const* a, FileState* const* b) {
         return dsB->openCount < dsA->openCount ? -1 : 1;
     }
     return cmpHistoryOrder(a, b);
+}
+
+// the most recently closed first, then the never closed (e.g. still open, or
+// from before 3.7) in recently opened order
+static int cmpRecentlyClosed(FileState* const* a, FileState* const* b) {
+    FileState* dsA = *a;
+    FileState* dsB = *b;
+    if (!dsA->isPinned && !dsB->isPinned) {
+        u64 tA = FileTimeToU64(dsA->lastClosedTime);
+        u64 tB = FileTimeToU64(dsB->lastClosedTime);
+        if (tA != tB) {
+            return tB < tA ? -1 : 1;
+        }
+    }
+    return cmpRecentlyOpened(a, b);
 }
 
 // fills `list` with a shallow copy of the file history list (the states stay
@@ -224,6 +230,33 @@ void FileHistoryGetRecentlyOpenedOrder(Vec<FileState*>& list) {
 
 void FileHistoryGetRecentlyClosedOrder(Vec<FileState*>& list) {
     GetSortedStates(list, cmpRecentlyClosed);
+}
+
+HomePageSort GetHomePageSort() {
+    if (!gSettings) {
+        return HomePageSort::Opened;
+    }
+    if (gSettings->homePageSortByFrequentlyRead) {
+        return HomePageSort::Frequency;
+    }
+    if (str::EqI(gSettings->homePageSortBy, StrL("closed"))) {
+        return HomePageSort::Closed;
+    }
+    return HomePageSort::Opened;
+}
+
+void FileHistoryGetHomePageOrder(Vec<FileState*>& list) {
+    switch (GetHomePageSort()) {
+        case HomePageSort::Frequency:
+            FileHistoryGetFrequencyOrder(list);
+            break;
+        case HomePageSort::Closed:
+            FileHistoryGetRecentlyClosedOrder(list);
+            break;
+        default:
+            FileHistoryGetRecentlyOpenedOrder(list);
+            break;
+    }
 }
 
 // removes file history entries which shouldn't be saved anymore

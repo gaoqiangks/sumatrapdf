@@ -2,6 +2,7 @@
    License: GPLv3 */
 
 enum class FileType : u8;
+class EngineBase;
 struct MainWindow;
 struct MarkdownLaunchTask;
 struct MarkdownTocBuildTask;
@@ -32,6 +33,13 @@ struct MarkdownModel : BrowserDocController {
     void OnDocumentComplete(Str url) override;
     Str GetDataForUrl(Str url) override;
     bool UseHostVerticalScrollbar() const override { return !isHtml; }
+#if defined(SUMATRA_NG)
+    Str GetMarkdownForUrl(Str url) override;
+    BrowserView* CreateView(MainWindow* win, HWND hwndParent) override;
+    // ng: the shown Markdown file laid out as pages, for printing: elements
+    // can't go to a printer. Null for HTML. The caller releases it
+    EngineBase* OpenAsPages() const;
+#endif
 
     Str fileName;
     Str baseDir;

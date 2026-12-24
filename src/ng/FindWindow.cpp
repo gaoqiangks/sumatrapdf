@@ -311,11 +311,15 @@ bool FindWindowOnKeyDown(MainWindow* win, int vk, bool ctrl, bool shift, bool al
     FindWindowUI* ui = win->findWindow->ui;
     bool historyDropped = editFocused && ui && ui->ddHistory.comboOpen;
     switch (vk) {
-        case VK_F3:
-            if (ctrl || alt) {
+        case VK_F3: {
+            // only when it is bound to them: Shortcuts can bind it to another
+            // command, which the caller runs (#6722)
+            int cmd = SafeAcceleratorCmd(VK_F3, ctrl, shift, alt, false, GetMarkupSelection(win));
+            if (cmd != CmdFindNext && cmd != CmdFindPrev) {
                 return false;
             }
-            return FindWindowNextOrPrev(win, !shift);
+            return FindWindowNextOrPrev(win, cmd == CmdFindNext);
+        }
         case VK_DOWN:
         case VK_UP:
         case VK_NEXT:
@@ -581,6 +585,14 @@ static bool FindToolOnKey(MainWindow* win, gp::Ctx*, const gp::KeyEvent* ev) {
         AppShellInvalidate(win);
         return true;
     }
+    // This window is not the frame, so the keymap doesn't run shortcuts here.
+    // orig gives it the edit table (FindAcceleratorsForHwnd): a shortcut on a
+    // key that doesn't type or edit text, e.g. F13, runs its command.
+    int cmd = SafeAcceleratorCmd((u16)ev->vk, ev->ctrl, ev->shift, ev->alt, ev->platform, GetMarkupSelection(win));
+    if (cmd != 0) {
+        ExecuteCmd(win, cmd);
+        return true;
+    }
     return false;
 }
 
@@ -826,7 +838,7 @@ static gp::El* FindResultRow(void* user, gp::Ctx* cx, int i) {
     ResultHighlightWords(win, words);
     const FindMatch& fm = win->findMatches[i];
     gp::El* row = gp::Div(cx->a)
-                      ->FlexRow()
+                      ->FlexRowDir(cx->app)
                       ->W(gp::kFill)
                       ->H(u->rowDy)
                       ->ItemsCenter()
@@ -847,7 +859,7 @@ static gp::El* FindResultRow(void* user, gp::Ctx* cx, int i) {
     // stays stable as the rows change (orig's pageColDx)
     TempStr pageStr = win->ctrl ? win->ctrl->GetPageLabelTemp(fm.startPage) : fmt("%d", fm.startPage);
     row->Child(gp::Div(cx->a)
-                   ->FlexRow()
+                   ->FlexRowDir(cx->app)
                    ->JustifyEnd()
                    ->W((float)DpiScale(kFindWinPageColDx))
                    ->Shrink0()
@@ -918,7 +930,7 @@ static gp::El* FindWindowContentEl(MainWindow* win, gp::Ctx* cx, bool ownWindow)
     float pad = (float)DpiScale(kFindWinPadding);
     float gap = (float)DpiScale(kFindWinGap);
     gp::El* card = gp::Div(cx->a)->FlexCol()->Gap(gap)->Pad(pad);
-    gp::El* header = gp::Div(cx->a)->FlexRow()->ItemsCenter()->Gap(gap)->W(gp::kFill)->Shrink0();
+    gp::El* header = gp::Div(cx->a)->FlexRowDir(cx->app)->ItemsCenter()->Gap(gap)->W(gp::kFill)->Shrink0();
     if (ownWindow) {
         card->W(gp::kFill)->Flex1()->MinH(0);
     } else {
@@ -990,7 +1002,7 @@ static gp::El* FindWindowContentEl(MainWindow* win, gp::Ctx* cx, bool ownWindow)
     card->Child(header);
 
     int nPages = win->ctrl ? std::max(win->ctrl->PageCount(), 1) : 1;
-    gp::El* pagesRow = gp::Div(cx->a)->FlexRow()->ItemsCenter()->Gap(gap)->W(gp::kFill)->Shrink0();
+    gp::El* pagesRow = gp::Div(cx->a)->FlexRowDir(cx->app)->ItemsCenter()->Gap(gap)->W(gp::kFill)->Shrink0();
     pagesRow->Child(gp::TextEl(cx->a, GpuiDup(cx->a, fmt(Tr("Limit to pages 1-%d:").s, nPages)))
                         ->Font(13)
                         ->Fg(th.foreground)

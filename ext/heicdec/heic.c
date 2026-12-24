@@ -1192,6 +1192,8 @@ int  heic_simd_mc_put_row(const int16_t *a, const int16_t *b, int n, int shift,
                           int max_val, uint16_t *dst);
 
 int  heic_simd_dequant(int16_t *coeffs, int n, int32_t combined, int shift);
+int  heic_simd_dequant_scaled(int16_t *coeffs, int n, const uint8_t *scale,
+                              int level, int shift);
 
 int  heic_simd_intra_ang_row(uint16_t *dst, const int32_t *ref, int n, int a, int b,
                              int max_val);
@@ -1203,6 +1205,8 @@ int  heic_simd_sao_edge_h_row(const uint16_t *srow, uint16_t *drow, int x0, int 
 
 int  heic_simd_sao_edge_v_row(const uint16_t *src, uint16_t *dst, int stride, int y,
                               int x0, int x1, const int offset_table[5], int max_val);
+
+int  heic_simd_u8_to_u16_row(uint16_t *dst, const uint8_t *src, int n);
 #if HEIC_NEON
 void heic_neon_transform4(const int16_t *coeffs, int16_t *out, int bit_depth, int dst);
 int  heic_neon_intra_ang_horizontal(uint16_t *dst, int stride, const int32_t *ref,
@@ -1811,43 +1815,40 @@ static void box_iter_init(heic_box_iter *it, const uint8_t *data, size_t len)
 
 static int box_iter_next(heic_box_iter *it, heic_box *out)
 {
-    size_t off, header_size;
+    size_t off, remaining, header_size;
     uint32_t size32;
     uint64_t size;
     heic_fourcc type;
-    size_t size_usize, box_end;
 
     if (!it || !out) return 0;
     off = it->offset;
-    if (off + 8 > it->len) return 0;
+    if (off > it->len) return 0;
+    remaining = it->len - off;
+    if (remaining < 8) return 0;
 
     size32 = heic_rb32(it->data + off);
     type = heic_read_fcc(it->data + off + 4);
 
     if (size32 == 1) {
-        if (off + 16 > it->len) return 0;
+        if (remaining < 16) return 0;
         size = heic_rb64(it->data + off + 8);
         header_size = 16;
     } else if (size32 == 0) {
-        size = (uint64_t)(it->len - off);
+        size = remaining;
         header_size = 8;
     } else {
         size = size32;
         header_size = 8;
     }
 
-    if (size < header_size) return 0;
-    size_usize = (size_t)size;
-    if ((uint64_t)size_usize != size) return 0;
-    box_end = off + size_usize;
-    if (box_end > it->len) return 0;
+    if (size < header_size || size > remaining) return 0;
 
     out->type = type;
     out->size = size;
     out->content_off = off + header_size;
     out->content = it->data + off + header_size;
-    out->content_len = size_usize - header_size;
-    it->offset = box_end;
+    out->content_len = (size_t)size - header_size;
+    it->offset = off + (size_t)size;
     return 1;
 }
 
@@ -10253,7 +10254,6 @@ void heic_dequantize_scaled(int16_t *coeffs, int n, int qp, int bit_depth,
                             uint8_t matrix_id)
 {
     static const int32_t LEVEL_SCALE[6] = {40, 45, 51, 57, 64, 72};
-    int size = 1 << log2_tr_size;
     int size_id = (int)log2_tr_size - 2;
     int qp_clamped = qp > 180 ? 180 : qp;
     int qp_per = qp_clamped / 6;
@@ -10261,7 +10261,8 @@ void heic_dequantize_scaled(int16_t *coeffs, int n, int qp, int bit_depth,
     int shift = bit_depth + (int)log2_tr_size - 5;
     int64_t qp_scale = 1LL << qp_per;
     int64_t add = shift > 0 ? 1LL << (shift - 1) : 0;
-    int i, x, y, level;
+    const uint8_t *scale;
+    int i, level;
 
     if (!list || size_id < 0 || size_id > 3 || matrix_id > 5) {
         heic_dequantize(coeffs, n, qp, bit_depth, log2_tr_size);
@@ -10269,28 +10270,20 @@ void heic_dequantize_scaled(int16_t *coeffs, int n, int qp, int bit_depth,
     }
 
     level = LEVEL_SCALE[qp_rem];
-    x = 0;
-    y = 0;
+    switch (size_id) {
+    case 0: scale = (const uint8_t *)&list->factor4[matrix_id]; break;
+    case 1: scale = (const uint8_t *)&list->factor8[matrix_id]; break;
+    case 2: scale = (const uint8_t *)&list->factor16[matrix_id]; break;
+    default: scale = (const uint8_t *)&list->factor32[matrix_id]; break;
+    }
+
+    if (heic_simd_dequant_scaled(coeffs, n, scale, level, shift - qp_per))
+        return;
     for (i = 0; i < n; i++) {
-        uint8_t scale;
         int64_t value;
         int c = coeffs[i];
-        if (c == 0) {
-            if (++x == size) {
-                x = 0;
-                y++;
-            }
-            continue;
-        }
-        if (size_id == 0)
-            scale = list->factor4[matrix_id][y][x];
-        else if (size_id == 1)
-            scale = list->factor8[matrix_id][y][x];
-        else if (size_id == 2)
-            scale = list->factor16[matrix_id][y][x];
-        else
-            scale = list->factor32[matrix_id][y][x];
-        value = (int64_t)c * scale * level * qp_scale;
+        if (c == 0) continue;
+        value = (int64_t)c * scale[i] * level * qp_scale;
         if (shift >= 0)
             value = (value + add) >> shift;
         else
@@ -10298,10 +10291,6 @@ void heic_dequantize_scaled(int16_t *coeffs, int n, int qp, int bit_depth,
         if (value < -32768) value = -32768;
         if (value > 32767) value = 32767;
         coeffs[i] = (int16_t)value;
-        if (++x == size) {
-            x = 0;
-            y++;
-        }
     }
 }
 
@@ -12978,6 +12967,62 @@ int heic_simd_mc_weight_row_wide(const int32_t *a, const int32_t *b, int n,
     return 0;
 }
 #endif
+
+int heic_simd_dequant_scaled(int16_t *coeffs, int n, const uint8_t *scale,
+                             int level, int shift)
+{
+#if HEIC_X86
+    int i;
+    __m128i multiplier, add, count;
+    if (!g_simd || shift < 0 || shift > 30 || (n & 7)) return 0;
+    multiplier = _mm_set1_epi16((short)level);
+    add = _mm_set1_epi32(shift ? 1 << (shift - 1) : 0);
+    count = _mm_cvtsi32_si128(shift);
+    for (i = 0; i < n; i += 8) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(coeffs + i));
+        __m128i w, lo, hi, a, b;
+        if (_mm_testz_si128(v, v)) continue;
+        w = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(scale + i)));
+        w = _mm_mullo_epi16(w, multiplier);
+        lo = _mm_mullo_epi16(v, w);
+        hi = _mm_mulhi_epi16(v, w);
+        a = _mm_unpacklo_epi16(lo, hi);
+        b = _mm_unpackhi_epi16(lo, hi);
+        a = _mm_sra_epi32(_mm_add_epi32(a, add), count);
+        b = _mm_sra_epi32(_mm_add_epi32(b, add), count);
+        _mm_storeu_si128((__m128i *)(coeffs + i), _mm_packs_epi32(a, b));
+    }
+    return 1;
+#else
+    (void)coeffs; (void)n; (void)scale; (void)level; (void)shift;
+    return 0;
+#endif
+}
+
+int heic_simd_u8_to_u16_row(uint16_t *dst, const uint8_t *src, int n)
+{
+#if HEIC_X86
+    int x = 0;
+    if (!g_simd) return 0;
+
+    for (; x + 16 <= n; x += 16) {
+        __m128i b = _mm_loadu_si128((const __m128i *)(src + x));
+        _mm_storeu_si128((__m128i *)(dst + x), _mm_cvtepu8_epi16(b));
+        _mm_storeu_si128((__m128i *)(dst + x + 8), _mm_cvtepu8_epi16(_mm_srli_si128(b, 8)));
+    }
+    for (; x + 8 <= n; x += 8) {
+        __m128i b = _mm_loadl_epi64((const __m128i *)(src + x));
+        _mm_storeu_si128((__m128i *)(dst + x), _mm_cvtepu8_epi16(b));
+    }
+    for (; x < n; x++) dst[x] = src[x];
+    return 1;
+#else
+    (void)dst;
+    (void)src;
+    (void)n;
+    return 0;
+#endif
+}
 
 #define HEIC_MAX_INTRA 32
 #define HEIC_BORDER_N  (4 * HEIC_MAX_INTRA + 1)
@@ -19711,14 +19756,6 @@ int heic_hevc_decode_refs(heic_ctx *ctx, const heic_hvcc *cfg,
 #include <dav1d/dav1d.h>
 #include <string.h>
 
-#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
-#define HEIC_AV1_X86 1
-#include <emmintrin.h>
-#include <smmintrin.h>
-#else
-#define HEIC_AV1_X86 0
-#endif
-
 void heic_dav1d_ctx_close(heic_ctx *ctx)
 {
     if (!ctx || !ctx->dav1d_ctx) return;
@@ -19739,22 +19776,8 @@ static void plane8_to_u16(uint16_t *dst, const uint8_t *src, int w, int h,
     for (y = 0; y < h; y++) {
         const uint8_t *s = src + (size_t)y * (size_t)src_stride;
         uint16_t *d = dst + (size_t)y * (size_t)dst_stride;
-        x = 0;
-#if HEIC_AV1_X86
-
-        for (; x + 16 <= w; x += 16) {
-            __m128i b = _mm_loadu_si128((const __m128i *)(s + x));
-            __m128i lo = _mm_cvtepu8_epi16(b);
-            __m128i hi = _mm_cvtepu8_epi16(_mm_srli_si128(b, 8));
-            _mm_storeu_si128((__m128i *)(d + x), lo);
-            _mm_storeu_si128((__m128i *)(d + x + 8), hi);
-        }
-        for (; x + 8 <= w; x += 8) {
-            __m128i b = _mm_loadl_epi64((const __m128i *)(s + x));
-            _mm_storeu_si128((__m128i *)(d + x), _mm_cvtepu8_epi16(b));
-        }
-#endif
-        for (; x < w; x++) d[x] = s[x];
+        if (heic_simd_u8_to_u16_row(d, s, w)) continue;
+        for (x = 0; x < w; x++) d[x] = s[x];
     }
 }
 

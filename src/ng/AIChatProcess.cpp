@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+extern char** environ;
 #endif
 
 TempStr AIChatFindExecutableTemp(const StrVec& fullPathCandidates, Str searchExeName, Str searchNameNoExt) {
@@ -25,28 +26,20 @@ TempStr AIChatFindExecutableTemp(const StrVec& fullPathCandidates, Str searchExe
             return str::DupTemp(fullPathCandidates[i]);
         }
     }
+    // PATH only, never the current directory (see FindExeInPathEnvTemp)
 #if OS_WIN
-    WCHAR pathW[MAX_PATH];
-    if (len(searchExeName) > 0 &&
-        SearchPathW(nullptr, ToWStrTemp(searchExeName).s, nullptr, MAX_PATH, pathW, nullptr) > 0) {
-        return ToUtf8Temp(pathW);
+    TempStr found = FindExeInPathEnvTemp(searchExeName);
+    if (len(found) == 0 && len(searchNameNoExt) > 0) {
+        found = FindExeInPathEnvTemp(str::JoinTemp(searchNameNoExt, StrL(".exe")));
     }
-    if (len(searchNameNoExt) > 0 &&
-        SearchPathW(nullptr, ToWStrTemp(searchNameNoExt).s, L".exe", MAX_PATH, pathW, nullptr) > 0) {
-        return ToUtf8Temp(pathW);
+    if (len(found) > 0) {
+        return found;
     }
 #elif !OS_WASM
     Str name = len(searchNameNoExt) > 0 ? searchNameNoExt : searchExeName;
-    const char* env = getenv("PATH");
-    if (len(name) > 0 && env) {
-        StrVec dirs;
-        Split(&dirs, Str(env), StrL(":"), true);
-        for (Str dir : dirs) {
-            TempStr candidate = path::JoinTemp(dir, name);
-            if (access(CStrTemp(candidate), X_OK) == 0 && !dir::Exists(candidate)) {
-                return candidate;
-            }
-        }
+    TempStr found = FindExeInPathEnvTemp(name);
+    if (len(found) > 0) {
+        return found;
     }
 #else
     (void)searchExeName;
@@ -91,8 +84,9 @@ bool AIChatLaunchProcessWithStdoutPipe(Str cmdLine, Str cwd, AIChatProcessLaunch
 
     PROCESS_INFORMATION pi = {};
     WCHAR* dirW = len(cwd) > 0 ? CWStrTemp(cwd) : nullptr;
-    BOOL ok =
-        CreateProcessW(nullptr, CWStrTemp(cmdLine), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dirW, &si, &pi);
+    DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    BOOL ok = CreateProcessW(nullptr, CWStrTemp(cmdLine), nullptr, nullptr, TRUE, flags, AIChatChildEnvBlockTemp(),
+                             dirW, &si, &pi);
     CloseHandle(hWritePipe);
     if (!ok) {
         CloseHandle(hReadPipe);
@@ -277,6 +271,13 @@ bool AIChatLaunchProcessWithStdoutPipe(Str cmdLine, Str cwd, AIChatProcessLaunch
     VecAppend(argv, (char*)nullptr);
     // the child must not allocate between fork and exec
     char* cwdZ = len(cwd) > 0 ? CStrTemp(cwd) : nullptr;
+    StrVec env;
+    AIChatChildEnv(env);
+    Vec<char*> envp;
+    for (Str entry : env) {
+        VecAppend(envp, CStrTemp(entry));
+    }
+    VecAppend(envp, (char*)nullptr);
 
     int fds[2];
     if (pipe(fds) != 0) {
@@ -297,6 +298,8 @@ bool AIChatLaunchProcessWithStdoutPipe(Str cmdLine, Str cwd, AIChatProcessLaunch
         if (cwdZ && chdir(cwdZ) != 0) {
             _exit(126);
         }
+        // execvp() passes environ to the CLI (PATH, which it searches, is kept)
+        environ = envp.els;
         execvp(argv[0], argv.els);
         _exit(127);
     }
