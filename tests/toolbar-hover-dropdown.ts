@@ -21,8 +21,10 @@ import {
   getWorkArea,
   clientToScreen,
   findTopWindow,
+  getDpiForWindow,
   getWindowRect,
   isWindowVisible,
+  moveWindow,
   readWindowDCRow,
   packCoords,
   sendMessage,
@@ -93,7 +95,8 @@ const CUSTOM_ZOOM_ROWS = [4, 3];
 
 // a window away from the edges of the screen: a drop-down that would hang off
 // the monitor is slid back on, which is right but takes it off centre
-const WINDOW_POS = "1100x900@40x40";
+const WINDOW_WIDTH = 1100;
+const WINDOW_POS = `${WINDOW_WIDTH}x900@40x40`;
 
 type Btn = { cmd: number; hidden: boolean; x: number; y: number; dx: number; dy: number };
 
@@ -539,9 +542,6 @@ function checkRightHalfShading(items: Item[], levels: string[], menu: number): {
     // 3px either side of the split: inside a cell's padding, clear of its text
     const left = run[split - 3]!;
     const right = run[split + 3]!;
-    if (left === right) {
-      throw new Error(`toolbar-hover-dropdown: the row [${texts}] is one ground either side of x=${split}`);
-    }
     if (bg < 0) {
       bg = left;
       shade = right;
@@ -737,15 +737,24 @@ async function clickDropCell(client: ControlClient, menu: number, it: Item): Pro
   await clickAt(menu, Math.floor((it.x + it.x2) / 2) - r.left, Math.floor((it.y + it.y2) / 2) - r.top, 0);
 }
 
-// a second instance, this one told to use its own zoom levels and a dark theme:
-// the cue is a shade off whatever the background is, not a fixed grey
-async function checkCustomZoomLevels(dir: string, pdf: string): Promise<void> {
-  const appdata = join(dir, "appdata-custom");
+// A dark theme derives the shade. A custom theme can make both halves match.
+async function checkCustomZoomLevels(dir: string, pdf: string, theme: "Dark" | "Mint"): Promise<void> {
+  const appdata = join(dir, "appdata-" + theme);
   mkdirSync(appdata);
   writeFileSync(
     join(appdata, "SumatraPDF-settings.txt"),
     "UiLanguage = en\nRestoreSession = false\nShowStartPage = false\nCheckForUpdates = false\n" +
-      `Theme = Dark\nZoomLevels = ${CUSTOM_ZOOM_LEVELS.join(" ")}\n`,
+      `Theme = ${theme}
+ZoomLevels = ${CUSTOM_ZOOM_LEVELS.join(" ")}
+Themes [
+  [
+    Name = Mint
+    TextColor = #000000
+    BackgroundColor = #e2f0de
+    ControlBackgroundColor = #e2f0de
+  ]
+]
+`,
   );
   const { proc, client, frame } = await launchControlled([
     "-appdata",
@@ -774,13 +783,18 @@ async function checkCustomZoomLevels(dir: string, pdf: string): Promise<void> {
       throw new Error(`toolbar-hover-dropdown: custom ZoomLevels give [${items.map((it) => it.text).join()}]`);
     }
     checkPyramid(items, CUSTOM_ZOOM_ROWS, CUSTOM_ZOOM_STRIP);
-    const dark = await shadingOf(client, items, CUSTOM_ZOOM_STRIP, opened);
-    if (channels(dark.bg).some((c) => c > 128)) {
-      throw new Error(`toolbar-hover-dropdown: the dark theme drop-down is not dark (${dark.bg})`);
-    }
-    // lighter than what it sits on, the way it is darker in a light theme
-    if (channels(dark.shade).every((c, i) => c <= channels(dark.bg)[i]!)) {
-      throw new Error("toolbar-hover-dropdown: the dark theme shades the larger half darker, not lighter");
+    const { bg, shade } = await shadingOf(client, items, CUSTOM_ZOOM_STRIP, opened);
+    if (theme === "Mint") {
+      if (bg !== 0xdef0e2 || shade !== bg) {
+        throw new Error(`toolbar-hover-dropdown: expected a uniform mint background, got ${bg} and ${shade}`);
+      }
+    } else {
+      if (channels(bg).some((c) => c > 128)) {
+        throw new Error(`toolbar-hover-dropdown: the dark theme drop-down is not dark (${bg})`);
+      }
+      if (channels(shade).every((c, i) => c <= channels(bg)[i]!)) {
+        throw new Error("toolbar-hover-dropdown: the dark theme shades the larger half darker, not lighter");
+      }
     }
     checkCurrentBoxed(items, "100%");
     await centredMenuBounds(client, opened, clientToScreen(toolbar, zx, zy).x);
@@ -822,6 +836,14 @@ export async function testit(): Promise<void> {
     pdf,
   ]);
   try {
+    // The native toolbar uses physical pixels. At 200% the Save button
+    // would be outside the test window and could not receive a right click.
+    const scale = USE_NG ? 1 : getDpiForWindow(frame) / 96;
+    if (scale > 1) {
+      const r = getWindowRect(frame);
+      const width = Math.min(Math.round(WINDOW_WIDTH * scale), getWorkArea().right - r.left);
+      moveWindow(frame, r.left, r.top, width, r.bottom - r.top);
+    }
     await client.waitForRenderIdle();
     await client.setNotificationsEnabled(false);
     const pid = proc.pid!;
@@ -1028,7 +1050,7 @@ export async function testit(): Promise<void> {
     const zr = await centredMenuBounds(client, zoomMenu, btnCentreX);
     // and the pyramid is what keeps it narrow: all 26 in a row would be wider
     // than the window the toolbar is in
-    if (zr.right - zr.left > 600) {
+    if (zr.right - zr.left > 600 * scale) {
       throw new Error(`toolbar-hover-dropdown: the zoom drop-down is too wide ${JSON.stringify(zr)}`);
     }
     checkCurrentBoxed(items, "100%");
@@ -1170,7 +1192,8 @@ export async function testit(): Promise<void> {
     await killAndWait(proc);
   }
 
-  await checkCustomZoomLevels(dir, pdf);
+  await checkCustomZoomLevels(dir, pdf, "Dark");
+  await checkCustomZoomLevels(dir, pdf, "Mint");
 
   console.log("toolbar-hover-dropdown: OK");
 }

@@ -59,6 +59,7 @@ Color ThemeNotificationsProgressColor();
 Color ThemeNotificationsProgressTrackColor(Color bg);
 bool ThemeColorizeControls();
 bool IsCurrentThemeDefault();
+bool IsCurrentThemeCustom();
 void FreeThemes();
 bool MigrateRenamedThemeNames();
 bool GetInvertPageColors();

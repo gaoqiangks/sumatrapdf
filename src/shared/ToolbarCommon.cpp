@@ -103,11 +103,14 @@ Color TbHoverColor() {
     return ThemeHotBackgroundColor();
 }
 
-// A ground a shade off the normal one, for telling two areas of a drop-down
-// apart. Well short of the hover highlight, which is 20 units off: this is a
-// cue, not something lit up.
+// Keep a custom theme's uniform window and control background across the
+// zoom menu. Other palettes use a subtle tint for the larger zoom levels.
 Color TbSubtleBgColor() {
-    return AccentColor(TbBgColor(), 8);
+    Color bg = TbBgColor();
+    if (IsCurrentThemeCustom() && bg == ThemeWindowBackgroundColor()) {
+        return bg;
+    }
+    return AccentColor(bg, 8);
 }
 
 Color TbSelectedColor() {

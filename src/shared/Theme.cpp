@@ -498,6 +498,10 @@ bool IsCurrentThemeDefault() {
     return gCurrThemeIndex == 0;
 }
 
+bool IsCurrentThemeCustom() {
+    return gSettings && gSettings->themes && VecContains(*gSettings->themes, gCurrentTheme);
+}
+
 // Windows high contrast mode. The user picked a system-wide palette because
 // they need it to read the screen, so an app is expected to use those colors
 // instead of its own. We only do that for the default theme: choosing any

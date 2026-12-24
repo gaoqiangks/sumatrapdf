@@ -1450,7 +1450,8 @@ static void OnHoverDropdownMouseMove(MainWindow* win) {
 // the right edge, covering the empty space beside a short row as well.
 static void PaintHoverDropdownRightHalf(MainWindow* win, VirtHostPaintEvent* ev) {
     ToolbarVirt* tb = win ? win->toolbarVirt : nullptr;
-    if (!tb) {
+    Color col = TbSubtleBgColor();
+    if (!tb || col == TbBgColor()) {
         return;
     }
     Vec<ToolbarHoverItemState>& items = tb->hoverItems;
@@ -1507,7 +1508,6 @@ static void PaintHoverDropdownRightHalf(MainWindow* win, VirtHostPaintEvent* ev)
         prevTop = y;
     }
     Rect cr = ev->clientRect;
-    Color col = TbSubtleBgColor();
     for (int i = 0; i < nRows; i++) {
         // the first and last bands take in the border, so no strip of the
         // other ground is left above or below them
