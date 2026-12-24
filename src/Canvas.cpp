@@ -2864,6 +2864,10 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
     bool paintOnBlackWithoutShadow = win->InPresentation() || isImage;
     Color colDocBg;
     Color colDocTxt = ThemeDocumentColors(colDocBg);
+    WindowTab* curTab = win->CurrentTab();
+    // Only the unrendered page uses the startup placeholder. The surrounding
+    // canvas must honor its own color even if this is the last paint after reload.
+    Color colPlaceholder = curTab && !curTab->everPaintedPage ? ThemeMainWindowBackgroundColor() : colDocBg;
     if (isImage) {
         // images default to black
         colDocBg = 0x0;
@@ -2875,27 +2879,10 @@ static bool DrawDocument(MainWindow* win, HDC hdc, Rect rcArea) {
     }
 
     // per-document background color from FileState overrides everything
-    WindowTab* curTab = win->CurrentTab();
     if (curTab && curTab->bgColorCheckered) {
         colDocBg = kColorUnset;
     } else if (curTab && curTab->bgColor != kColorUnset) {
         colDocBg = curTab->bgColor;
-    }
-
-    // placeholder painted where a page's bitmap isn't rendered yet; normally
-    // the page render background so an incoming page doesn't flash a
-    // different color
-    Color colPlaceholder;
-    ThemeDocumentColors(colPlaceholder);
-    // until the first page of this tab has been painted, use the theme's
-    // window background instead: e.g. restoring a session into a maximized
-    // window can take a while to render the first page and a white
-    // placeholder (+ white doc background) flashes in dark themes
-    bool firstDocPaint = curTab && !curTab->everPaintedPage && !isImage;
-    if (firstDocPaint) {
-        colDocBg = ThemeMainWindowBackgroundColor();
-        colDocTxt = ThemeWindowTextColor();
-        colPlaceholder = colDocBg;
     }
 
     // At startup there's no previous page to preserve while the first tiles render.
